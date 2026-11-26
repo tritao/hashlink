@@ -484,6 +484,7 @@ static void gc_young_collect( void ) {
 	double started = hl_sys_time();
 	gc_stats.last_mark = gc_stats.total_allocated;
 	gc_stats.last_mark_allocs = gc_stats.allocation_count;
+	gc_external_last_mark = gc_external_read(&gc_external_added);
 	MZERO(gc_class_allocated,sizeof(gc_class_allocated));
 	MZERO(gc_class_allocations,sizeof(gc_class_allocations));
 	gc_stop_world(true);
