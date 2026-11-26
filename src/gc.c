@@ -1206,7 +1206,9 @@ static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 
 // Compiled code allocates small objects and integer boxes from the thread's TLAB on these targets: the prepare functions
 // below describe the fast path, and the JIT backend emits it. Both sides must support a target before it is listed.
-#if defined(GC_TLAB) && defined(__linux__) && defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__))
+// Not Android: there the VM is a library the app loads later, so current_thread is dynamic TLS and its offset from the
+// thread pointer differs per thread; code that read it at the offset measured on one thread faulted on the others.
+#if defined(GC_TLAB) && defined(__linux__) && !defined(__ANDROID__) && defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__))
 #	define GC_JIT_INLINE_ALLOC
 #endif
 
