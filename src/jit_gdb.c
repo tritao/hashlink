@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct jit_code_entry {
 	struct jit_code_entry *next_entry, *prev_entry;
@@ -240,7 +241,34 @@ static bool gdb_jit_wanted( void ) {
 	return wanted;
 }
 
+/* With HL_PERF_MAP=1, each module's functions are appended to /tmp/perf-<pid>.map as `start size name`, which perf reads to
+   name JIT code in its reports. Off by default: it costs nothing then. */
+static void perf_map_write( hl_module *m ) {
+	static int wanted = -1;
+	if( wanted < 0 ) {
+		const char *option = getenv("HL_PERF_MAP");
+		wanted = option && strcmp(option,"1") == 0;
+	}
+	if( !wanted || !m || !m->jit_code || !m->jit_debug ) return;
+	int count = 0;
+	int *starts = sorted_function_starts(m,&count);
+	if( starts == NULL ) return;
+	char path[64], name[512];
+	snprintf(path,sizeof(path),"/tmp/perf-%d.map",(int)getpid());
+	FILE *out = fopen(path,"a");
+	if( out ) {
+		for(int i=0;i<m->code->nfunctions;i++) if( m->jit_debug[i].offsets ) {
+			int start = m->jit_debug[i].start, end = next_function_start(starts,count,start,m->codesize);
+			function_name(m->code,m->code->functions+i,name,sizeof(name));
+			fprintf(out,"%llx %x %s\n",(unsigned long long)(uintptr_t)((unsigned char*)m->jit_code + start),end - start,name);
+		}
+		fclose(out);
+	}
+	free(starts);
+}
+
 void hl_gdb_jit_register( hl_module *m ) {
+	perf_map_write(m);
 	static const char shnames[] = "\0.text\0.symtab\0.strtab\0.shstrtab\0.debug_line\0.debug_info\0.debug_abbrev\0.debug_frame\0";
 	static const unsigned char debug_abbrev[] = {
 		1, 0x11, 0,       /* DW_TAG_compile_unit, no children */
