@@ -528,7 +528,10 @@ static void patch_jump( emit_ctx *ctx, int jpos ) {
 	if( after_block ) {
 		block_add_pred(ctx, ctx->current_block, b);
 	} else {
+		// The jump lands on the block this split starts, so its block is one of that block's predecessors: without it,
+		// the moves on the edge into the next block were placed where the jump skipped them.
 		if( !split_block(ctx) ) jit_assert();
+		block_add_pred(ctx, ctx->current_block, b);
 	}
 }
 
