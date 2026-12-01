@@ -157,6 +157,10 @@ OP_BEGIN
 	OP(OCatch,J,X,X)
 	OP(OCleanupTrap,R_NW,J,X)
 	OP(OEndCleanupTrap,R,X,X)
+	// p1 = an area of p2 bytes in the function's own frame, as bytes. Each op has its own area, the same each time it runs, live
+	// until the function returns: a call's results come back through one. The stack is scanned conservatively, so it may hold
+	// references, which OSetMem and OGetMem store and load.
+	OP(OStackArea,R,C,X)
 	// --
 	OP(OLast,X,X,X)
 OP_END

@@ -2432,6 +2432,10 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 	case OArraySize:
 		STORE(dst, LOAD_MEM(LOAD(ra),HL_WSIZE*2,&hlt_i32));
 		break;
+	case OStackArea:
+		// Reserved in the frame when registers are allocated, so running the op again (in a loop) takes no more stack.
+		STORE(dst, OFFSET(emit_gen_size(ctx, ALLOC_STACK, (o->p2 + HL_WSIZE - 1) & ~(HL_WSIZE - 1)), UNUSED, 0, 0));
+		break;
 	case ORef:
 		// The address of the register's home, as a value of its own.
 		STORE(dst, OFFSET(ra->home, UNUSED, 0, 0));
