@@ -172,6 +172,7 @@ struct _gc_pheader {
 	unsigned int scan_dirty_sources;
 	void *scan_profile;
 	void *measure;
+	void *cards;
 	gc_pheader *software_dirty_next;
 	int page_size;
 	int page_kind;
@@ -195,6 +196,8 @@ struct _gc_pheader {
 #define GC_NO_THREADS	4
 #define GC_FORCE_MAJOR	8
 #define GC_PROFILE_MEM  16
+// HL_GC_STRESS: every allocation takes the full path, where the collection it asks for is counted down.
+#define GC_STRESS		32
 
 static int gc_flags = 0;
 static gc_pheader *gc_level1_null[1<<GC_LEVEL1_BITS] = {NULL};
@@ -214,6 +217,11 @@ static int64 gc_measure_allocated_before;
 static double gc_measure_now( void );
 static void gc_measure_free_page( gc_pheader *ph );
 static void gc_measure_store( void *address, size_t bytes );
+// gc_cards.c: the card barrier of HL_GC_CARDS, its checker, and HL_GC_STRESS.
+static bool gc_cards_enabled;
+static void gc_cards_record( void *address, size_t bytes );
+static void gc_cards_free_page( gc_pheader *ph );
+static bool gc_stress_due( void );
 // The flag is also a generated allocation guard: incremental cycles cannot use TLABs.
 static uint64 gc_incremental_epoch;
 static bool gc_incremental_active = false;
@@ -905,6 +913,8 @@ static void gc_page_detach( gc_pheader *ph ) {
 	gc_stats.mark_bytes -= (ph->alloc.max_blocks + 7) >> 3;
 	free(ph->incremental_bmp);
 	ph->incremental_bmp = NULL;
+	// a page that leaves the heap holds no old block when it comes back
+	gc_cards_free_page(ph);
 }
 
 static void gc_free_page( gc_pheader *ph, int block_count ) {
@@ -1169,7 +1179,7 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) { (void
 #define GC_TLAB_TRACK_POLICY(X)
 #endif
 #define GC_TLAB_POLICY(X) \
-	X(gc_flags, GC_PROFILE|GC_FORCE_MAJOR, 4) \
+	X(gc_flags, GC_PROFILE|GC_FORCE_MAJOR|GC_STRESS, 4) \
 	X(gc_census_on, 1, 1) \
 	X(gc_arena_sites, 1, 1) \
 	X(gc_incremental_active, 1, 1) \
@@ -1793,6 +1803,7 @@ static void gc_mark_stack( void *start, void *end ) {
 
 #include "gc_incremental.c"
 #include "gc_measure.c"
+#include "gc_cards.c"
 
 static void gc_mark() {
 	gc_incremental_discard();
@@ -1855,6 +1866,7 @@ static void gc_mark() {
 	}
 	gc_measure_stamps[4] = gc_measure_now();
 	gc_measure_after_mark();
+	gc_cards_after_mark();
 	gc_allocator_after_mark();
 }
 
@@ -2284,7 +2296,7 @@ static void gc_check_mark() {
 		start_bytes = (int64)(bytes_limit * (gc_inc_start_percent / 100.0));
 		start_blocks = (int64)(blocks_limit * (gc_inc_start_percent / 100.0));
 	}
-	if( gc_is_active && (gc_incremental_active || gc_inc_reclaiming || m > start_bytes || b > start_blocks || (gc_flags & GC_FORCE_MAJOR)) ) {
+	if( gc_is_active && (gc_incremental_active || gc_inc_reclaiming || m > start_bytes || b > start_blocks || (gc_flags & GC_FORCE_MAJOR) || gc_stress_due()) ) {
 		// A mutator that outruns marking must eventually reclaim, even during continuous animation.
 		if( (gc_incremental_enabled || gc_incremental_active || gc_inc_reclaiming) && !(gc_flags & GC_FORCE_MAJOR) && m <= bytes_limit * 4 ) {
 			if( (!gc_incremental_active && !gc_inc_reclaiming) || gc_stats.total_allocated - gc_inc_last_step_bytes >= gc_inc_step_bytes )
@@ -2355,6 +2367,7 @@ static void hl_gc_init() {
 	gc_inc_start_percent = gc_inc_setting("HL_GC_INCREMENTAL_START_PERCENT",100,1,100);
 	gc_inc_step_bytes = gc_inc_setting("HL_GC_INCREMENTAL_STEP_BYTES",256<<10,64<<10,16<<20);
 	gc_measure_init();
+	gc_cards_init();
 #if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
 	const char *mark_serial = getenv("HL_GC_MARK_SERIAL");
 	gc_mark_serial = mark_serial && strcmp(mark_serial,"1") == 0;
@@ -2945,7 +2958,7 @@ HL_API int hl_gc_get_flags() {
 }
 
 HL_API void hl_gc_set_flags( int f ) {
-	gc_flags = f;
+	gc_flags = f | (gc_flags & GC_STRESS);
 }
 
 HL_API void hl_set_thread_flags( int flags, int mask ) {

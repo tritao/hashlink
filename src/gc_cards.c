@@ -1,0 +1,256 @@
+/* Included by gc.c. The card barrier a collection of the young blocks alone needs, and its checker. Neither changes
+ * what a major collection frees.
+ *
+ * HL_GC_CARDS=1 turns the write barrier on for the whole run: a store through gc_write.h, or one the JIT emits, sets
+ * a byte for each 512-byte card it writes to. A card byte only goes from 0 to 1 between two collections, by a plain
+ * store, so the barrier needs no atomic operation and exists on every platform and in debug builds.
+ *
+ * HL_GC_CARDS_VERIFY=1 checks the barrier at every major collection, after the mark. A block that was live at the
+ * last collection and holds a pointer to a block allocated since must hold it in a dirty card: a collection of the
+ * young blocks would otherwise never look at it, and free a live block. Each such word is a store that went round
+ * the barrier. They are reported by the type of the block that holds the word and the word's index, to stderr or to
+ * the file HL_GC_CARDS_FILE names (a %p in it is the process id):
+ *     GC-CARDS-MISS,collection=N,kind=K,type=NAME,word=W,count=C
+ * and HL_GC_CARDS_VERIFY=2 makes the first one fatal. A word of a block the mark scans without a layout counts when
+ * it holds the address of a young block, whether or not it is a pointer, as it does for the mark.
+ *
+ * HL_GC_STRESS=N runs a major collection every N allocations, with inline allocation off, so that the windows
+ * between an allocation and a store, a few instructions wide, meet a collection.
+ */
+
+#define GC_CARD_BITS 9
+
+typedef struct {
+	unsigned char *cards;
+	int cards_count;
+	// the marks of the last collection: the page's old blocks
+	unsigned char *prev;
+	int prev_blocks;
+} gc_cards_page;
+
+typedef struct {
+	hl_type *type;
+	int page_kind;
+	int word;
+	int64 count;
+} gc_cards_miss;
+
+#define GC_CARDS_MISSES 256
+
+static int gc_cards_verify;
+// HL_GC_CARDS_TEST_DROP=1 records nothing, to show that the checker reports a barrier that is missing.
+static bool gc_cards_test_drop;
+static FILE *gc_cards_out;
+static gc_cards_miss gc_cards_misses[GC_CARDS_MISSES];
+static int gc_cards_miss_count;
+static int64 gc_cards_miss_total, gc_cards_miss_dropped, gc_cards_checked_words;
+static int64 gc_stress_every, gc_stress_left;
+
+static FILE *gc_cards_open( const char *path ) {
+	const char *pid = path ? strstr(path,"%p") : NULL;
+	if( pid && strlen(path) < 900 ) {
+		char name[1024];
+#		ifdef HL_WIN
+		int id = (int)GetCurrentProcessId();
+#		else
+		int id = (int)getpid();
+#		endif
+		snprintf(name,sizeof(name),"%.*s%d%s",(int)(pid - path),path,id,pid + 2);
+		return fopen(name,"w");
+	}
+	return path && *path ? fopen(path,"w") : NULL;
+}
+
+static void gc_cards_init( void ) {
+	const char *cards = getenv("HL_GC_CARDS");
+	const char *verify = getenv("HL_GC_CARDS_VERIFY");
+	const char *stress = getenv("HL_GC_STRESS");
+	gc_cards_verify = verify ? atoi(verify) : 0;
+	gc_cards_enabled = gc_cards_verify > 0 || (cards && strcmp(cards,"1") == 0);
+	if( stress && atoll(stress) > 0 ) {
+		gc_stress_every = gc_stress_left = atoll(stress);
+		gc_flags |= GC_STRESS;
+	}
+	gc_cards_test_drop = getenv("HL_GC_CARDS_TEST_DROP") != NULL;
+	if( !gc_cards_enabled ) return;
+	if( gc_incremental_enabled || gc_measure_level >= 2 )
+		hl_fatal("HL_GC_CARDS uses the write barrier, which HL_GC_INCREMENTAL and HL_GC_MEASURE=2 also own");
+	if( gc_cards_verify ) {
+		gc_cards_out = gc_cards_open(getenv("HL_GC_CARDS_FILE"));
+		if( !gc_cards_out ) gc_cards_out = stderr;
+	}
+	hl_gc_write_barrier_active = 1;
+}
+
+static void gc_cards_free_page( gc_pheader *ph ) {
+	gc_cards_page *c = (gc_cards_page*)ph->cards;
+	if( !c ) return;
+	free(c->cards);
+	free(c->prev);
+	free(c);
+	ph->cards = NULL;
+}
+
+/* The barrier, on any thread and with no lock. A page gets its cards with the world stopped, at the first collection
+ * it lives through: before that it holds no old block, and a store into a young block needs no card. */
+static void gc_cards_record( void *address, size_t bytes ) {
+#	if defined(__GNUC__)
+	gc_pheader **level = __atomic_load_n(&GC_GET_LEVEL1(address),__ATOMIC_ACQUIRE);
+	gc_pheader *ph = __atomic_load_n(&level[(gc_hash(address)>>GC_MASK_BITS)&GC_LEVEL1_MASK],__ATOMIC_ACQUIRE);
+#	else
+	gc_pheader *ph = GC_GET_PAGE(address);
+#	endif
+	if( gc_cards_test_drop || !ph || !INPAGE(address,ph) ) return;
+	gc_cards_page *c = (gc_cards_page*)ph->cards;
+	if( !c ) return;
+	size_t offset = (size_t)((unsigned char*)address - ph->base);
+	size_t last = offset + bytes - 1;
+	if( last >= (size_t)ph->page_size ) last = (size_t)ph->page_size - 1;
+	unsigned char *cards = c->cards;
+	for(size_t card = offset >> GC_CARD_BITS; card <= last >> GC_CARD_BITS; card++)
+		if( !cards[card] ) cards[card] = 1;
+}
+
+static void gc_cards_miss_add( gc_pheader *ph, hl_type *type, int word ) {
+	gc_cards_miss_total++;
+	if( word > 64 ) word = 64; // the elements of an array are one place
+	for(int i=0;i<gc_cards_miss_count;i++) {
+		gc_cards_miss *m = &gc_cards_misses[i];
+		if( m->type == type && m->word == word && m->page_kind == ph->page_kind ) {
+			m->count++;
+			return;
+		}
+	}
+	if( gc_cards_miss_count == GC_CARDS_MISSES ) {
+		gc_cards_miss_dropped++;
+		return;
+	}
+	gc_cards_miss *m = &gc_cards_misses[gc_cards_miss_count++];
+	m->type = type;
+	m->page_kind = ph->page_kind;
+	m->word = word;
+	m->count = 1;
+}
+
+static bool gc_cards_was_marked( gc_pheader *ph, int bid ) {
+	gc_cards_page *c = (gc_cards_page*)ph->cards;
+	return c && c->prev && bid < c->prev_blocks && (c->prev[bid>>3] & (1<<(bid&7))) != 0;
+}
+
+// The words of an old block that survived, as gc_flush_mark reads them.
+static void gc_cards_check_block( gc_pheader *ph, int bid ) {
+	gc_allocator_page_data *p = &ph->alloc;
+	gc_cards_page *c = (gc_cards_page*)ph->cards;
+	void **block = (void**)(ph->base + bid * p->block_size);
+	void **start = block;
+	int nwords = (p->sizes ? p->sizes[bid] * p->block_size : p->block_size) / HL_WSIZE;
+	unsigned int *mark_bits = NULL;
+	hl_type *type = NULL;
+	int pos = 0;
+	if( ph->page_kind == MEM_KIND_DYNAMIC ) {
+		type = *(hl_type**)block;
+		if( !type ) return;
+		if( type->mark_bits && type->kind != HFUN ) {
+			mark_bits = type->mark_bits;
+			if( type->kind == HENUM ) {
+				mark_bits += ((venum*)block)->index;
+				block += 2;
+				nwords -= 2;
+			} else {
+				block++;
+				pos++;
+			}
+		}
+	}
+	for(;pos<nwords;pos++,block++) {
+		if( mark_bits && (mark_bits[pos >> 5] & (1 << (pos&31))) == 0 ) continue;
+		void *v = *block;
+		if( !v ) continue;
+		gc_pheader *target = GC_GET_PAGE(v);
+		if( !target || !INPAGE(v,target) ) continue;
+		int tid = gc_allocator_get_block_id(target,v);
+		if( tid < 0 || (target->bmp[tid>>3] & (1<<(tid&7))) == 0 ) continue;
+		gc_cards_checked_words++;
+		if( gc_cards_was_marked(target,tid) ) continue;
+		size_t card = (size_t)((unsigned char*)block - ph->base) >> GC_CARD_BITS;
+		if( c->cards[card] ) continue;
+		gc_cards_miss_add(ph,type,(int)(block - start));
+	}
+}
+
+static void gc_cards_type_name( hl_type *t, char *out, int size ) {
+	const uchar *name = NULL;
+	if( t && (t->kind == HOBJ || t->kind == HSTRUCT) && t->obj ) name = t->obj->name;
+	else if( t && t->kind == HENUM && t->tenum ) name = t->tenum->name;
+	int i = 0;
+	if( name )
+		for(;name[i] && i < size - 1;i++)
+			out[i] = name[i] < 127 && name[i] > 32 && name[i] != ',' ? (char)name[i] : '?';
+	out[i] = 0;
+}
+
+/* With the world stopped, after the mark and before anything is finalized or freed. */
+static void gc_cards_after_mark( void ) {
+	if( !gc_cards_enabled ) return;
+	int pid;
+	if( gc_cards_verify ) {
+		gc_cards_miss_count = 0;
+		gc_cards_miss_total = gc_cards_miss_dropped = gc_cards_checked_words = 0;
+		for(pid=0;pid<GC_PAGE_SLOTS;pid++)
+			for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
+				gc_allocator_page_data *p = &ph->alloc;
+				gc_cards_page *c = (gc_cards_page*)ph->cards;
+				if( !c || !c->prev || !MEM_HAS_PTR(ph->page_kind) ) continue;
+				for(int bid=p->first_block;bid<p->max_blocks && bid<c->prev_blocks;bid++) {
+					if( (c->prev[bid>>3] & (1<<(bid&7))) == 0 || (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) continue;
+					if( p->sizes && !p->sizes[bid] ) continue;
+					gc_cards_check_block(ph,bid);
+				}
+			}
+		for(int i=0;i<gc_cards_miss_count;i++) {
+			gc_cards_miss *m = &gc_cards_misses[i];
+			char name[128];
+			gc_cards_type_name(m->type,name,sizeof(name));
+			fprintf(gc_cards_out,"GC-CARDS-MISS,collection=%d,page_kind=%d,kind=%d,type=%s,word=%d,count=%lld\n",
+				gc_stats.mark_count + 1,m->page_kind,m->type ? (int)m->type->kind : -1,name,m->word,(long long)m->count);
+		}
+		fprintf(gc_cards_out,"GC-CARDS,collection=%d,checked=%lld,missed=%lld,places=%d,places_dropped=%lld\n",
+			gc_stats.mark_count + 1,(long long)gc_cards_checked_words,(long long)gc_cards_miss_total,gc_cards_miss_count,(long long)gc_cards_miss_dropped);
+		fflush(gc_cards_out);
+		if( gc_cards_verify >= 2 && gc_cards_miss_total ) hl_fatal("A pointer store went round the write barrier (GC-CARDS-MISS)");
+	}
+	// this collection's marks are the old blocks of the next, with every card clean
+	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
+			gc_cards_page *c = (gc_cards_page*)ph->cards;
+			int blocks = ph->alloc.max_blocks, bytes = (blocks + 7) >> 3;
+			int count = (ph->page_size + (1 << GC_CARD_BITS) - 1) >> GC_CARD_BITS;
+			if( !c ) {
+				c = (gc_cards_page*)calloc(1,sizeof(gc_cards_page));
+				if( !c ) out_of_memory("cards");
+			}
+			if( c->prev_blocks != blocks ) {
+				free(c->prev);
+				c->prev = (unsigned char*)malloc(bytes);
+				if( !c->prev ) out_of_memory("cards");
+				c->prev_blocks = blocks;
+			}
+			if( c->cards_count != count ) {
+				free(c->cards);
+				c->cards = (unsigned char*)malloc(count);
+				if( !c->cards ) out_of_memory("cards");
+				c->cards_count = count;
+			}
+			memcpy(c->prev,ph->bmp,bytes);
+			memset(c->cards,0,count);
+			ph->cards = c;
+		}
+}
+
+// Called where an allocation takes the collector's lock.
+static bool gc_stress_due( void ) {
+	if( !gc_stress_every ) return false;
+	if( --gc_stress_left > 0 ) return false;
+	gc_stress_left = gc_stress_every;
+	return true;
+}

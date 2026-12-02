@@ -72,6 +72,10 @@ static unsigned int gc_dirty_sources(gc_pheader *p) { (void)p; return 0; }
 /* Read by generated code; changed only with mutators suspended. */
 int hl_gc_write_barrier_active = 0;
 HL_API void hl_gc_write_barrier(void *address, size_t bytes) {
+	if( gc_cards_enabled ) {
+		if( bytes ) gc_cards_record(address,bytes);
+		return;
+	}
 #ifdef GC_INCREMENTAL_SOFTWARE
 	if( !__atomic_load_n(&hl_gc_write_barrier_active,__ATOMIC_RELAXED) || !bytes ) return;
 	if( gc_measure_level >= 2 ) {
