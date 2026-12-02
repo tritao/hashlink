@@ -74,6 +74,10 @@ int hl_gc_write_barrier_active = 0;
 HL_API void hl_gc_write_barrier(void *address, size_t bytes) {
 #ifdef GC_INCREMENTAL_SOFTWARE
 	if( !__atomic_load_n(&hl_gc_write_barrier_active,__ATOMIC_RELAXED) || !bytes ) return;
+	if( gc_measure_level >= 2 ) {
+		gc_measure_store(address,bytes);
+		return;
+	}
 	uintptr_t first = (uintptr_t)address, last = first + bytes - 1;
 	if( last < first ) return;
 	for(;;) {

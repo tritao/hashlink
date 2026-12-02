@@ -171,6 +171,7 @@ struct _gc_pheader {
 	unsigned int software_dirty;
 	unsigned int scan_dirty_sources;
 	void *scan_profile;
+	void *measure;
 	gc_pheader *software_dirty_next;
 	int page_size;
 	int page_kind;
@@ -204,6 +205,15 @@ static gc_pheader *gc_free_pheaders = NULL;
 static bool gc_latency_trace;
 static bool gc_scan_profile_enabled;
 static double gc_latency_finalizers;
+// gc_measure.c: HL_GC_MEASURE's level, and the clocks the allocator and the collection read for it.
+static int gc_measure_level;
+static double gc_measure_stamps[8];
+static double gc_measure_release, gc_measure_lazy_flush, gc_measure_live_sweep;
+static int gc_measure_lazy_flushes;
+static int64 gc_measure_allocated_before;
+static double gc_measure_now( void );
+static void gc_measure_free_page( gc_pheader *ph );
+static void gc_measure_store( void *address, size_t bytes );
 // The flag is also a generated allocation guard: incremental cycles cannot use TLABs.
 static uint64 gc_incremental_epoch;
 static bool gc_incremental_active = false;
@@ -903,6 +913,7 @@ static void gc_free_page( gc_pheader *ph, int block_count ) {
 	gc_free_page_memory(ph->base,ph->page_size);
 	free(ph->scan_profile);
 	ph->scan_profile = NULL;
+	gc_measure_free_page(ph);
 	ph->next_page = gc_free_pheaders;
 	gc_free_pheaders = ph;
 }
@@ -1781,6 +1792,7 @@ static void gc_mark_stack( void *start, void *end ) {
 }
 
 #include "gc_incremental.c"
+#include "gc_measure.c"
 
 static void gc_mark() {
 	gc_incremental_discard();
@@ -1798,6 +1810,7 @@ static void gc_mark() {
 	}
 	MZERO(mark_data,mark_bytes);
 	gc_allocator_before_mark(mark_data);
+	gc_measure_stamps[2] = gc_measure_now();
 	// push roots
 	for(i=0;i<gc_roots_count;i++) {
 		void *p = *gc_roots[i];
@@ -1825,6 +1838,7 @@ static void gc_mark() {
 		gc_mark_stack(&t->extra_stack_data,(void**)&t->extra_stack_data + t->extra_stack_size);
 	}
 
+	gc_measure_stamps[3] = gc_measure_now();
 	gc_mstack *st = &global_mark_stack;
 	if( gc_mark_threads <= 1 )
 		gc_flush_mark(st);
@@ -1839,6 +1853,8 @@ static void gc_mark() {
 				hl_fatal("assert");
 		}
 	}
+	gc_measure_stamps[4] = gc_measure_now();
+	gc_measure_after_mark();
 	gc_allocator_after_mark();
 }
 
@@ -1881,22 +1897,28 @@ static void gc_major() {
 
 	int time = TIMESTAMP(), dt;
 	double mark_started = hl_sys_time();
+	gc_measure_allocated_before = gc_stats.last_mark;
 	gc_stats.last_mark = gc_stats.total_allocated;
 	gc_stats.last_mark_allocs = gc_stats.allocation_count;
 	MZERO(gc_class_allocated,sizeof(gc_class_allocated));
 	MZERO(gc_class_allocations,sizeof(gc_class_allocations));
+	gc_measure_stamps[0] = gc_measure_now();
 	gc_stop_world(true);
+	gc_measure_stamps[1] = gc_measure_now();
 	gc_mark();
 	gc_census_after_mark(gc_stats.mark_count + 1);
 	gc_stop_world(false);
+	gc_measure_stamps[7] = gc_measure_now();
 	dt = TIMESTAMP() - time;
 	gc_stats.mark_count++;
 	gc_stats.mark_time += dt;
 	if( gc_live_ratio > 0 ) {
 		// Sweeping is lazy, so the pages' free space already reflects this mark.
+		double sweep_started = gc_measure_now();
 		gc_stats.free_memory = 0;
 		gc_iter_pages(count_free_memory);
 		gc_live_bytes = gc_stats.pages_total_memory - gc_stats.free_memory;
+		gc_measure_live_sweep = gc_measure_now() - sweep_started;
 	}
 	double mark_ms = (hl_sys_time() - mark_started) * 1000.0;
 	gc_stats.mark_duration_ms += mark_ms;
@@ -1916,6 +1938,7 @@ static void gc_major() {
 		last_profile.alloc_time = gc_stats.alloc_time;
 		last_profile.total_allocated = gc_stats.total_allocated;
 	}
+	gc_measure_report();
 }
 
 HL_API void hl_gc_major() {
@@ -2331,6 +2354,7 @@ static void hl_gc_init() {
 	gc_incremental_enabled = incremental && strcmp(incremental,"1") == 0;
 	gc_inc_start_percent = gc_inc_setting("HL_GC_INCREMENTAL_START_PERCENT",100,1,100);
 	gc_inc_step_bytes = gc_inc_setting("HL_GC_INCREMENTAL_STEP_BYTES",256<<10,64<<10,16<<20);
+	gc_measure_init();
 #if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
 	const char *mark_serial = getenv("HL_GC_MARK_SERIAL");
 	gc_mark_serial = mark_serial && strcmp(mark_serial,"1") == 0;

@@ -225,6 +225,7 @@ static void flush_emit_run( void *context, int pos, int count ) {
 
 static void flush_free_list( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
+	double measure_started = gc_measure_now();
 	p->released = 0; // a flushed page is about to be allocated from
 
 	int bid = p->first_block;
@@ -308,6 +309,10 @@ static void flush_free_list( gc_pheader *ph ) {
 #	endif
 	p->free = new_fl;
 	p->need_flush = false;
+	if( gc_measure_level ) {
+		gc_measure_lazy_flush += gc_measure_now() - measure_started;
+		gc_measure_lazy_flushes++;
+	}
 #ifdef __GC_DEBUG
 	if( ph->page_id == -1 ) {
 		int k;
@@ -584,13 +589,19 @@ static bool gc_empty_sweep_slice(double deadline, bool deferred) {
 		if( (!deferred || p->need_flush) && gc_page_is_empty(ph) ) {
 			if( GC_PID_PART(gc_empty_pid-1) != GC_LARGE_PART && ph->page_size <= gc_empty_budget-gc_empty_retained ) {
 				gc_empty_retained += ph->page_size;
-				if( !p->released ) gc_release_page_memory(ph);
+				if( !p->released ) {
+					double release_started = gc_measure_now();
+					gc_release_page_memory(ph);
+					gc_measure_release += gc_measure_now() - release_started;
+				}
 			} else {
 				gc_pheader *next = ph->next_page;
 				*gc_empty_link = next;
 				if( gc_free_pages[gc_empty_pid-1] == ph ) gc_free_pages[gc_empty_pid-1] = next;
 				free_freelist(&p->free);
+				double release_started = gc_measure_now();
 				gc_free_page(ph,p->max_blocks);
+				gc_measure_release += gc_measure_now() - release_started;
 				continue;
 			}
 		}
@@ -827,10 +838,12 @@ static void gc_allocator_after_mark() {
 	double finalizer_started = gc_latency_trace ? hl_sys_time() : 0;
 	gc_call_finalizers();
 	if( gc_latency_trace ) gc_latency_finalizers = hl_sys_time() - finalizer_started;
+	gc_measure_stamps[5] = gc_measure_now();
 #	ifdef GC_DEBUG
 	gc_clear_unmarked_mem();
 #	endif
 	gc_flush_empty_pages();
+	gc_measure_stamps[6] = gc_measure_now();
 }
 
 static void gc_get_stats( int *page_count, int *private_data ) {
