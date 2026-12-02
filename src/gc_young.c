@@ -18,7 +18,7 @@
  *     GC-YOUNG-MISS,collection=N,page_kind=P,kind=K,type=NAME,size=BYTES
  * and HL_GC_YOUNG_VERIFY=2 makes the first one fatal.
  * HL_GC_YOUNG_LOG=<file> (a %p in it is the process id) writes one line per collection:
- *     GC-YOUNG,n=N,full=0|1,pause_ms=T,marked_bytes=B,old_growth=G,dirty_cards=C,card_blocks=K
+ *     GC-YOUNG,n=N,full=0|1,pause_ms=T,marked_bytes=B,old_growth=G,dirty_cards=C,card_blocks=K,card_bytes=B,card_large_bytes=L
  */
 
 #define GC_YOUNG_CARD_BITS HL_GC_CARD_BITS
@@ -30,7 +30,9 @@ static FILE *gc_young_log;
 static int64 gc_young_old_growth;
 static int64 gc_young_live_after_full;
 static int gc_young_count, gc_young_full_count;
-static int64 gc_young_dirty_cards, gc_young_card_blocks;
+// what the cards gave the last young collection to follow: dirty cards, the old blocks on them and their bytes, and
+// the bytes of those over a card
+static int64 gc_young_dirty_cards, gc_young_card_blocks, gc_young_card_bytes, gc_young_card_large_bytes;
 static int64 gc_young_misses;
 // the bytes the last young collection marked
 static int64 gc_young_marked;
@@ -76,18 +78,17 @@ static void gc_young_init( void ) {
 	hl_gc_write_barrier_active = 1;
 }
 
-// With the verifier, every block the allocator hands out must be unmarked: one born marked is old, and the stores that
-// fill a new block take no barrier. A block handed out is no longer a revived one.
-static void gc_young_verify_taken( gc_pheader *ph, int bid, int count ) {
+/* Called by the allocator, under its lock, for each run of free blocks it hands out. With young collections the page is
+ * one that changed since the last collection, and the run's marks are cleared: a conservative word can mark a free
+ * block, and a block handed out marked would be old at birth, and the stores that fill a new block take no barrier. A
+ * young collection rebuilds only the free lists of the pages that changed, so another page's free blocks keep such
+ * marks until they are handed out. */
+static void gc_young_taken( gc_pheader *ph, int bid, int count ) {
+	if( !gc_young_enabled ) return;
+	ph->alloc.allocated = 1;
 	for(int b=bid;b<bid+count;b++) {
+		ph->bmp[b>>3] &= ~(1<<(b&7));
 		if( ph->young_revived ) ph->young_revived[b>>3] &= ~(1<<(b&7));
-		if( ph->bmp && (ph->bmp[b>>3] & (1<<(b&7))) ) {
-			FILE *out = gc_young_log ? gc_young_log : stderr;
-			fprintf(out,"GC-YOUNG-BORN-MARKED,collection=%d,page_kind=%d,block_size=%d,var=%d\n",gc_young_count,ph->page_kind,
-				ph->alloc.block_size,ph->alloc.sizes ? 1 : 0);
-			fflush(out);
-			if( gc_young_verify >= 2 ) hl_fatal("The allocator handed out a marked block (GC-YOUNG-BORN-MARKED)");
-		}
 	}
 }
 
@@ -195,7 +196,10 @@ static void gc_young_push_cards( void ) {
 					}
 					if( bid > pushed && (ph->bmp[bid>>3] & (1<<(bid&7))) ) {
 						void *block = ph->base + (size_t)bid * p->block_size;
+						size_t bytes = (size_t)units * p->block_size;
 						gc_young_card_blocks++;
+						gc_young_card_bytes += bytes;
+						if( bytes > (1 << GC_YOUNG_CARD_BITS) ) gc_young_card_large_bytes += bytes;
 						pushed = bid;
 						GC_PUSH_GEN(block,ph);
 					}
@@ -380,6 +384,12 @@ static void gc_young_before_full_mark( void ) {
 	gc_young_mask_cards(0);
 }
 
+// Once a collection is done with the pages: none has been allocated from since.
+static void gc_young_pages_settled( void ) {
+	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) ph->alloc.allocated = 0;
+}
+
 /* After any full mark, the collection's or one a tool asked for: every live block is old and no card is dirty. */
 static void gc_young_after_full_mark( void ) {
 	if( !gc_young_enabled ) return;
@@ -389,6 +399,7 @@ static void gc_young_after_full_mark( void ) {
 		gc_young_full_free_maps = NULL;
 	}
 	gc_young_clear_cards();
+	gc_young_pages_settled(); // a full collection flushes and sweeps every page
 	gc_young_finalizer_count = 0; // a full collection walks every finalizer block
 	gc_young_old_growth = 0;
 	gc_young_live_after_full = gc_marked_bytes;
@@ -465,9 +476,10 @@ static void gc_young_log_line( bool full, double pause ) {
 		fprintf(gc_young_log,"GC-YOUNG-STAGES,n=%d,stop_ms=%.4f,prepare_ms=%.4f,cards_ms=%.4f,roots_ms=%.4f,drain_ms=%.4f,sweep_ms=%.4f\n",
 			gc_young_count + gc_young_full_count,gc_young_stages[0] * 1000,gc_young_stages[1] * 1000,gc_young_stages[2] * 1000,
 			gc_young_stages[3] * 1000,gc_young_stages[4] * 1000,gc_young_stages[5] * 1000);
-	fprintf(gc_young_log,"GC-YOUNG,n=%d,full=%d,pause_ms=%.4f,marked_bytes=%lld,old_growth=%lld,live_after_full=%lld,dirty_cards=%lld,card_blocks=%lld\n",
+	fprintf(gc_young_log,"GC-YOUNG,n=%d,full=%d,pause_ms=%.4f,marked_bytes=%lld,old_growth=%lld,live_after_full=%lld,dirty_cards=%lld,card_blocks=%lld,card_bytes=%lld,card_large_bytes=%lld\n",
 		gc_young_count + gc_young_full_count,full ? 1 : 0,pause * 1000,(long long)(full ? gc_marked_bytes : gc_young_marked),(long long)gc_young_old_growth,
-		(long long)gc_young_live_after_full,(long long)gc_young_dirty_cards,(long long)gc_young_card_blocks);
+		(long long)gc_young_live_after_full,(long long)gc_young_dirty_cards,(long long)gc_young_card_blocks,
+		(long long)gc_young_card_bytes,(long long)gc_young_card_large_bytes);
 	fflush(gc_young_log);
 }
 
@@ -480,14 +492,18 @@ static void gc_young_collect( void ) {
 	gc_stop_world(true);
 	double stopped = hl_sys_time();
 	gc_young_count++;
-	int64 marked_before = gc_count_marked_bytes();
+	// Only the pages allocated from since the last collection hold young blocks, and only they can change: the rest is
+	// counted, flushed and swept as it was.
+	gc_young_collecting = true;
+	int64 marked_before = gc_count_marked_bytes(true);
 	unsigned char **free_maps = gc_young_verify ? gc_young_free_maps() : NULL;
 	// as gc_allocator_before_mark, without clearing the marks
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_free_pages[pid] = gc_pages[pid];
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) ph->alloc.need_flush = true;
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
+			if( ph->alloc.allocated ) ph->alloc.need_flush = true;
 	}
-	gc_young_dirty_cards = gc_young_card_blocks = 0;
+	gc_young_dirty_cards = gc_young_card_blocks = gc_young_card_bytes = gc_young_card_large_bytes = 0;
 	double prepared = hl_sys_time();
 	gc_young_push_cards();
 	double carded = hl_sys_time();
@@ -495,14 +511,14 @@ static void gc_young_collect( void ) {
 	double rooted = hl_sys_time();
 	gc_mark_drain();
 	double drained = hl_sys_time();
-	gc_young_marked = gc_marked_bytes - marked_before;
+	gc_young_marked = gc_count_marked_bytes(true) - marked_before;
 	gc_young_old_growth += gc_young_marked;
 	if( free_maps ) gc_young_check(free_maps);
 	double checked = hl_sys_time();
 	gc_young_clear_cards();
-	gc_young_collecting = true;
 	gc_allocator_after_mark();
 	gc_young_collecting = false;
+	gc_young_pages_settled();
 	double swept = hl_sys_time();
 	gc_stop_world(false);
 	double ended = hl_sys_time();

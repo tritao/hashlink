@@ -419,7 +419,7 @@ static void *gc_alloc_fixed_run( int oc, int part, int kind, int want, int *got,
 				ptr[i] = 0xCD;
 	}
 #	endif
-	if( gc_young_verify ) gc_young_verify_taken(ph,bid,taken);
+	gc_young_taken(ph,bid,taken);
 	gc_free_pages[pid] = ph;
 	return ptr;
 }
@@ -492,7 +492,7 @@ alloc_var:
 #		endif
 		ph->bmp[bid>>3] |= 1<<(bid&7);
 	}
-	if( gc_young_verify ) gc_young_verify_taken(ph,bid,1);
+	gc_young_taken(ph,bid,nblocks);
 	if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 	p->sizes[bid] = (unsigned char)nblocks;
 	gc_free_pages[pid] = ph;
@@ -514,6 +514,7 @@ static void *gc_allocator_alloc( int *size, int page_kind, int oc ) {
 		run->pos += run->count;
 		run->count = 0;
 		fl->current++;
+		ph->alloc.allocated = 1;
 		return ph->base;
 	}
 	if( sz <= GC_SIZES[GC_FIXED_PARTS-1] && page_kind != MEM_KIND_FINALIZER ) {
@@ -605,7 +606,8 @@ static bool gc_empty_sweep_slice(double deadline, bool deferred) {
 		gc_allocator_page_data *p = &ph->alloc;
 		// Allocation flushes the old marks and makes need_flush false before
 		// reusing slots. Such a page can contain fresh, unmarked live objects.
-		if( (!deferred || p->need_flush) && gc_page_is_empty(ph) ) {
+		// a young collection empties only pages allocated from since the last one: it unmarks nothing else
+		if( (!deferred || p->need_flush) && (!gc_young_collecting || p->allocated) && gc_page_is_empty(ph) ) {
 			if( GC_PID_PART(gc_empty_pid-1) != GC_LARGE_PART && ph->page_size <= gc_empty_budget-gc_empty_retained ) {
 				gc_empty_retained += ph->page_size;
 				if( !p->released ) {

@@ -245,7 +245,7 @@ static bool gc_young_full_due( void );
 static void gc_young_add_finalizer( void *block );
 static void gc_young_call_finalizers( void );
 static int gc_young_verify;
-static void gc_young_verify_taken( gc_pheader *ph, int bid, int count );
+static void gc_young_taken( gc_pheader *ph, int bid, int count );
 // The flag is also a generated allocation guard: incremental cycles cannot use TLABs.
 static uint64 gc_incremental_epoch;
 static bool gc_incremental_active = false;
@@ -1869,12 +1869,14 @@ static void gc_mark_from_roots() {
 }
 
 // The bytes of the marked blocks, from the mark bits after a mark: counting in the mark itself would cost on every
-// block it marks. A variable block has its bit on its first unit only.
-static int64 gc_count_marked_bytes() {
+// block it marks. A variable block has its bit on its first unit only. `allocated_only`: of the pages allocated from
+// since the last collection.
+static int64 gc_count_marked_bytes( bool allocated_only ) {
 	int64 total = 0;
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
 			gc_allocator_page_data *p = &ph->alloc;
+			if( allocated_only && !p->allocated ) continue;
 			unsigned char *bmp = ph->bmp;
 			if( !bmp ) continue;
 			int bytes = (p->max_blocks + 7) >> 3;
@@ -1917,7 +1919,8 @@ static void gc_mark_drain() {
 				hl_fatal("assert");
 		}
 	}
-	gc_marked_bytes = gc_young_enabled || gc_measure_level ? gc_count_marked_bytes() : 0;
+	// a young collection counts what it marked itself, on the pages that changed
+	if( !gc_young_collecting ) gc_marked_bytes = gc_young_enabled || gc_measure_level ? gc_count_marked_bytes(false) : 0;
 }
 
 static void gc_mark() {
