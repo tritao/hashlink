@@ -419,7 +419,7 @@ static void *gc_alloc_fixed_run( int oc, int part, int kind, int want, int *got,
 				ptr[i] = 0xCD;
 	}
 #	endif
-	if( gc_young_verify ) gc_young_check_unmarked(ph,bid,taken);
+	if( gc_young_verify ) gc_young_verify_taken(ph,bid,taken);
 	gc_free_pages[pid] = ph;
 	return ptr;
 }
@@ -492,7 +492,7 @@ alloc_var:
 #		endif
 		ph->bmp[bid>>3] |= 1<<(bid&7);
 	}
-	if( gc_young_verify ) gc_young_check_unmarked(ph,bid,1);
+	if( gc_young_verify ) gc_young_verify_taken(ph,bid,1);
 	if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 	p->sizes[bid] = (unsigned char)nblocks;
 	gc_free_pages[pid] = ph;

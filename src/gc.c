@@ -180,6 +180,8 @@ struct _gc_pheader {
 	unsigned char *young_cards;
 	// whether any of young_cards is set
 	unsigned char young_dirty;
+	// HL_GC_YOUNG_VERIFY's: a bit per block that a stale word marked while it was free
+	unsigned char *young_revived;
 	gc_pheader *software_dirty_next;
 	int page_size;
 	int page_kind;
@@ -234,6 +236,7 @@ static bool gc_young_enabled;
 static void gc_young_record( void *address, size_t bytes );
 static void gc_young_free_page( gc_pheader *ph );
 static void gc_young_attach_page( gc_pheader *ph );
+static void gc_young_before_full_mark( void );
 static void gc_young_after_full_mark( void );
 static void gc_young_init( void );
 static bool gc_young_collecting;
@@ -244,7 +247,7 @@ static bool gc_young_full_due( void );
 static void gc_young_add_finalizer( void *block );
 static void gc_young_call_finalizers( void );
 static int gc_young_verify;
-static void gc_young_check_unmarked( gc_pheader *ph, int bid, int count );
+static void gc_young_verify_taken( gc_pheader *ph, int bid, int count );
 // The flag is also a generated allocation guard: incremental cycles cannot use TLABs.
 static uint64 gc_incremental_epoch;
 static bool gc_incremental_active = false;
@@ -1921,6 +1924,7 @@ static void gc_mark_drain() {
 
 static void gc_mark() {
 	gc_incremental_discard();
+	gc_young_before_full_mark();
 	gc_allocator_before_mark();
 	gc_measure_stamps[2] = gc_measure_now();
 	gc_mark_from_roots();
