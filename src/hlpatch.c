@@ -665,6 +665,9 @@ static bool validate_function( hl_module *m, hl_patch *patch, patch_layout *layo
 			if(!valid_reg(f,p[0])||!valid_reg(f,p[1])){*error="Invalid register operands";return false;}break;
 		case OUDiv:case OUMod:case OGetI8:case OGetI16:case OGetMem:case OSetI8:case OSetI16:case OSetMem:case ORefOffset:
 			if(!valid_reg(f,p[0])||!valid_reg(f,p[1])||!valid_reg(f,p[2])){*error="Invalid register operands";return false;}break;
+		// An area of the frame: the JIT reserves it as it compiles the patched function, as at load.
+		case OStackArea:
+			if(!valid_reg(f,p[0])||p[1]<=0){*error="Invalid stack area";return false;}break;
 		case OTrap: case OCleanupTrap:
 			if(!valid_reg(f,p[0])||p[1]<0||i+1+p[1]>=f->instruction_count){*error="Invalid trap operands";return false;}
 			break;
