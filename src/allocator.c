@@ -507,6 +507,13 @@ static void *gc_allocator_alloc( int *size, int page_kind, int oc ) {
 		sz += (-sz) & (GC_PAGE_SIZE - 1);
 		*size = sz;
 		gc_pheader *ph = gc_allocator_new_page(GC_PID(oc,GC_LARGE_PART,page_kind),sz,sz,page_kind,false);
+		// The page is its one block, taken as any other: left on the free list, it would count as free memory, and a
+		// flush with young collections would clear its mark as a free block's.
+		gc_freelist *fl = &ph->alloc.free;
+		gc_fl *run = GET_FL(fl,fl->current);
+		run->pos += run->count;
+		run->count = 0;
+		fl->current++;
 		return ph->base;
 	}
 	if( sz <= GC_SIZES[GC_FIXED_PARTS-1] && page_kind != MEM_KIND_FINALIZER ) {
