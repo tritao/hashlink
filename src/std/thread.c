@@ -640,7 +640,7 @@ HL_PRIM void hl_tls_free( hl_tls *l ) {
 
 HL_PRIM void hl_tls_set( hl_tls *l, void *v ) {
 #	if !defined(HL_THREADS)
-	l->value = v;
+	hl_gc_store_ref(&l->value,v,&hlt_dyn);
 #	else
 	if( l->gc ) {
 		void **store = _tls_get(l);
