@@ -426,6 +426,8 @@ static void gc_measure_report( void ) {
 	gc_measure_list(f,"hist_pages",t->hist_pages,11);
 	gc_measure_list(f,"hist_bytes",t->hist_bytes,11);
 	if( gc_measure_level >= 2 ) {
+		// Level 2 counts stores through the software write barrier only (gc_measure_init), which MSVC builds lack.
+#		ifdef GC_INCREMENTAL_SOFTWARE
 		fprintf(f,",stores_single=%lld,stores_range=%lld,stores_range_bytes=%lld,stores_outside=%lld,stores_old=%lld,stores_young=%lld",
 			(long long)__atomic_exchange_n(&gc_measure_stores.single,0,__ATOMIC_RELAXED),
 			(long long)__atomic_exchange_n(&gc_measure_stores.range,0,__ATOMIC_RELAXED),
@@ -433,6 +435,7 @@ static void gc_measure_report( void ) {
 			(long long)__atomic_exchange_n(&gc_measure_stores.outside,0,__ATOMIC_RELAXED),
 			(long long)__atomic_exchange_n(&gc_measure_stores.old_target,0,__ATOMIC_RELAXED),
 			(long long)__atomic_exchange_n(&gc_measure_stores.young_target,0,__ATOMIC_RELAXED));
+#		endif
 		fprintf(f,",dirty_any_pages=%lld,dirty_old_pages=%lld,dirty_cards=%lld,rescan_any_bytes=%lld,rescan_old_bytes=%lld,rescan_card_bytes=%lld,dirty_cards_any=%lld,rescan_card_any_bytes=%lld",
 			(long long)t->dirty_any_pages,(long long)t->dirty_old_pages,(long long)t->dirty_cards,
 			(long long)t->rescan_any_bytes,(long long)t->rescan_old_bytes,(long long)t->rescan_card_bytes,
