@@ -471,8 +471,10 @@ HL_PRIM varray* hl_type_enum_values( hl_type *t ) {
 	int i;
 	for( i=0; i<t->tenum->nconstructs;i++) {
 		hl_enum_construct *c = t->tenum->constructs + i;
-		if(c->nparams == 0)
-			hl_aptr(a,venum*)[i] = hl_alloc_enum(t, i);
+		if( c->nparams == 0 ) {
+			venum *value = hl_alloc_enum(t, i); // can collect: the store below needs the barrier
+			hl_gc_store_ref(&hl_aptr(a,venum*)[i],value,t);
+		}
 	}
 	return a;
 }
@@ -664,7 +666,10 @@ HL_PRIM varray *hl_enum_parameters( venum *e ) {
 	int i;
 	a = hl_alloc_array(&hlt_dyn,c->nparams);
 	for(i=0;i<c->nparams;i++)
-		hl_aptr(a,vdynamic*)[i] = hl_make_dyn((char*)e+c->offsets[i],c->params[i]);
+	{
+		vdynamic *value = hl_make_dyn((char*)e+c->offsets[i],c->params[i]); // can collect: the store needs the barrier
+		hl_gc_store_ref(&hl_aptr(a,vdynamic*)[i],value,&hlt_dyn);
+	}
 	return a;
 }
 

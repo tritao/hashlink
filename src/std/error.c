@@ -258,7 +258,9 @@ HL_PRIM varray *hl_exception_stack() {
 		int size = 512;
 		uchar *str = hl_setup.resolve_symbol(addr, sym, &size);
 		if( str == NULL ) continue;
-		hl_aptr(a,vbyte*)[pos++] = hl_copy_bytes((vbyte*)str,sizeof(uchar)*(size+1));
+		// the copy can collect, so the array may be old by the time it is stored into
+		vbyte *copy = hl_copy_bytes((vbyte*)str,sizeof(uchar)*(size+1));
+		hl_gc_store_ref(&hl_aptr(a,vbyte*)[pos++],copy,&hlt_bytes);
 	}
 	a->size = pos;
 	return a;

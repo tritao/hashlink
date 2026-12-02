@@ -262,7 +262,8 @@ HL_PRIM void *hl_wrapper_call( void *_c, void **args, vdynamic *ret ) {
 		for(i=0;i<tfun->nargs;i++) {
 			hl_type *t = tfun->args[i];
 			void *v = hl_is_ptr(t) ? args + i : args[i];
-			hl_aptr(a,void*)[i] = hl_make_dyn(v,t);
+			vdynamic *value = hl_make_dyn(v,t); // can collect: the store needs the barrier
+			hl_gc_store_ref(&hl_aptr(a,void*)[i],value,&hlt_dyn);
 		}
 		if( w->hasValue )
 			vargs[p++] = (vdynamic*)w->value;
