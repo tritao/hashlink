@@ -82,16 +82,13 @@ static void gc_young_init( void ) {
 
 /* Called by the allocator, under its lock, for each run of free blocks it hands out. With young collections the page is
  * one that changed since the last collection, and the run's marks are cleared: a conservative word can mark a free
- * block, and a block handed out marked would be old at birth, and the stores that fill a new block take no barrier. A
- * young collection rebuilds only the free lists of the pages that changed, so another page's free blocks keep such
- * marks until they are handed out. */
+ * block, and a block handed out marked would be old at birth, and the stores that fill a new block take no barrier.
+ * Free blocks keep such marks until then, which only keeps their page from counting as empty. */
 static void gc_young_taken( gc_pheader *ph, int bid, int count ) {
 	if( !gc_young_enabled ) return;
 	ph->alloc.allocated = 1;
-	for(int b=bid;b<bid+count;b++) {
-		ph->bmp[b>>3] &= ~(1<<(b&7));
-		if( ph->young_revived ) ph->young_revived[b>>3] &= ~(1<<(b&7));
-	}
+	gc_bits_clear(ph->bmp,bid,count);
+	if( ph->young_revived ) gc_bits_clear(ph->young_revived,bid,count);
 }
 
 // Called by gc_alloc_var, under the collector's lock.
@@ -141,15 +138,13 @@ static int gc_young_block_of( gc_pheader *ph, size_t offset ) {
 	return bid;
 }
 
-/* The barrier, on any thread and with no lock: the cards of the bytes stored that hold an old block become dirty.
- * Compiled code marks the card of the first byte only: a young collection follows the whole of each old block on a dirty
- * card, so one card of the block stored into is enough. */
+/* The barrier, on any thread and with no lock: the card of the first byte stored becomes dirty if it holds an old block.
+ * A store lies in one block, and a young collection follows the whole of each old block on a dirty card, so one card of
+ * the block stored into is enough. Compiled code and hl_gc_record_write do the same inline. */
 static void gc_young_record( void *address, size_t bytes ) {
-	uintptr_t first = (uintptr_t)address >> GC_YOUNG_CARD_BITS, last = ((uintptr_t)address + bytes - 1) >> GC_YOUNG_CARD_BITS;
-	for(uintptr_t card=first;card<=last;card++) {
-		unsigned char *entry = hl_gc_card_table + (card & HL_GC_CARD_MASK);
-		if( *entry == HL_GC_CARD_OLD ) *entry = HL_GC_CARD_DIRTY;
-	}
+	(void)bytes;
+	unsigned char *entry = hl_gc_card_table + (((uintptr_t)address >> GC_YOUNG_CARD_BITS) & HL_GC_CARD_MASK);
+	if( *entry == HL_GC_CARD_OLD ) *entry = HL_GC_CARD_DIRTY;
 }
 
 // Called by the mark for each block it scans, which is old from now on: its cards hold an old block.
@@ -357,7 +352,7 @@ static void gc_young_free_maps_release( unsigned char **maps ) {
 }
 
 /* A mark that a conservative word leads to a free block follows that block's stale words, to blocks freed since and
- * maybe allocated again as young ones; its marks on free blocks are cleared again when the page's free list is rebuilt.
+ * maybe allocated again as young ones; its marks on free blocks are cleared when the blocks are handed out.
  * The revived block is garbage, and stays marked until a full collection finds it unreachable, so it may hold words to
  * young blocks that no barrier recorded, and a later check reaching it through the same stale word would report those.
  * After each mark, the revived blocks are the marked ones that were free before it, or revived already; the check leaves

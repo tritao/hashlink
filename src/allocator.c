@@ -223,6 +223,23 @@ static void flush_emit_run( void *context, int pos, int count ) {
 	freelist_append((gc_freelist*)context,pos,count);
 }
 
+// Clears the bits [from, from + count) of a bitmap, whole bytes at once.
+static void gc_bits_clear( unsigned char *bits, int from, int count ) {
+	int to = from + count;
+	while( from < to && (from & 7) ) {
+		bits[from>>3] &= ~(1<<(from&7));
+		from++;
+	}
+	if( to - from >= 8 ) {
+		memset(bits + (from>>3),0,(size_t)((to - from) >> 3));
+		from += (to - from) & ~7;
+	}
+	while( from < to ) {
+		bits[from>>3] &= ~(1<<(from&7));
+		from++;
+	}
+}
+
 static void flush_free_list( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
 	double measure_started = gc_measure_now();
@@ -238,14 +255,8 @@ static void flush_free_list( gc_pheader *ph ) {
 	gc_fl *reuse = reuse_index < old_fl.count ? GET_FL(&old_fl,reuse_index++) : NULL;
 	int next_bid = reuse ? reuse->pos : -1;
 	unsigned char *bmp = ph->bmp;
-	// The old free runs stay free whatever their marks say, and a conservative word can mark a free block. Marks that
-	// outlive the collection (young collections) would make the next block allocated there old at birth, and the stores
-	// that fill a new block take no barrier: so a free block is unmarked.
-	if( gc_young_enabled && bmp )
-		for(int k=old_fl.current;k<old_fl.count;k++) {
-			gc_fl *run = GET_FL(&old_fl,k);
-			for(int b=run->pos;b<run->pos+run->count;b++) bmp[b>>3] &= ~(1<<(b&7));
-		}
+	// The old free runs stay free whatever their marks say: a conservative word can mark a free block, and with young
+	// collections the mark stays until the block is handed out, which clears it (gc_young_taken).
 
 	if( !p->sizes ) {
 		// A fixed-class page: its free runs are the unmarked blocks and the old free runs, found a word at a time.

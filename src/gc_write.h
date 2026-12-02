@@ -19,6 +19,13 @@ HL_API unsigned char *hl_gc_card_table;
 #	define HL_GC_CARD_MASK (((uintptr_t)1 << 23) - 1)
 #endif
 static HL_INLINE void hl_gc_record_write(void *address, size_t bytes) {
+	unsigned char *cards = hl_gc_card_table;
+	if( cards ) {
+		// young collections: the store lies in one block, and one of its cards is enough (gc_young.c)
+		unsigned char *entry = cards + (((uintptr_t)address >> HL_GC_CARD_BITS) & HL_GC_CARD_MASK);
+		if( bytes && *entry == HL_GC_CARD_OLD ) *entry = HL_GC_CARD_DIRTY;
+		return;
+	}
 #if defined(__GNUC__)
 	if( __atomic_load_n(&hl_gc_write_barrier_active,__ATOMIC_RELAXED) )
 #else
