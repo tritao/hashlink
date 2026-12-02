@@ -36,7 +36,9 @@ typedef struct {
 	// which sources reach each block, for this collection
 	unsigned char *src;
 	int src_blocks;
+	// cards with a store into an old block, and cards with any store
 	unsigned char *cards;
+	unsigned char *cards_any;
 	int cards_bytes;
 	unsigned int dirty_any;
 	unsigned int dirty_old;
@@ -92,6 +94,7 @@ static void gc_measure_free_page( gc_pheader *ph ) {
 	free(m->prev);
 	free(m->src);
 	free(m->cards);
+	free(m->cards_any);
 	free(m);
 	ph->measure = NULL;
 }
@@ -127,13 +130,14 @@ static void gc_measure_store( void *address, size_t bytes ) {
 			while( bid > p->first_block && p->sizes[bid] == 0 ) bid--;
 		old = m->prev && bid < m->prev_blocks && (m->prev[bid>>3] & (1<<(bid&7))) != 0;
 		if( !m->dirty_any ) __atomic_store_n(&m->dirty_any,1,__ATOMIC_RELAXED);
-		if( old ) {
-			if( !m->dirty_old ) __atomic_store_n(&m->dirty_old,1,__ATOMIC_RELAXED);
-			int64 last = (int64)offset + (int64)bytes - 1;
-			if( last >= ph->page_size ) last = ph->page_size - 1;
-			for(int card = offset >> GC_MEASURE_CARD_BITS; card <= (int)(last >> GC_MEASURE_CARD_BITS); card++)
-				if( (card >> 3) < m->cards_bytes && (m->cards[card>>3] & (1<<(card&7))) == 0 )
-					__atomic_fetch_or(&m->cards[card>>3],(unsigned char)(1<<(card&7)),__ATOMIC_RELAXED);
+		if( old && !m->dirty_old ) __atomic_store_n(&m->dirty_old,1,__ATOMIC_RELAXED);
+		int64 last = (int64)offset + (int64)bytes - 1;
+		if( last >= ph->page_size ) last = ph->page_size - 1;
+		for(int card = offset >> GC_MEASURE_CARD_BITS; card <= (int)(last >> GC_MEASURE_CARD_BITS); card++) {
+			if( (card >> 3) >= m->cards_bytes ) break;
+			unsigned char bit = (unsigned char)(1<<(card&7));
+			if( (m->cards_any[card>>3] & bit) == 0 ) __atomic_fetch_or(&m->cards_any[card>>3],bit,__ATOMIC_RELAXED);
+			if( old && (m->cards[card>>3] & bit) == 0 ) __atomic_fetch_or(&m->cards[card>>3],bit,__ATOMIC_RELAXED);
 		}
 	}
 	__atomic_add_fetch(old ? &gc_measure_stores.old_target : &gc_measure_stores.young_target,1,__ATOMIC_RELAXED);
@@ -155,7 +159,7 @@ typedef struct {
 	int64 hist_pages[11], hist_bytes[11];
 	int64 pages, page_bytes;
 	int64 dirty_any_pages, dirty_old_pages, dirty_cards;
-	int64 rescan_any_bytes, rescan_old_bytes, rescan_card_bytes;
+	int64 rescan_any_bytes, rescan_old_bytes, rescan_card_bytes, rescan_card_any_bytes, dirty_cards_any;
 	int64 stack_bytes;
 } gc_measure_totals;
 
@@ -259,9 +263,11 @@ static void gc_measure_page_tally( gc_pheader *ph, gc_measure_totals *t ) {
 			if( m->cards ) {
 				int64 start = (int64)bid * p->block_size, end = start + size;
 				for(int64 card = start >> GC_MEASURE_CARD_BITS; card <= (end - 1) >> GC_MEASURE_CARD_BITS; card++) {
-					if( (card >> 3) >= m->cards_bytes || (m->cards[card>>3] & (1<<(card&7))) == 0 ) continue;
+					if( (card >> 3) >= m->cards_bytes || (m->cards_any[card>>3] & (1<<(card&7))) == 0 ) continue;
 					int64 from = card << GC_MEASURE_CARD_BITS, to = from + (1 << GC_MEASURE_CARD_BITS);
-					t->rescan_card_bytes += (to < end ? to : end) - (from > start ? from : start);
+					int64 overlap = (to < end ? to : end) - (from > start ? from : start);
+					t->rescan_card_any_bytes += overlap;
+					if( m->cards[card>>3] & (1<<(card&7)) ) t->rescan_card_bytes += overlap;
 				}
 			}
 		}
@@ -300,8 +306,10 @@ static void gc_measure_page_tally( gc_pheader *ph, gc_measure_totals *t ) {
 		t->dirty_old_pages++;
 		t->rescan_old_bytes += old_bytes;
 	}
-	for(int i=0;i<m->cards_bytes;i++)
+	for(int i=0;i<m->cards_bytes;i++) {
 		t->dirty_cards += gc_popcount8(m->cards[i]);
+		t->dirty_cards_any += gc_popcount8(m->cards_any[i]);
+	}
 	int64 usable = (int64)(p->max_blocks - p->first_block) * p->block_size;
 	int bucket = usable > 0 ? (int)((live * 10 + usable - 1) / usable) : 0;
 	if( bucket > 10 ) bucket = 10;
@@ -327,11 +335,14 @@ static void gc_measure_page_keep( gc_pheader *ph ) {
 		int cards = (((ph->page_size + (1 << GC_MEASURE_CARD_BITS) - 1) >> GC_MEASURE_CARD_BITS) + 7) >> 3;
 		if( m->cards_bytes != cards ) {
 			free(m->cards);
+			free(m->cards_any);
 			m->cards = (unsigned char*)malloc(cards);
-			if( !m->cards ) out_of_memory("measure");
+			m->cards_any = (unsigned char*)malloc(cards);
+			if( !m->cards || !m->cards_any ) out_of_memory("measure");
 			m->cards_bytes = cards;
 		}
 		memset(m->cards,0,cards);
+		memset(m->cards_any,0,cards);
 	}
 }
 
@@ -421,9 +432,10 @@ static void gc_measure_report( void ) {
 			(long long)__atomic_exchange_n(&gc_measure_stores.outside,0,__ATOMIC_RELAXED),
 			(long long)__atomic_exchange_n(&gc_measure_stores.old_target,0,__ATOMIC_RELAXED),
 			(long long)__atomic_exchange_n(&gc_measure_stores.young_target,0,__ATOMIC_RELAXED));
-		fprintf(f,",dirty_any_pages=%lld,dirty_old_pages=%lld,dirty_cards=%lld,rescan_any_bytes=%lld,rescan_old_bytes=%lld,rescan_card_bytes=%lld",
+		fprintf(f,",dirty_any_pages=%lld,dirty_old_pages=%lld,dirty_cards=%lld,rescan_any_bytes=%lld,rescan_old_bytes=%lld,rescan_card_bytes=%lld,dirty_cards_any=%lld,rescan_card_any_bytes=%lld",
 			(long long)t->dirty_any_pages,(long long)t->dirty_old_pages,(long long)t->dirty_cards,
-			(long long)t->rescan_any_bytes,(long long)t->rescan_old_bytes,(long long)t->rescan_card_bytes);
+			(long long)t->rescan_any_bytes,(long long)t->rescan_old_bytes,(long long)t->rescan_card_bytes,
+			(long long)t->dirty_cards_any,(long long)t->rescan_card_any_bytes);
 	}
 	fprintf(f,"\n");
 	fflush(f);
