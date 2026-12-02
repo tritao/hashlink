@@ -238,8 +238,8 @@ static int gc_arena_copies = 0;
 static void gc_young_after_full_mark( void );
 static void gc_young_init( void );
 static bool gc_young_collecting;
-// allocation between two young collections
-static int64 gc_young_trigger = 32 << 20;
+// allocation between two young collections when HL_GC_YOUNG_TRIGGER sets it; 0: at the collector's own trigger
+static int64 gc_young_trigger = 0;
 static void gc_young_collect( void );
 static bool gc_young_full_due( void );
 static void gc_young_add_finalizer( void *block );
@@ -2384,7 +2384,9 @@ static void gc_check_mark() {
 		start_blocks = (int64)(blocks_limit * (gc_inc_start_percent / 100.0));
 	}
 	if( gc_young_enabled ) {
-		if( gc_is_active && (m > gc_young_trigger || gc_stress_due() || (gc_flags & GC_FORCE_MAJOR)) ) {
+		// at the points the default collector would collect, each collection costing what is young
+		bool due = gc_young_trigger ? m > gc_young_trigger : m > bytes_limit || b > blocks_limit;
+		if( gc_is_active && (due || gc_stress_due() || (gc_flags & GC_FORCE_MAJOR)) ) {
 			if( (gc_flags & GC_FORCE_MAJOR) || gc_young_full_due() )
 				gc_major();
 			else

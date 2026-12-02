@@ -643,7 +643,7 @@ static bool gc_incremental_step_unbudgeted_locked(double budget_micros) {
 }
 
 HL_API double hl_gc_trigger_bytes(void) {
-	if( gc_young_enabled ) return (double)gc_young_trigger;
+	if( gc_young_enabled && gc_young_trigger ) return (double)gc_young_trigger;
 	double trigger = gc_stats.pages_total_memory * gc_mark_threshold;
 	return trigger < gc_min_trigger_bytes ? (double)gc_min_trigger_bytes : trigger;
 }

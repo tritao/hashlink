@@ -10,7 +10,9 @@
  * card that holds an old block dirty; a young collection follows the old blocks on the dirty cards of the heap's pages.
  * A young collection must not miss a store: tests/integration/test-gc-cards.sh checks the barrier's coverage.
  *
- * HL_GC_YOUNG_TRIGGER=<bytes>: allocation between two young collections (32 MB). A full collection runs instead once
+ * Young collections come where the default collector would collect (HL_GC_MIN_TRIGGER, the mark threshold, or live x
+ * the ratio hl_gc_set_live_ratio sets), and cost what is young; HL_GC_YOUNG_TRIGGER=<bytes> sets the allocation between
+ * two instead. A full collection runs instead once
  * the bytes that young collections kept since the last full one pass max(HL_GC_MIN_TRIGGER, live x ratio), the ratio
  * being the one hl_gc_set_live_ratio sets, or 0.5.
  * HL_GC_YOUNG_VERIFY=1 checks each young collection against a full mark from scratch: a block the full mark reaches
