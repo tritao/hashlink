@@ -3,8 +3,8 @@
  *
  * HL_GC_MEASURE=1 writes one `GC-MEASURE,key=value,...` line per major collection, to the file HL_GC_MEASURE_FILE
  * names (a %p in it is the process id) or to stderr:
- *   - the pause by stage (stop, prepare, roots, mark, finalizers, empty pages, of which memory release, resume), the
- *     full sweep that hl_gc_set_live_ratio asks for after it, and the lazy free-list rebuilds since the last line;
+ *   - the pause by stage (stop, prepare, roots, mark, finalizers, empty pages, of which memory release, resume)
+ *     and the lazy free-list rebuilds since the last line;
  *   - the blocks that were allocated since the last collection and survive this one (young), against the rest (old);
  *   - the live bytes by how a mark scans them: by a layout, word by word (raw, array, closure, other), or not at all;
  *   - the live blocks a pointer without a layout reaches (a moving collector would have to pin them), by source, and
@@ -402,8 +402,9 @@ static void gc_measure_report( void ) {
 	fprintf(f,",pause_ms=%.4f,stop_ms=%.4f,prepare_ms=%.4f,roots_ms=%.4f,mark_ms=%.4f,finalizers_ms=%.4f,empty_ms=%.4f,release_ms=%.4f,resume_ms=%.4f",
 		(s[7] - s[0] - walk) * 1000, (s[1] - s[0]) * 1000, (s[2] - s[1]) * 1000, (s[3] - s[2]) * 1000, (s[4] - s[3]) * 1000,
 		finalizers * 1000, (s[6] - s[5]) * 1000, gc_measure_release * 1000, (s[7] - s[6]) * 1000);
-	fprintf(f,",live_sweep_ms=%.4f,lazy_flush_ms=%.4f,lazy_flushes=%d,measure_ms=%.4f",
-		gc_measure_live_sweep * 1000, gc_measure_lazy_flush * 1000, gc_measure_lazy_flushes, walk * 1000);
+	fprintf(f,",lazy_flush_ms=%.4f,lazy_flushes=%d,measure_ms=%.4f",
+		gc_measure_lazy_flush * 1000, gc_measure_lazy_flushes, walk * 1000);
+	fprintf(f,",marked_bytes=%lld",(long long)gc_marked_bytes);
 	fprintf(f,",allocated=%lld,pages=%lld,page_bytes=%lld,stack_bytes=%lld",
 		(long long)(gc_stats.total_allocated - gc_measure_allocated_before),(long long)t->pages,(long long)t->page_bytes,(long long)t->stack_bytes);
 	fprintf(f,",live_blocks=%lld,live_bytes=%lld,young_blocks=%lld,young_bytes=%lld,old_before_blocks=%lld,old_before_bytes=%lld",
@@ -439,6 +440,6 @@ static void gc_measure_report( void ) {
 	}
 	fprintf(f,"\n");
 	fflush(f);
-	gc_measure_release = gc_measure_lazy_flush = gc_measure_live_sweep = 0;
+	gc_measure_release = gc_measure_lazy_flush = 0;
 	gc_measure_lazy_flushes = 0;
 }

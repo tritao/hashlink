@@ -472,7 +472,8 @@ alloc_var:
 				ptr[i] = 0xCD;
 	}
 #	endif
-	if( ph->bmp ) {
+	// A variable block is born marked, except with young collections, where unmarked is what young means.
+	if( ph->bmp && !gc_young_enabled ) {
 #		ifdef GC_DEBUG
 		int i;
 		for(i=0;i<nblocks;i++) {
@@ -765,15 +766,15 @@ static void gc_call_finalizers(){
 	}
 }
 
-static void gc_allocator_before_mark( unsigned char *mark_cur ) {
+static void gc_allocator_before_mark( void ) {
 	int pid;
 	for(pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_pheader *p = gc_pages[pid];
 		gc_free_pages[pid] = p;
 		while( p ) {
-			p->bmp = mark_cur;
+			p->bmp = p->mark_bmp;
+			MZERO(p->bmp,(p->alloc.max_blocks + 7) >> 3);
 			p->alloc.need_flush = true;
-			mark_cur += (p->alloc.max_blocks + 7) >> 3;
 			p = p->next_page;
 		}
 	}

@@ -141,7 +141,7 @@ int gc_allocator_get_block_id( gc_pheader *page, void *block );
 int gc_allocator_get_block_id_interior( gc_pheader *page, void **block );
 
 // Called before marking starts: should update each page "bmp" with mark_bits
-void gc_allocator_before_mark( unsigned char *mark_bits );
+void gc_allocator_before_mark( void );
 
 // Called when marking ends: should call finalizers, sweep unused blocks and free empty pages
 void gc_allocator_after_mark();
@@ -164,7 +164,10 @@ void gc_iter_live_blocks( gc_pheader *p, gc_block_iterator i );
 struct _gc_pheader {
 	// const
 	unsigned char *base;
+	// the mark bits the collector reads: mark_bmp, or the incremental collector's own during its cycles
 	unsigned char *bmp;
+	// the page's mark bits, kept from one collection to the next
+	unsigned char *mark_bmp;
 	unsigned char *incremental_bmp;
 	uint64 incremental_epoch;
 	unsigned char *validation_bmp;
@@ -173,6 +176,8 @@ struct _gc_pheader {
 	void *scan_profile;
 	void *measure;
 	void *cards;
+	// HL_GC_YOUNG's cards: a byte per 512 bytes, set by a store into an old block
+	unsigned char *young_cards;
 	gc_pheader *software_dirty_next;
 	int page_size;
 	int page_kind;
@@ -211,7 +216,7 @@ static double gc_latency_finalizers;
 // gc_measure.c: HL_GC_MEASURE's level, and the clocks the allocator and the collection read for it.
 static int gc_measure_level;
 static double gc_measure_stamps[8];
-static double gc_measure_release, gc_measure_lazy_flush, gc_measure_live_sweep;
+static double gc_measure_release, gc_measure_lazy_flush;
 static int gc_measure_lazy_flushes;
 static int64 gc_measure_allocated_before;
 static double gc_measure_now( void );
@@ -222,6 +227,13 @@ static bool gc_cards_enabled;
 static void gc_cards_record( void *address, size_t bytes );
 static void gc_cards_free_page( gc_pheader *ph );
 static bool gc_stress_due( void );
+// gc_young.c: collections of the blocks allocated since the last one (HL_GC_YOUNG).
+static bool gc_young_enabled;
+static void gc_young_record( void *address, size_t bytes );
+static void gc_young_free_page( gc_pheader *ph );
+static void gc_young_attach_page( gc_pheader *ph );
+static void gc_young_after_full_mark( void );
+static void gc_young_init( void );
 // The flag is also a generated allocation guard: incremental cycles cannot use TLABs.
 static uint64 gc_incremental_epoch;
 static bool gc_incremental_active = false;
@@ -865,7 +877,10 @@ static gc_pheader *gc_alloc_page( int size, int kind, int block_count ) {
 // Makes a page's memory part of the heap: counted, given mark bits at the next collection, found by the page map.
 static void gc_page_attach( gc_pheader *p ) {
 	int block_count = p->alloc.max_blocks;
-	p->bmp = NULL;
+	p->mark_bmp = (unsigned char*)calloc((block_count + 7) >> 3,1);
+	if( !p->mark_bmp ) out_of_memory("mark bits");
+	p->bmp = p->mark_bmp;
+	gc_young_attach_page(p);
 	if( gc_incremental_active ) {
 		p->incremental_bmp = (unsigned char*)calloc(((block_count + 7) >> 3) * 2,1);
 		if( !p->incremental_bmp ) out_of_memory("incremental bitmap");
@@ -913,6 +928,10 @@ static void gc_page_detach( gc_pheader *ph ) {
 	gc_stats.mark_bytes -= (ph->alloc.max_blocks + 7) >> 3;
 	free(ph->incremental_bmp);
 	ph->incremental_bmp = NULL;
+	free(ph->mark_bmp);
+	ph->mark_bmp = NULL;
+	ph->bmp = NULL;
+	gc_young_free_page(ph);
 	// a page that leaves the heap holds no old block when it comes back
 	gc_cards_free_page(ph);
 }
@@ -1550,6 +1569,8 @@ typedef struct {
 	void **cur;
 	void **end;
 	int size;
+	// the bytes of the blocks this stack's owner marked, during a major collection's mark
+	int64 marked_bytes;
 } gc_mstack;
 
 typedef struct {
@@ -1570,10 +1591,9 @@ static int64 gc_min_trigger_bytes = 64 << 20;
 // a growing live set drag ever more garbage along; a live-sized one bounds the peak at about (1 + ratio) times live.
 static double gc_live_ratio = 0;
 
-// What the last major collection found alive, in bytes (measured only when `gc_live_ratio` is set).
+// What the last major collection found alive: the bytes of the blocks its mark marked.
 static int64 gc_live_bytes = 0;
-static int mark_size = 0;
-static unsigned char *mark_data = NULL;
+static int64 gc_marked_bytes = 0;
 static gc_mstack global_mark_stack = {0};
 static int gc_mark_threads = GC_MAX_MARK_THREADS;
 static gc_mthread mark_threads[GC_MAX_MARK_THREADS] = {0};
@@ -1771,6 +1791,7 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			if( !page || !INPAGE(p,page) ) continue;
 			int bid = gc_allocator_get_block_id(page,p);
 			if( bid >= 0 && atomic_bit_set(&page->bmp[bid>>3],1<<(bid&7)) ) {
+				__current_mstack->marked_bytes += gc_allocator_fast_block_size(page,p);
 				if( MEM_HAS_PTR(page->page_kind) ) DRAM_PREFETCH(p);
 				GC_PUSH_GEN(p,page);
 			}
@@ -1795,6 +1816,7 @@ static void gc_mark_stack( void *start, void *end ) {
 #		endif
 		if( bid >= 0 && (page->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
 			page->bmp[bid>>3] |= 1<<(bid&7);
+			__current_mstack->marked_bytes += gc_allocator_fast_block_size(page,p);
 			GC_PUSH_GEN(p,page);
 		}
 	}
@@ -1805,24 +1827,11 @@ static void gc_mark_stack( void *start, void *end ) {
 #include "gc_measure.c"
 #include "gc_cards.c"
 
-static void gc_mark() {
-	gc_incremental_discard();
+// Marks what the roots, the pinned lists and the threads' stacks and registers reach, and everything reachable from
+// that and from the blocks already pushed. A block that is already marked is not followed again.
+static void gc_mark_from_roots() {
 	GC_STACK_BEGIN(&global_mark_stack);
-	int mark_bytes = gc_stats.mark_bytes;
 	int i;
-	// prepare mark bits
-	if( mark_bytes > mark_size ) {
-		gc_free_page_memory(mark_data, mark_size);
-		if( mark_size == 0 ) mark_size = GC_PAGE_SIZE;
-		while( mark_size < mark_bytes )
-			mark_size <<= 1;
-		mark_data = gc_alloc_page_memory(mark_size);
-		if( mark_data == NULL ) out_of_memory("markbits");
-	}
-	MZERO(mark_data,mark_bytes);
-	gc_allocator_before_mark(mark_data);
-	gc_measure_stamps[2] = gc_measure_now();
-	// push roots
 	for(i=0;i<gc_roots_count;i++) {
 		void *p = *gc_roots[i];
 		gc_pheader *page;
@@ -1832,6 +1841,7 @@ static void gc_mark() {
 		int bid = gc_allocator_get_block_id(page, p);
 		if( bid >= 0 && (page->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
 			page->bmp[bid>>3] |= 1<<(bid&7);
+			__current_mstack->marked_bytes += gc_allocator_fast_block_size(page,p);
 			GC_PUSH_GEN(p,page);
 		}
 	}
@@ -1848,8 +1858,16 @@ static void gc_mark() {
 		gc_mark_stack(&t->gc_regs,(void**)&t->gc_regs + (sizeof(jmp_buf) / sizeof(void*) - 1));
 		gc_mark_stack(&t->extra_stack_data,(void**)&t->extra_stack_data + t->extra_stack_size);
 	}
+}
 
-	gc_measure_stamps[3] = gc_measure_now();
+static void gc_mark_reset_counts() {
+	global_mark_stack.marked_bytes = 0;
+	for(int i=0;i<gc_mark_threads;i++) mark_threads[i].stack.marked_bytes = 0;
+}
+
+// Follows every block pushed so far, on the mark threads when there are some, and sums the bytes they marked.
+static void gc_mark_drain() {
+	int i;
 	gc_mstack *st = &global_mark_stack;
 	if( gc_mark_threads <= 1 )
 		gc_flush_mark(st);
@@ -1864,15 +1882,30 @@ static void gc_mark() {
 				hl_fatal("assert");
 		}
 	}
+	gc_marked_bytes = global_mark_stack.marked_bytes;
+	for(i=0;i<gc_mark_threads;i++) gc_marked_bytes += mark_threads[i].stack.marked_bytes;
+}
+
+static void gc_mark() {
+	gc_incremental_discard();
+	gc_mark_reset_counts();
+	gc_allocator_before_mark();
+	gc_measure_stamps[2] = gc_measure_now();
+	gc_mark_from_roots();
+	gc_measure_stamps[3] = gc_measure_now();
+	gc_mark_drain();
 	gc_measure_stamps[4] = gc_measure_now();
 	gc_measure_after_mark();
 	gc_cards_after_mark();
+	gc_young_after_full_mark();
 	gc_allocator_after_mark();
 }
 
 static void count_free_memory( gc_pheader *page, int size ) {
 	gc_stats.free_memory += gc_free_memory(page);
 }
+
+#include "gc_young.c"
 
 // gc_census.c: the census HL_GC_CENSUS_AT asks for, after a collection's mark.
 static void gc_census_after_mark( int collection );
@@ -1924,14 +1957,7 @@ static void gc_major() {
 	dt = TIMESTAMP() - time;
 	gc_stats.mark_count++;
 	gc_stats.mark_time += dt;
-	if( gc_live_ratio > 0 ) {
-		// Sweeping is lazy, so the pages' free space already reflects this mark.
-		double sweep_started = gc_measure_now();
-		gc_stats.free_memory = 0;
-		gc_iter_pages(count_free_memory);
-		gc_live_bytes = gc_stats.pages_total_memory - gc_stats.free_memory;
-		gc_measure_live_sweep = gc_measure_now() - sweep_started;
-	}
+	gc_live_bytes = gc_marked_bytes;
 	double mark_ms = (hl_sys_time() - mark_started) * 1000.0;
 	gc_stats.mark_duration_ms += mark_ms;
 	gc_stats.last_mark_ms = mark_ms;
@@ -1951,6 +1977,10 @@ static void gc_major() {
 		last_profile.total_allocated = gc_stats.total_allocated;
 	}
 	gc_measure_report();
+	if( gc_young_enabled ) {
+		gc_young_full_count++;
+		gc_young_log_line(true,mark_ms / 1000.0);
+	}
 }
 
 HL_API void hl_gc_major() {
@@ -2296,6 +2326,15 @@ static void gc_check_mark() {
 		start_bytes = (int64)(bytes_limit * (gc_inc_start_percent / 100.0));
 		start_blocks = (int64)(blocks_limit * (gc_inc_start_percent / 100.0));
 	}
+	if( gc_young_enabled ) {
+		if( gc_is_active && (m > gc_young_trigger || gc_stress_due() || (gc_flags & GC_FORCE_MAJOR)) ) {
+			if( (gc_flags & GC_FORCE_MAJOR) || gc_young_full_due() )
+				gc_major();
+			else
+				gc_young_collect();
+		}
+		return;
+	}
 	if( gc_is_active && (gc_incremental_active || gc_inc_reclaiming || m > start_bytes || b > start_blocks || (gc_flags & GC_FORCE_MAJOR) || gc_stress_due()) ) {
 		// A mutator that outruns marking must eventually reclaim, even during continuous animation.
 		if( (gc_incremental_enabled || gc_incremental_active || gc_inc_reclaiming) && !(gc_flags & GC_FORCE_MAJOR) && m <= bytes_limit * 4 ) {
@@ -2368,6 +2407,7 @@ static void hl_gc_init() {
 	gc_inc_step_bytes = gc_inc_setting("HL_GC_INCREMENTAL_STEP_BYTES",256<<10,64<<10,16<<20);
 	gc_measure_init();
 	gc_cards_init();
+	gc_young_init();
 #if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
 	const char *mark_serial = getenv("HL_GC_MARK_SERIAL");
 	gc_mark_serial = mark_serial && strcmp(mark_serial,"1") == 0;
@@ -2842,7 +2882,9 @@ vdynamic *hl_alloc_obj( hl_type *t ) {
 	}
 	for(i=0;i<rt->nbindings;i++) {
 		hl_runtime_binding *b = rt->bindings + i;
-		*(void**)(((char*)o) + rt->fields_indexes[b->fid]) = b->closure ? hl_alloc_closure_ptr(b->closure,b->ptr,o) : b->ptr;
+		// the closure's allocation can collect, so the object may be old by the time it is stored into
+		void *value = b->closure ? hl_alloc_closure_ptr(b->closure,b->ptr,o) : b->ptr;
+		hl_gc_store_ref(((char*)o) + rt->fields_indexes[b->fid],value,&hlt_dyn);
 	}
 	return (vdynamic*)o;
 }
@@ -3099,7 +3141,8 @@ static void gc_count_live_block( void *block, int size ) {
 	if( t != live_obj.t ) return;
 	live_obj.count++;
 	if( live_obj.index < live_obj.arr->size ) {
-		hl_aptr(live_obj.arr, vdynamic*)[live_obj.index] = hl_make_dyn(&block, live_obj.t);
+		vdynamic *value = hl_make_dyn(&block, live_obj.t);
+		hl_gc_store_ref(&hl_aptr(live_obj.arr, vdynamic*)[live_obj.index],value,&hlt_dyn);
 		live_obj.index++;
 	}
 }

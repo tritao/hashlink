@@ -89,7 +89,9 @@ static void gc_inc_release_bitmap(gc_pheader *p, int ignored) {
 	free(p->scan_profile);
 	p->scan_profile = NULL;
 	if( p->incremental_bmp ) {
-		p->bmp = NULL;
+		// the cycle's marks go with it; the page's own say nothing until the next collection
+		p->bmp = p->mark_bmp;
+		MZERO(p->bmp,(p->alloc.max_blocks + 7) >> 3);
 		free(p->incremental_bmp);
 		p->incremental_bmp = NULL;
 	}

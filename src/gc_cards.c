@@ -10,7 +10,7 @@
  * young blocks would otherwise never look at it, and free a live block. Each such word is a store that went round
  * the barrier. They are reported by the type of the block that holds the word and the word's index, to stderr or to
  * the file HL_GC_CARDS_FILE names (a %p in it is the process id):
- *     GC-CARDS-MISS,collection=N,kind=K,type=NAME,word=W,count=C
+ *     GC-CARDS-MISS,collection=N,page_kind=P,kind=K,type=NAME,word=W,size=BYTES,count=C
  * and HL_GC_CARDS_VERIFY=2 makes the first one fatal. A word of a block the mark scans without a layout counts when
  * it holds the address of a young block, whether or not it is a pointer, as it does for the mark.
  *
@@ -32,6 +32,8 @@ typedef struct {
 	hl_type *type;
 	int page_kind;
 	int word;
+	// the block's size: a raw block has no type to tell it by
+	int size;
 	int64 count;
 } gc_cards_miss;
 
@@ -61,6 +63,21 @@ static FILE *gc_cards_open( const char *path ) {
 	return path && *path ? fopen(path,"w") : NULL;
 }
 
+// The command line, so a miss in a run of many processes can be traced to its program.
+static void gc_cards_print_process( void ) {
+#	ifdef __linux__
+	FILE *f = fopen("/proc/self/cmdline","rb");
+	if( !f ) return;
+	char line[2048];
+	size_t n = fread(line,1,sizeof(line) - 1,f);
+	fclose(f);
+	for(size_t i=0;i<n;i++)
+		if( line[i] == 0 || line[i] == '\n' || line[i] == ',' ) line[i] = ' ';
+	line[n] = 0;
+	fprintf(gc_cards_out,"GC-CARDS-PROCESS,cmd=%s\n",line);
+#	endif
+}
+
 static void gc_cards_init( void ) {
 	const char *cards = getenv("HL_GC_CARDS");
 	const char *verify = getenv("HL_GC_CARDS_VERIFY");
@@ -78,6 +95,7 @@ static void gc_cards_init( void ) {
 	if( gc_cards_verify ) {
 		gc_cards_out = gc_cards_open(getenv("HL_GC_CARDS_FILE"));
 		if( !gc_cards_out ) gc_cards_out = stderr;
+		gc_cards_print_process();
 	}
 	hl_gc_write_barrier_active = 1;
 }
@@ -111,12 +129,12 @@ static void gc_cards_record( void *address, size_t bytes ) {
 		if( !cards[card] ) cards[card] = 1;
 }
 
-static void gc_cards_miss_add( gc_pheader *ph, hl_type *type, int word ) {
+static void gc_cards_miss_add( gc_pheader *ph, hl_type *type, int word, int size ) {
 	gc_cards_miss_total++;
 	if( word > 64 ) word = 64; // the elements of an array are one place
 	for(int i=0;i<gc_cards_miss_count;i++) {
 		gc_cards_miss *m = &gc_cards_misses[i];
-		if( m->type == type && m->word == word && m->page_kind == ph->page_kind ) {
+		if( m->type == type && m->word == word && m->page_kind == ph->page_kind && m->size == size ) {
 			m->count++;
 			return;
 		}
@@ -129,6 +147,7 @@ static void gc_cards_miss_add( gc_pheader *ph, hl_type *type, int word ) {
 	m->type = type;
 	m->page_kind = ph->page_kind;
 	m->word = word;
+	m->size = size;
 	m->count = 1;
 }
 
@@ -143,7 +162,8 @@ static void gc_cards_check_block( gc_pheader *ph, int bid ) {
 	gc_cards_page *c = (gc_cards_page*)ph->cards;
 	void **block = (void**)(ph->base + bid * p->block_size);
 	void **start = block;
-	int nwords = (p->sizes ? p->sizes[bid] * p->block_size : p->block_size) / HL_WSIZE;
+	int bytes = p->sizes ? p->sizes[bid] * p->block_size : p->block_size;
+	int nwords = bytes / HL_WSIZE;
 	unsigned int *mark_bits = NULL;
 	hl_type *type = NULL;
 	int pos = 0;
@@ -174,7 +194,7 @@ static void gc_cards_check_block( gc_pheader *ph, int bid ) {
 		if( gc_cards_was_marked(target,tid) ) continue;
 		size_t card = (size_t)((unsigned char*)block - ph->base) >> GC_CARD_BITS;
 		if( c->cards[card] ) continue;
-		gc_cards_miss_add(ph,type,(int)(block - start));
+		gc_cards_miss_add(ph,type,(int)(block - start),bytes);
 	}
 }
 
@@ -211,8 +231,8 @@ static void gc_cards_after_mark( void ) {
 			gc_cards_miss *m = &gc_cards_misses[i];
 			char name[128];
 			gc_cards_type_name(m->type,name,sizeof(name));
-			fprintf(gc_cards_out,"GC-CARDS-MISS,collection=%d,page_kind=%d,kind=%d,type=%s,word=%d,count=%lld\n",
-				gc_stats.mark_count + 1,m->page_kind,m->type ? (int)m->type->kind : -1,name,m->word,(long long)m->count);
+			fprintf(gc_cards_out,"GC-CARDS-MISS,collection=%d,page_kind=%d,kind=%d,type=%s,word=%d,size=%d,count=%lld\n",
+				gc_stats.mark_count + 1,m->page_kind,m->type ? (int)m->type->kind : -1,name,m->word,m->size,(long long)m->count);
 		}
 		fprintf(gc_cards_out,"GC-CARDS,collection=%d,checked=%lld,missed=%lld,places=%d,places_dropped=%lld\n",
 			gc_stats.mark_count + 1,(long long)gc_cards_checked_words,(long long)gc_cards_miss_total,gc_cards_miss_count,(long long)gc_cards_miss_dropped);
