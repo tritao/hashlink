@@ -1580,8 +1580,6 @@ typedef struct {
 	void **cur;
 	void **end;
 	int size;
-	// the bytes of the blocks this stack's owner marked, during a major collection's mark
-	int64 marked_bytes;
 } gc_mstack;
 
 typedef struct {
@@ -1602,8 +1600,9 @@ static int64 gc_min_trigger_bytes = 64 << 20;
 // a growing live set drag ever more garbage along; a live-sized one bounds the peak at about (1 + ratio) times live.
 static double gc_live_ratio = 0;
 
-// What the last major collection found alive: the bytes of the blocks its mark marked.
+// What the last major collection found alive, in bytes (measured only when `gc_live_ratio` is set).
 static int64 gc_live_bytes = 0;
+// The bytes of the blocks marked after the last mark, counted for young collections and HL_GC_MEASURE only.
 static int64 gc_marked_bytes = 0;
 static gc_mstack global_mark_stack = {0};
 static int gc_mark_threads = GC_MAX_MARK_THREADS;
@@ -1802,7 +1801,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			if( !page || !INPAGE(p,page) ) continue;
 			int bid = gc_allocator_get_block_id(page,p);
 			if( bid >= 0 && atomic_bit_set(&page->bmp[bid>>3],1<<(bid&7)) ) {
-				__current_mstack->marked_bytes += gc_allocator_fast_block_size(page,p);
 				if( MEM_HAS_PTR(page->page_kind) ) DRAM_PREFETCH(p);
 				GC_PUSH_GEN(p,page);
 			}
@@ -1827,7 +1825,6 @@ static void gc_mark_stack( void *start, void *end ) {
 #		endif
 		if( bid >= 0 && (page->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
 			page->bmp[bid>>3] |= 1<<(bid&7);
-			__current_mstack->marked_bytes += gc_allocator_fast_block_size(page,p);
 			GC_PUSH_GEN(p,page);
 		}
 	}
@@ -1852,7 +1849,6 @@ static void gc_mark_from_roots() {
 		int bid = gc_allocator_get_block_id(page, p);
 		if( bid >= 0 && (page->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
 			page->bmp[bid>>3] |= 1<<(bid&7);
-			__current_mstack->marked_bytes += gc_allocator_fast_block_size(page,p);
 			GC_PUSH_GEN(p,page);
 		}
 	}
@@ -1871,12 +1867,39 @@ static void gc_mark_from_roots() {
 	}
 }
 
-static void gc_mark_reset_counts() {
-	global_mark_stack.marked_bytes = 0;
-	for(int i=0;i<gc_mark_threads;i++) mark_threads[i].stack.marked_bytes = 0;
+// The bytes of the marked blocks, from the mark bits after a mark: counting in the mark itself would cost on every
+// block it marks. A variable block has its bit on its first unit only.
+static int64 gc_count_marked_bytes() {
+	int64 total = 0;
+	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
+			gc_allocator_page_data *p = &ph->alloc;
+			unsigned char *bmp = ph->bmp;
+			if( !bmp ) continue;
+			int bytes = (p->max_blocks + 7) >> 3;
+			int64 units = 0;
+			// a word of 32 blocks at a time; the bits past max_blocks are never set
+			for(int i=0;i<bytes;i+=4) {
+				unsigned int bits = 0;
+				memcpy(&bits,bmp + i,bytes - i < 4 ? bytes - i : 4);
+				if( !bits ) continue;
+				if( !p->sizes ) {
+					bits = bits - ((bits >> 1) & 0x55555555);
+					bits = (bits & 0x33333333) + ((bits >> 2) & 0x33333333);
+					units += (((bits + (bits >> 4)) & 0x0F0F0F0F) * 0x01010101) >> 24;
+					continue;
+				}
+				while( bits ) {
+					units += p->sizes[(i << 3) + TRAILING_ZEROES(bits)];
+					bits &= bits - 1;
+				}
+			}
+			total += units * p->block_size;
+		}
+	return total;
 }
 
-// Follows every block pushed so far, on the mark threads when there are some, and sums the bytes they marked.
+// Follows every block pushed so far, on the mark threads when there are some, and counts the bytes marked.
 static void gc_mark_drain() {
 	int i;
 	gc_mstack *st = &global_mark_stack;
@@ -1893,13 +1916,11 @@ static void gc_mark_drain() {
 				hl_fatal("assert");
 		}
 	}
-	gc_marked_bytes = global_mark_stack.marked_bytes;
-	for(i=0;i<gc_mark_threads;i++) gc_marked_bytes += mark_threads[i].stack.marked_bytes;
+	gc_marked_bytes = gc_young_enabled || gc_measure_level ? gc_count_marked_bytes() : 0;
 }
 
 static void gc_mark() {
 	gc_incremental_discard();
-	gc_mark_reset_counts();
 	gc_allocator_before_mark();
 	gc_measure_stamps[2] = gc_measure_now();
 	gc_mark_from_roots();
@@ -1968,7 +1989,12 @@ static void gc_major() {
 	dt = TIMESTAMP() - time;
 	gc_stats.mark_count++;
 	gc_stats.mark_time += dt;
-	gc_live_bytes = gc_marked_bytes;
+	if( gc_live_ratio > 0 ) {
+		// Sweeping is lazy, so the pages' free space already reflects this mark.
+		gc_stats.free_memory = 0;
+		gc_iter_pages(count_free_memory);
+		gc_live_bytes = gc_stats.pages_total_memory - gc_stats.free_memory;
+	}
 	double mark_ms = (hl_sys_time() - mark_started) * 1000.0;
 	gc_stats.mark_duration_ms += mark_ms;
 	gc_stats.last_mark_ms = mark_ms;

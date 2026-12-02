@@ -29,6 +29,8 @@ static int64 gc_young_live_after_full;
 static int gc_young_count, gc_young_full_count;
 static int64 gc_young_dirty_cards, gc_young_card_blocks;
 static int64 gc_young_misses;
+// the bytes the last young collection marked
+static int64 gc_young_marked;
 // The finalizer blocks allocated since the last collection: the only ones a young collection can find dead.
 static void **gc_young_finalizers;
 static int gc_young_finalizer_count, gc_young_finalizer_max;
@@ -333,7 +335,6 @@ static void gc_young_check( void ) {
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page,i++)
 			for(int b=0;b<(ph->alloc.max_blocks + 7) >> 3;b++) ph->bmp[b] |= free_maps[i][b];
 	int64 marked = gc_marked_bytes;
-	gc_mark_reset_counts();
 	gc_mark_from_roots();
 	gc_mark_drain();
 	i = 0;
@@ -380,7 +381,7 @@ static void gc_young_log_line( bool full, double pause ) {
 			gc_young_count + gc_young_full_count,gc_young_stages[0] * 1000,gc_young_stages[1] * 1000,gc_young_stages[2] * 1000,
 			gc_young_stages[3] * 1000,gc_young_stages[4] * 1000,gc_young_stages[5] * 1000);
 	fprintf(gc_young_log,"GC-YOUNG,n=%d,full=%d,pause_ms=%.4f,marked_bytes=%lld,old_growth=%lld,live_after_full=%lld,dirty_cards=%lld,card_blocks=%lld\n",
-		gc_young_count + gc_young_full_count,full ? 1 : 0,pause * 1000,(long long)gc_marked_bytes,(long long)gc_young_old_growth,
+		gc_young_count + gc_young_full_count,full ? 1 : 0,pause * 1000,(long long)(full ? gc_marked_bytes : gc_young_marked),(long long)gc_young_old_growth,
 		(long long)gc_young_live_after_full,(long long)gc_young_dirty_cards,(long long)gc_young_card_blocks);
 	fflush(gc_young_log);
 }
@@ -394,7 +395,7 @@ static void gc_young_collect( void ) {
 	gc_stop_world(true);
 	double stopped = hl_sys_time();
 	gc_young_count++;
-	gc_mark_reset_counts();
+	int64 marked_before = gc_count_marked_bytes();
 	// as gc_allocator_before_mark, without clearing the marks
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_free_pages[pid] = gc_pages[pid];
@@ -408,7 +409,8 @@ static void gc_young_collect( void ) {
 	double rooted = hl_sys_time();
 	gc_mark_drain();
 	double drained = hl_sys_time();
-	gc_young_old_growth += gc_marked_bytes;
+	gc_young_marked = gc_marked_bytes - marked_before;
+	gc_young_old_growth += gc_young_marked;
 	if( gc_young_verify ) gc_young_check();
 	double checked = hl_sys_time();
 	gc_young_clear_cards();
