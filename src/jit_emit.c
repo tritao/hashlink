@@ -2357,8 +2357,12 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 		{
 			ereg offs = OFFSET(LOAD(dst), LOAD(ra),1,0);
 			ereg val = LOAD(rb);
-			STORE_MEM(offs, 0, val);
-			if( o->op != OSetMem ) patch_instr_mode(ctx, o->op == OSetI8 ? M_UI8 : M_UI16);
+			// A pointer stored by address (a field of a structure value inside an array or a raw block) is a heap store like any other.
+			if( o->op == OSetMem ) emit_managed_store(ctx, offs, 0, val, rb->t);
+			else {
+				STORE_MEM(offs, 0, val);
+				patch_instr_mode(ctx, o->op == OSetI8 ? M_UI8 : M_UI16);
+			}
 		}
 		break;
 	case OType:

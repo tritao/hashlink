@@ -152,8 +152,10 @@ HL_PRIM void hl_null_access() {
 }
 
 HL_PRIM void hl_throw_buffer( hl_buffer *b ) {
+	// the content first: allocating it can collect, after which the box would be old
+	vbyte *content = (vbyte*)hl_buffer_content(b,NULL);
 	vdynamic *d = hl_alloc_dynamic(&hlt_bytes);
-	d->v.ptr = hl_buffer_content(b,NULL);
+	d->v.ptr = content;
 	hl_throw(d);
 }
 
@@ -299,8 +301,9 @@ HL_PRIM vdynamic *hl_alloc_strbytes( const uchar *fmt, ... ) {
 		bsize <<= 1;
 		buf = (uchar*)malloc(bsize * sizeof(uchar));
 	}
+	vbyte *copy = hl_copy_bytes((vbyte*)buf,(len + 1) << 1);
 	d = hl_alloc_dynamic(&hlt_bytes);
-	d->v.ptr = hl_copy_bytes((vbyte*)buf,(len + 1) << 1);
+	d->v.ptr = copy;
 	if( buf != _buf ) free(buf);
 	return d;
 }

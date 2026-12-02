@@ -106,13 +106,15 @@ static void buffer_append_new( hl_buffer *b, const uchar *s, int len ) {
 	while( b->totlen >= (b->blen << 2) )
 		b->blen <<= 1;
 	size = (len < b->blen)?b->blen:len;
+	// The text first, so the item is allocated last and its stores need no barrier; the buffer is older.
+	uchar *str = (uchar*)hl_gc_alloc_noptr(size<<1);
 	it = (stringitem)hl_gc_alloc_raw(sizeof(struct _stringitem));
-	it->str = (uchar*)hl_gc_alloc_noptr(size<<1);
+	it->str = str;
 	memcpy(it->str,s,len<<1);
 	it->size = size;
 	it->len = len;
 	it->next = b->data;
-	b->data = it;
+	hl_gc_store_ref(&b->data,it,&hlt_bytes);
 }
 
 HL_PRIM void hl_buffer_str_sub( hl_buffer *b, const uchar *s, int len ) {

@@ -238,6 +238,14 @@ static void flush_free_list( gc_pheader *ph ) {
 	gc_fl *reuse = reuse_index < old_fl.count ? GET_FL(&old_fl,reuse_index++) : NULL;
 	int next_bid = reuse ? reuse->pos : -1;
 	unsigned char *bmp = ph->bmp;
+	// The old free runs stay free whatever their marks say, and a conservative word can mark a free block. Marks that
+	// outlive the collection (young collections) would make the next block allocated there old at birth, and the stores
+	// that fill a new block take no barrier: so a free block is unmarked.
+	if( gc_young_enabled && bmp )
+		for(int k=old_fl.current;k<old_fl.count;k++) {
+			gc_fl *run = GET_FL(&old_fl,k);
+			for(int b=run->pos;b<run->pos+run->count;b++) bmp[b>>3] &= ~(1<<(b&7));
+		}
 
 	if( !p->sizes ) {
 		// A fixed-class page: its free runs are the unmarked blocks and the old free runs, found a word at a time.
@@ -411,6 +419,7 @@ static void *gc_alloc_fixed_run( int oc, int part, int kind, int want, int *got,
 				ptr[i] = 0xCD;
 	}
 #	endif
+	if( gc_young_verify ) gc_young_check_unmarked(ph,bid,taken);
 	gc_free_pages[pid] = ph;
 	return ptr;
 }
@@ -483,9 +492,11 @@ alloc_var:
 #		endif
 		ph->bmp[bid>>3] |= 1<<(bid&7);
 	}
+	if( gc_young_verify ) gc_young_check_unmarked(ph,bid,1);
 	if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 	p->sizes[bid] = (unsigned char)nblocks;
 	gc_free_pages[pid] = ph;
+	if( gc_young_enabled && kind == MEM_KIND_FINALIZER ) gc_young_add_finalizer(ptr);
 	return ptr;
 }
 
@@ -837,7 +848,11 @@ static int gc_allocator_get_block_interior( gc_pheader *page, void **block ) {
 
 static void gc_allocator_after_mark() {
 	double finalizer_started = gc_latency_trace ? hl_sys_time() : 0;
-	gc_call_finalizers();
+	// a young collection finalizes only the finalizer blocks allocated since the last one: the others are marked
+	if( gc_young_collecting )
+		gc_young_call_finalizers();
+	else
+		gc_call_finalizers();
 	if( gc_latency_trace ) gc_latency_finalizers = hl_sys_time() - finalizer_started;
 	gc_measure_stamps[5] = gc_measure_now();
 #	ifdef GC_DEBUG

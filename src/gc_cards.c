@@ -64,7 +64,7 @@ static FILE *gc_cards_open( const char *path ) {
 }
 
 // The command line, so a miss in a run of many processes can be traced to its program.
-static void gc_cards_print_process( void ) {
+static void gc_cards_print_process( FILE *out, const char *tag ) {
 #	ifdef __linux__
 	FILE *f = fopen("/proc/self/cmdline","rb");
 	if( !f ) return;
@@ -74,7 +74,7 @@ static void gc_cards_print_process( void ) {
 	for(size_t i=0;i<n;i++)
 		if( line[i] == 0 || line[i] == '\n' || line[i] == ',' ) line[i] = ' ';
 	line[n] = 0;
-	fprintf(gc_cards_out,"GC-CARDS-PROCESS,cmd=%s\n",line);
+	fprintf(out,"%s,cmd=%s\n",tag,line);
 #	endif
 }
 
@@ -95,7 +95,7 @@ static void gc_cards_init( void ) {
 	if( gc_cards_verify ) {
 		gc_cards_out = gc_cards_open(getenv("HL_GC_CARDS_FILE"));
 		if( !gc_cards_out ) gc_cards_out = stderr;
-		gc_cards_print_process();
+		gc_cards_print_process(gc_cards_out,"GC-CARDS-PROCESS");
 	}
 	hl_gc_write_barrier_active = 1;
 }
@@ -202,6 +202,7 @@ static void gc_cards_type_name( hl_type *t, char *out, int size ) {
 	const uchar *name = NULL;
 	if( t && (t->kind == HOBJ || t->kind == HSTRUCT) && t->obj ) name = t->obj->name;
 	else if( t && t->kind == HENUM && t->tenum ) name = t->tenum->name;
+	else if( t && t->kind == HABSTRACT ) name = t->abs_name;
 	int i = 0;
 	if( name )
 		for(;name[i] && i < size - 1;i++)

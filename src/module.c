@@ -1433,8 +1433,9 @@ void hl_jit_null_field_access( int fhash ) {
 	hl_buffer *b = hl_alloc_buffer();
 	hl_buffer_str(b, USTR("Null access ."));
 	hl_buffer_str(b, (uchar*)field);
+	vbyte *content = (vbyte*)hl_buffer_content(b,NULL);
 	vdynamic *d = hl_alloc_dynamic(&hlt_bytes);
-	d->v.ptr = hl_buffer_content(b,NULL);
+	d->v.ptr = content;
 	hl_throw(d);
 }
 

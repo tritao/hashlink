@@ -1017,6 +1017,8 @@ static void gc_arena_evacuate( int oc ) {
 		void *target = hl_gc_arena_owner_of(slot);
 		gc_arena_copy_target = target == GC_ARENA_GLOBAL ? NULL : target;
 		*slot = gc_arena_copy_block(*slot,gc_arena_slots[i].kind);
+		// the field's block is outside the arena and can be old; the copy is new
+		hl_gc_record_write(slot,sizeof(void*));
 		gc_arena_copy_drain();
 	}
 	gc_is_active = active;

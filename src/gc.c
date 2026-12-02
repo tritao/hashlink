@@ -178,6 +178,8 @@ struct _gc_pheader {
 	void *cards;
 	// HL_GC_YOUNG's cards: a byte per 512 bytes, set by a store into an old block
 	unsigned char *young_cards;
+	// whether any of young_cards is set
+	unsigned char young_dirty;
 	gc_pheader *software_dirty_next;
 	int page_size;
 	int page_kind;
@@ -234,6 +236,15 @@ static void gc_young_free_page( gc_pheader *ph );
 static void gc_young_attach_page( gc_pheader *ph );
 static void gc_young_after_full_mark( void );
 static void gc_young_init( void );
+static bool gc_young_collecting;
+// allocation between two young collections
+static int64 gc_young_trigger = 32 << 20;
+static void gc_young_collect( void );
+static bool gc_young_full_due( void );
+static void gc_young_add_finalizer( void *block );
+static void gc_young_call_finalizers( void );
+static int gc_young_verify;
+static void gc_young_check_unmarked( gc_pheader *ph, int bid, int count );
 // The flag is also a generated allocation guard: incremental cycles cannot use TLABs.
 static uint64 gc_incremental_epoch;
 static bool gc_incremental_active = false;
@@ -1983,6 +1994,18 @@ static void gc_major() {
 	}
 }
 
+/* The collection the collector would run next: a young one when they are on and no full one is due, else a full
+   one. A host collecting at its own times (between frames, between requests) calls this rather than hl_gc_major,
+   which is always full. */
+HL_API void hl_gc_collect() {
+	gc_global_lock(true);
+	if( gc_young_enabled && !gc_young_full_due() )
+		gc_young_collect();
+	else
+		gc_major();
+	gc_global_lock(false);
+}
+
 HL_API void hl_gc_major() {
 	gc_global_lock(true);
 	gc_major();
@@ -3481,6 +3504,7 @@ HL_API vdynamic *hl_debug_call( int mode, vdynamic *v ) {
 #endif
 
 DEFINE_PRIM(_VOID, gc_major, _NO_ARG);
+DEFINE_PRIM(_VOID, gc_collect, _NO_ARG);
 DEFINE_PRIM(_BOOL, gc_step, _F64);
 DEFINE_PRIM(_BOOL, gc_frame_begin, _F64);
 DEFINE_PRIM(_VOID, gc_frame_end, _NO_ARG);

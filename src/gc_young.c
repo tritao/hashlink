@@ -22,7 +22,6 @@
 
 #define GC_YOUNG_CARD_BITS 9
 
-static int64 gc_young_trigger = 32 << 20;
 static int gc_young_verify;
 static FILE *gc_young_log;
 static int64 gc_young_old_growth;
@@ -30,6 +29,9 @@ static int64 gc_young_live_after_full;
 static int gc_young_count, gc_young_full_count;
 static int64 gc_young_dirty_cards, gc_young_card_blocks;
 static int64 gc_young_misses;
+// The finalizer blocks allocated since the last collection: the only ones a young collection can find dead.
+static void **gc_young_finalizers;
+static int gc_young_finalizer_count, gc_young_finalizer_max;
 
 static int gc_young_card_count( gc_pheader *ph ) {
 	return (ph->page_size + (1 << GC_YOUNG_CARD_BITS) - 1) >> GC_YOUNG_CARD_BITS;
@@ -57,7 +59,51 @@ static void gc_young_init( void ) {
 	const char *verify = getenv("HL_GC_YOUNG_VERIFY");
 	gc_young_verify = verify ? atoi(verify) : 0;
 	gc_young_log = gc_cards_open(getenv("HL_GC_YOUNG_LOG"));
+	if( gc_young_log ) gc_cards_print_process(gc_young_log,"GC-YOUNG-PROCESS");
 	hl_gc_write_barrier_active = 1;
+}
+
+// With the verifier, every block the allocator hands out must be unmarked: one born marked is old, and the stores that
+// fill a new block take no barrier.
+static void gc_young_check_unmarked( gc_pheader *ph, int bid, int count ) {
+	for(int b=bid;b<bid+count;b++)
+		if( ph->bmp && (ph->bmp[b>>3] & (1<<(b&7))) ) {
+			FILE *out = gc_young_log ? gc_young_log : stderr;
+			fprintf(out,"GC-YOUNG-BORN-MARKED,collection=%d,page_kind=%d,block_size=%d,var=%d\n",gc_young_count,ph->page_kind,
+				ph->alloc.block_size,ph->alloc.sizes ? 1 : 0);
+			fflush(out);
+			if( gc_young_verify >= 2 ) hl_fatal("The allocator handed out a marked block (GC-YOUNG-BORN-MARKED)");
+		}
+}
+
+// Called by gc_alloc_var, under the collector's lock.
+static void gc_young_add_finalizer( void *block ) {
+	if( gc_young_finalizer_count == gc_young_finalizer_max ) {
+		int max = gc_young_finalizer_max ? gc_young_finalizer_max * 2 : 256;
+		void **grown = (void**)realloc(gc_young_finalizers,sizeof(void*) * max);
+		if( !grown ) out_of_memory("finalizer list");
+		gc_young_finalizers = grown;
+		gc_young_finalizer_max = max;
+	}
+	gc_young_finalizers[gc_young_finalizer_count++] = block;
+}
+
+// As gc_call_finalizers, over the finalizer blocks allocated since the last collection.
+static void gc_young_call_finalizers( void ) {
+	for(int i=0;i<gc_young_finalizer_count;i++) {
+		unsigned char *ptr = (unsigned char*)gc_young_finalizers[i];
+		gc_pheader *ph = GC_GET_PAGE(ptr);
+		// its page was released since, and the memory may belong to another page now
+		if( !ph || !INPAGE(ptr,ph) || ph->page_kind != MEM_KIND_FINALIZER ) continue;
+		gc_allocator_page_data *p = &ph->alloc;
+		int bid = (int)((ptr - ph->base) / p->block_size);
+		if( !p->sizes || !p->sizes[bid] || (ph->bmp[bid>>3] & (1<<(bid&7))) ) continue;
+		void *finalizer = *(void**)ptr;
+		p->sizes[bid] = 0;
+		if( finalizer )
+			((void(*)(void *))finalizer)(ptr);
+	}
+	gc_young_finalizer_count = 0;
 }
 
 // The block holding the byte at `offset`, or -1 when no block does.
@@ -94,6 +140,7 @@ static void gc_young_record( void *address, size_t bytes ) {
 	unsigned char *cards = ph->young_cards;
 	for(size_t card = offset >> GC_YOUNG_CARD_BITS; card <= last >> GC_YOUNG_CARD_BITS; card++)
 		if( !cards[card] ) cards[card] = 1;
+	if( !ph->young_dirty ) ph->young_dirty = 1;
 }
 
 // Pushes every marked block that starts on or crosses a dirty card, once, for the mark to follow.
@@ -102,7 +149,7 @@ static void gc_young_push_cards( void ) {
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
 			unsigned char *cards = ph->young_cards;
-			if( !cards ) continue;
+			if( !cards || !ph->young_dirty ) continue;
 			gc_allocator_page_data *p = &ph->alloc;
 			int count = gc_young_card_count(ph), pushed = -1;
 			for(int card=0;card<count;card++) {
@@ -138,15 +185,40 @@ static void gc_young_push_cards( void ) {
 static void gc_young_clear_cards( void ) {
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
-			if( ph->young_cards ) MZERO(ph->young_cards,gc_young_card_count(ph));
+			if( ph->young_dirty ) {
+				MZERO(ph->young_cards,gc_young_card_count(ph));
+				ph->young_dirty = 0;
+			}
 }
 
 /* After any full mark, the collection's or one a tool asked for: every live block is old and no card is dirty. */
 static void gc_young_after_full_mark( void ) {
 	if( !gc_young_enabled ) return;
 	gc_young_clear_cards();
+	gc_young_finalizer_count = 0; // a full collection walks every finalizer block
 	gc_young_old_growth = 0;
 	gc_young_live_after_full = gc_marked_bytes;
+}
+
+// The image holding `code` and the offset into its file, from /proc/self/maps.
+static void gc_young_code_location( void *code, char *out, int size ) {
+#	ifdef __linux__
+	FILE *f = fopen("/proc/self/maps","r");
+	if( !f ) return;
+	char line[700];
+	uintptr_t address = (uintptr_t)code;
+	while( fgets(line,sizeof(line),f) ) {
+		unsigned long start, end, offset;
+		char path[600] = "";
+		if( sscanf(line,"%lx-%lx %*s %lx %*s %*s %599s",&start,&end,&offset,path) < 3 ) continue;
+		if( address < start || address >= end ) continue;
+		snprintf(out,size,"%s+0x%lx",path,(unsigned long)(address - start + offset));
+		break;
+	}
+	fclose(f);
+#	else
+	snprintf(out,size,"%p",code);
+#	endif
 }
 
 #define GC_YOUNG_MISS_TRACE 16
@@ -161,8 +233,13 @@ static void gc_young_report_miss( gc_pheader *ph, int bid ) {
 	char name[128];
 	gc_cards_type_name(t,name,sizeof(name));
 	FILE *out = gc_young_log ? gc_young_log : stderr;
-	fprintf(out,"GC-YOUNG-MISS,collection=%d,page_kind=%d,kind=%d,type=%s,size=%d\n",gc_young_count,ph->page_kind,
-		t ? (int)t->kind : -1,name,p->sizes ? p->sizes[bid] * p->block_size : p->block_size);
+	// A finalizer block starts with its finalizer, which says what the block is: its image and offset there, for
+	// addr2line. The finalizers are static functions, which have no name at run time.
+	char finalizer[600] = "";
+	if( ph->page_kind == MEM_KIND_FINALIZER )
+		gc_young_code_location(*(void**)(ph->base + (size_t)bid * p->block_size),finalizer,sizeof(finalizer));
+	fprintf(out,"GC-YOUNG-MISS,collection=%d,page_kind=%d,kind=%d,type=%s,size=%d,finalizer=%s\n",gc_young_count,ph->page_kind,
+		t ? (int)t->kind : -1,name,p->sizes ? p->sizes[bid] * p->block_size : p->block_size,finalizer);
 	fflush(out);
 	gc_young_misses++;
 }
@@ -203,6 +280,36 @@ static void gc_young_trace_referrers( unsigned char **young_marks ) {
 	fflush(out);
 }
 
+/* For the check, per page in gc_pages order: the blocks on its free list. A conservative word can mark a free block, and
+ * a mark then follows its stale words to other free or reused blocks: what only free blocks reach is garbage either way,
+ * so the check leaves free blocks out. */
+static unsigned char **gc_young_free_maps( void ) {
+	int pages = 0, i = 0;
+	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) pages++;
+	unsigned char **maps = (unsigned char**)malloc(sizeof(unsigned char*) * (pages ? pages : 1));
+	if( !maps ) out_of_memory("young check");
+	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
+			gc_freelist *fl = &ph->alloc.free;
+			maps[i] = (unsigned char*)calloc((ph->alloc.max_blocks + 7) >> 3,1);
+			if( !maps[i] ) out_of_memory("young check");
+			for(int k=fl->current;k<fl->count;k++) {
+				gc_fl *run = GET_FL(fl,k);
+				for(int b=run->pos;b<run->pos+run->count;b++) maps[i][b>>3] |= 1<<(b&7);
+			}
+			i++;
+		}
+	return maps;
+}
+
+static void gc_young_free_maps_release( unsigned char **maps ) {
+	int i = 0;
+	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) free(maps[i++]);
+	free(maps);
+}
+
 // With the young marks made, marks from scratch and reports each block that mark reaches and the young one did not.
 static void gc_young_check( void ) {
 	int pages = 0, pid, i = 0;
@@ -219,10 +326,21 @@ static void gc_young_check( void ) {
 			MZERO(ph->bmp,bytes);
 			i++;
 		}
+	// free blocks count as marked, so the mark does not follow them, and are unmarked after
+	unsigned char **free_maps = gc_young_free_maps();
+	i = 0;
+	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page,i++)
+			for(int b=0;b<(ph->alloc.max_blocks + 7) >> 3;b++) ph->bmp[b] |= free_maps[i][b];
 	int64 marked = gc_marked_bytes;
 	gc_mark_reset_counts();
 	gc_mark_from_roots();
 	gc_mark_drain();
+	i = 0;
+	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page,i++)
+			for(int b=0;b<(ph->alloc.max_blocks + 7) >> 3;b++) ph->bmp[b] &= ~free_maps[i][b];
+	gc_young_free_maps_release(free_maps);
 	int64 misses = gc_young_misses;
 	gc_young_missed_count = 0;
 	i = 0;
@@ -236,10 +354,14 @@ static void gc_young_check( void ) {
 			i++;
 		}
 	if( gc_young_missed_count ) gc_young_trace_referrers(saved);
+	// The young marks stay, with the blocks the full mark adds: the sweep frees nothing live, so each miss reported later
+	// has a cause of its own, not a block freed here and allocated again. Dead old blocks wait for a full collection,
+	// which runs their finalizers.
 	i = 0;
 	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			memcpy(ph->bmp,saved[i],(ph->alloc.max_blocks + 7) >> 3);
+			int bytes = (ph->alloc.max_blocks + 7) >> 3;
+			for(int b=0;b<bytes;b++) ph->bmp[b] |= saved[i][b];
 			free(saved[i]);
 			i++;
 		}
@@ -248,8 +370,15 @@ static void gc_young_check( void ) {
 	if( gc_young_verify >= 2 && gc_young_misses > misses ) hl_fatal("A young collection left a live block unmarked (GC-YOUNG-MISS)");
 }
 
+// The last young collection's stages: stop, prepare, cards, roots and stacks, drain, finalizers and empty pages.
+static double gc_young_stages[6];
+
 static void gc_young_log_line( bool full, double pause ) {
 	if( !gc_young_log ) return;
+	if( !full )
+		fprintf(gc_young_log,"GC-YOUNG-STAGES,n=%d,stop_ms=%.4f,prepare_ms=%.4f,cards_ms=%.4f,roots_ms=%.4f,drain_ms=%.4f,sweep_ms=%.4f\n",
+			gc_young_count + gc_young_full_count,gc_young_stages[0] * 1000,gc_young_stages[1] * 1000,gc_young_stages[2] * 1000,
+			gc_young_stages[3] * 1000,gc_young_stages[4] * 1000,gc_young_stages[5] * 1000);
 	fprintf(gc_young_log,"GC-YOUNG,n=%d,full=%d,pause_ms=%.4f,marked_bytes=%lld,old_growth=%lld,live_after_full=%lld,dirty_cards=%lld,card_blocks=%lld\n",
 		gc_young_count + gc_young_full_count,full ? 1 : 0,pause * 1000,(long long)gc_marked_bytes,(long long)gc_young_old_growth,
 		(long long)gc_young_live_after_full,(long long)gc_young_dirty_cards,(long long)gc_young_card_blocks);
@@ -263,6 +392,7 @@ static void gc_young_collect( void ) {
 	MZERO(gc_class_allocated,sizeof(gc_class_allocated));
 	MZERO(gc_class_allocations,sizeof(gc_class_allocations));
 	gc_stop_world(true);
+	double stopped = hl_sys_time();
 	gc_young_count++;
 	gc_mark_reset_counts();
 	// as gc_allocator_before_mark, without clearing the marks
@@ -271,15 +401,30 @@ static void gc_young_collect( void ) {
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) ph->alloc.need_flush = true;
 	}
 	gc_young_dirty_cards = gc_young_card_blocks = 0;
+	double prepared = hl_sys_time();
 	gc_young_push_cards();
+	double carded = hl_sys_time();
 	gc_mark_from_roots();
+	double rooted = hl_sys_time();
 	gc_mark_drain();
+	double drained = hl_sys_time();
 	gc_young_old_growth += gc_marked_bytes;
 	if( gc_young_verify ) gc_young_check();
+	double checked = hl_sys_time();
 	gc_young_clear_cards();
+	gc_young_collecting = true;
 	gc_allocator_after_mark();
+	gc_young_collecting = false;
+	double swept = hl_sys_time();
 	gc_stop_world(false);
-	gc_young_log_line(false,hl_sys_time() - started);
+	double ended = hl_sys_time();
+	gc_young_stages[0] = stopped - started;
+	gc_young_stages[1] = prepared - stopped;
+	gc_young_stages[2] = carded - prepared;
+	gc_young_stages[3] = rooted - carded;
+	gc_young_stages[4] = drained - rooted;
+	gc_young_stages[5] = swept - checked;
+	gc_young_log_line(false,ended - started - (checked - drained));
 }
 
 // Whether the old blocks kept since the last full collection call for one now.
