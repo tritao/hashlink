@@ -237,6 +237,8 @@ static void gc_young_record( void *address, size_t bytes );
 static void gc_young_free_page( gc_pheader *ph );
 static void gc_young_attach_page( gc_pheader *ph );
 static void gc_young_before_full_mark( void );
+// Arena copies in progress (gc_arena.c), whose copies no root reaches yet: an explicit collection skips while any is.
+static int gc_arena_copies = 0;
 static void gc_young_after_full_mark( void );
 static void gc_young_init( void );
 static bool gc_young_collecting;
@@ -2029,7 +2031,9 @@ static void gc_major() {
    which is always full. */
 HL_API void hl_gc_collect() {
 	gc_global_lock(true);
-	if( gc_young_enabled && !gc_young_full_due() )
+	if( gc_arena_copies )
+		;
+	else if( gc_young_enabled && !gc_young_full_due() )
 		gc_young_collect();
 	else
 		gc_major();
@@ -2038,7 +2042,7 @@ HL_API void hl_gc_collect() {
 
 HL_API void hl_gc_major() {
 	gc_global_lock(true);
-	gc_major();
+	if( !gc_arena_copies ) gc_major();
 	gc_global_lock(false);
 }
 
@@ -2362,6 +2366,7 @@ HL_API int hl_gc_get_memsize( void *ptr ) {
 static bool gc_is_active = true;
 
 static void gc_check_mark() {
+	if( gc_arena_copies ) return;
 	int64 m = gc_stats.total_allocated - gc_stats.last_mark;
 	int64 b = gc_stats.allocation_count - gc_stats.last_mark_allocs;
 	int64 bytes_limit = (int64)(gc_stats.pages_total_memory * gc_mark_threshold);

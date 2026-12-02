@@ -890,16 +890,18 @@ HL_API vdynamic *hl_gc_arena_copy( vdynamic *value, void *arena, void *target ) 
 	if( target == GC_ARENA_GLOBAL ) target = NULL;
 	gc_global_lock(true);
 	int oc = gc_owner_class_lookup(arena);
+	// The copies are reachable from nowhere the collector sees until the copy returns: no collection may run, the
+	// automatic ones nor one another thread asks for.
+	if( oc > 0 ) gc_arena_copies++;
 	gc_global_lock(false);
 	if( oc <= 0 ) return value;
-	// The copies are reachable from nowhere the collector sees until the copy returns.
-	bool active = gc_is_active;
-	gc_is_active = false;
 	gc_arena_copy_begin(oc,target);
 	gc_slot_kind k = { GC_SLOT_VALUE, NULL, NULL };
 	void *result = gc_arena_copy_block(value,k);
 	gc_arena_copy_drain();
-	gc_is_active = active;
+	gc_global_lock(true);
+	gc_arena_copies--;
+	gc_global_lock(false);
 	return (vdynamic*)result;
 }
 

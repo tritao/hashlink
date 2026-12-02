@@ -296,8 +296,12 @@ static unsigned char **gc_young_free_maps( void ) {
 				gc_fl *run = GET_FL(fl,k);
 				for(int b=run->pos;b<run->pos+run->count;b++) maps[i][b>>3] |= 1<<(b&7);
 			}
-			if( ph->alloc.need_flush )
-				for(int b=0;b<(ph->alloc.max_blocks + 7) >> 3;b++) maps[i][b] |= ~ph->bmp[b];
+			if( ph->alloc.need_flush ) {
+				int bytes = (ph->alloc.max_blocks + 7) >> 3;
+				for(int b=0;b<bytes;b++) maps[i][b] |= ~ph->bmp[b];
+				// no bit past the last block, which nothing would clear
+				if( ph->alloc.max_blocks & 7 ) maps[i][bytes - 1] &= (1 << (ph->alloc.max_blocks & 7)) - 1;
+			}
 			i++;
 		}
 	return maps;

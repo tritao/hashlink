@@ -753,7 +753,7 @@ HL_PRIM void hl_deque_add( hl_deque *q, vdynamic *msg ) {
 	if( q->last == NULL )
 		q->first = t;
 	else
-		q->last->next = t;
+		hl_gc_store_ref(&q->last->next,t,&hlt_dyn); // the tail can be old: a collection can run while the queue waits
 	q->last = t;
 	SIGNAL(q->wait);
 	UNLOCK(q->lock);

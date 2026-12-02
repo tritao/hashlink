@@ -345,8 +345,11 @@ HL_PRIM varray *hl_sys_env() {
 			e++;
 			continue;
 		}
-		*arr++ = pstrdup(*e,(int)(x - *e));
-		*arr++ = pstrdup(x+1,-1);
+		// each copy can collect, and the array be old by the store
+		pchar *name = pstrdup(*e,(int)(x - *e));
+		hl_gc_store_ref(arr++,name,&hlt_bytes);
+		pchar *value = pstrdup(x+1,-1);
+		hl_gc_store_ref(arr++,value,&hlt_bytes);
 		e++;
 	}
 	return a;
@@ -580,7 +583,8 @@ HL_PRIM varray *hl_sys_read_dir( vbyte *_path ) {
 				a = narr;
 				count = ncount;
 			}
-			current[pos++] = pstrdup(d.cFileName,-1);
+			pchar *name = pstrdup(d.cFileName,-1); // can collect, and the array be old by the store
+			hl_gc_store_ref(&current[pos++],name,&hlt_bytes);
 		}
 		if( !FindNextFileW(handle,&d) )
 			break;
@@ -608,7 +612,8 @@ HL_PRIM varray *hl_sys_read_dir( vbyte *_path ) {
 			a = narr;
 			count = ncount;
 		}
-		current[pos++] = pstrdup(e->d_name,-1);
+		pchar *name = pstrdup(e->d_name,-1); // can collect, and the array be old by the store
+		hl_gc_store_ref(&current[pos++],name,&hlt_bytes);
 	}
 	closedir(d);
 #endif
