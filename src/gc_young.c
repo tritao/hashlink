@@ -5,9 +5,10 @@
  * follows only blocks it newly marks; what stays unmarked is freed as before. Old blocks that died stay until a full
  * collection, which clears the marks first, as every collection did before.
  *
- * The write barrier sets a card (512 bytes of a page) when a store lands in a marked, hence old, block; a store into
- * a young block needs none, since a young collection reaches that block from wherever it is referenced. A young
- * collection must not miss a store: tests/integration/test-gc-cards.sh checks the barrier's coverage.
+ * The card table (hl_gc_card_table, a byte per 512 bytes) says where old blocks lie: the mark sets the cards of each
+ * block it scans, and a full collection clears them all before it marks. The write barrier, compiled code inline, makes a
+ * card that holds an old block dirty; a young collection follows the old blocks on the dirty cards of the heap's pages.
+ * A young collection must not miss a store: tests/integration/test-gc-cards.sh checks the barrier's coverage.
  *
  * HL_GC_YOUNG_TRIGGER=<bytes>: allocation between two young collections (32 MB). A full collection runs instead once
  * the bytes that young collections kept since the last full one pass max(HL_GC_MIN_TRIGGER, live x ratio), the ratio
@@ -20,7 +21,9 @@
  *     GC-YOUNG,n=N,full=0|1,pause_ms=T,marked_bytes=B,old_growth=G,dirty_cards=C,card_blocks=K
  */
 
-#define GC_YOUNG_CARD_BITS 9
+#define GC_YOUNG_CARD_BITS HL_GC_CARD_BITS
+
+unsigned char *hl_gc_card_table = NULL;
 
 static int gc_young_verify;
 static FILE *gc_young_log;
@@ -39,15 +42,12 @@ static int gc_young_card_count( gc_pheader *ph ) {
 	return (ph->page_size + (1 << GC_YOUNG_CARD_BITS) - 1) >> GC_YOUNG_CARD_BITS;
 }
 
-static void gc_young_attach_page( gc_pheader *ph ) {
-	if( !gc_young_enabled || !MEM_HAS_PTR(ph->page_kind) ) return;
-	ph->young_cards = (unsigned char*)calloc(gc_young_card_count(ph),1);
-	if( !ph->young_cards ) out_of_memory("cards");
+// The card of `card` (counted from the page's base) of a page: pages are aligned on more than a card.
+static unsigned char *gc_young_card( gc_pheader *ph, size_t card ) {
+	return hl_gc_card_table + ((((uintptr_t)ph->base >> GC_YOUNG_CARD_BITS) + card) & HL_GC_CARD_MASK);
 }
 
 static void gc_young_free_page( gc_pheader *ph ) {
-	free(ph->young_cards);
-	ph->young_cards = NULL;
 	free(ph->young_revived);
 	ph->young_revived = NULL;
 }
@@ -64,6 +64,15 @@ static void gc_young_init( void ) {
 	gc_young_verify = verify ? atoi(verify) : 0;
 	gc_young_log = gc_cards_open(getenv("HL_GC_YOUNG_LOG"));
 	if( gc_young_log ) gc_cards_print_process(gc_young_log,"GC-YOUNG-PROCESS");
+	// only the entries of the heap's addresses are ever written
+	size_t table = (size_t)HL_GC_CARD_MASK + 1;
+#	ifdef HL_WIN
+	hl_gc_card_table = (unsigned char*)VirtualAlloc(NULL,table,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+#	else
+	void *cards = mmap(NULL,table,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+	hl_gc_card_table = cards == MAP_FAILED ? NULL : (unsigned char*)cards;
+#	endif
+	if( !hl_gc_card_table ) out_of_memory("card table");
 	hl_gc_write_barrier_active = 1;
 }
 
@@ -129,24 +138,24 @@ static int gc_young_block_of( gc_pheader *ph, size_t offset ) {
 	return bid;
 }
 
-/* The barrier, on any thread and with no lock. Marks and cards change only with the world stopped. */
+/* The barrier, on any thread and with no lock: the cards of the bytes stored that hold an old block become dirty.
+ * Compiled code marks the card of the first byte only: a young collection follows the whole of each old block on a dirty
+ * card, so one card of the block stored into is enough. */
 static void gc_young_record( void *address, size_t bytes ) {
-#	if defined(__GNUC__)
-	gc_pheader **level = __atomic_load_n(&GC_GET_LEVEL1(address),__ATOMIC_ACQUIRE);
-	gc_pheader *ph = __atomic_load_n(&level[(gc_hash(address)>>GC_MASK_BITS)&GC_LEVEL1_MASK],__ATOMIC_ACQUIRE);
-#	else
-	gc_pheader *ph = GC_GET_PAGE(address);
-#	endif
-	if( !ph || !INPAGE(address,ph) || !ph->young_cards ) return;
-	size_t offset = (size_t)((unsigned char*)address - ph->base);
-	int bid = gc_young_block_of(ph,offset);
-	if( bid < 0 || (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) return;
-	size_t last = offset + bytes - 1;
-	if( last >= (size_t)ph->page_size ) last = (size_t)ph->page_size - 1;
-	unsigned char *cards = ph->young_cards;
-	for(size_t card = offset >> GC_YOUNG_CARD_BITS; card <= last >> GC_YOUNG_CARD_BITS; card++)
-		if( !cards[card] ) cards[card] = 1;
-	if( !ph->young_dirty ) ph->young_dirty = 1;
+	uintptr_t first = (uintptr_t)address >> GC_YOUNG_CARD_BITS, last = ((uintptr_t)address + bytes - 1) >> GC_YOUNG_CARD_BITS;
+	for(uintptr_t card=first;card<=last;card++) {
+		unsigned char *entry = hl_gc_card_table + (card & HL_GC_CARD_MASK);
+		if( *entry == HL_GC_CARD_OLD ) *entry = HL_GC_CARD_DIRTY;
+	}
+}
+
+// Called by the mark for each block it scans, which is old from now on: its cards hold an old block.
+static void gc_young_note_old( void *block, int size ) {
+	uintptr_t first = (uintptr_t)block >> GC_YOUNG_CARD_BITS, last = ((uintptr_t)block + size - 1) >> GC_YOUNG_CARD_BITS;
+	for(uintptr_t card=first;card<=last;card++) {
+		unsigned char *entry = hl_gc_card_table + (card & HL_GC_CARD_MASK);
+		if( !*entry ) *entry = HL_GC_CARD_OLD;
+	}
 }
 
 // Pushes every marked block that starts on or crosses a dirty card, once, for the mark to follow.
@@ -154,12 +163,21 @@ static void gc_young_push_cards( void ) {
 	GC_STACK_BEGIN(&global_mark_stack);
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			unsigned char *cards = ph->young_cards;
-			if( !cards || !ph->young_dirty ) continue;
+			if( !MEM_HAS_PTR(ph->page_kind) ) continue;
 			gc_allocator_page_data *p = &ph->alloc;
 			int count = gc_young_card_count(ph), pushed = -1;
 			for(int card=0;card<count;card++) {
-				if( !cards[card] ) continue;
+				unsigned char *entry = gc_young_card(ph,card);
+				// clean cards eight at a time, where the page's entries run on
+				if( ((uintptr_t)entry & 7) == 0 && card + 8 <= count && entry + 8 <= hl_gc_card_table + HL_GC_CARD_MASK + 1 ) {
+					uint64 entries;
+					memcpy(&entries,entry,8);
+					if( !(entries & 0x0202020202020202ULL) ) {
+						card += 7;
+						continue;
+					}
+				}
+				if( *entry != HL_GC_CARD_DIRTY ) continue;
 				gc_young_dirty_cards++;
 				size_t from = (size_t)card << GC_YOUNG_CARD_BITS, to = from + (1 << GC_YOUNG_CARD_BITS);
 				if( to > (size_t)ph->page_size ) to = ph->page_size;
@@ -188,13 +206,31 @@ static void gc_young_push_cards( void ) {
 	GC_STACK_END();
 }
 
-static void gc_young_clear_cards( void ) {
+// Each card of the heap's pages that holds a pointer: to `keep` & its entry, a word at a time.
+static void gc_young_mask_cards( uint64 keep ) {
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
-			if( ph->young_dirty ) {
-				MZERO(ph->young_cards,gc_young_card_count(ph));
-				ph->young_dirty = 0;
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
+			if( !MEM_HAS_PTR(ph->page_kind) ) continue;
+			size_t count = gc_young_card_count(ph), first = gc_young_card(ph,0) - hl_gc_card_table;
+			for(size_t card=0;card<count;) {
+				unsigned char *entry = hl_gc_card_table + ((first + card) & HL_GC_CARD_MASK);
+				if( ((uintptr_t)entry & 7) == 0 && card + 8 <= count && entry + 8 <= hl_gc_card_table + HL_GC_CARD_MASK + 1 ) {
+					uint64 entries;
+					memcpy(&entries,entry,8);
+					entries &= keep;
+					memcpy(entry,&entries,8);
+					card += 8;
+				} else {
+					*entry &= (unsigned char)keep;
+					card++;
+				}
 			}
+		}
+}
+
+// After a young collection: the dirty cards still hold their old blocks.
+static void gc_young_clear_cards( void ) {
+	gc_young_mask_cards(0x0101010101010101ULL);
 }
 
 // The image holding `code` and the offset into its file, from /proc/self/maps.
@@ -269,7 +305,7 @@ static void gc_young_trace_referrers( unsigned char **young_marks ) {
 						size_t card = ((size_t)((unsigned char*)(block + w) - ph->base)) >> GC_YOUNG_CARD_BITS;
 						fprintf(out,"GC-YOUNG-REFERRER,collection=%d,missed=%d,page_kind=%d,kind=%d,type=%s,word=%d,size=%d,old=%d,card_dirty=%d\n",
 							gc_young_count,k,ph->page_kind,t ? (int)t->kind : -1,name,w,words * HL_WSIZE,old ? 1 : 0,
-							ph->young_cards && ph->young_cards[card] ? 1 : 0);
+							*gc_young_card(ph,card) ? 1 : 0);
 					}
 				}
 			}
@@ -338,7 +374,10 @@ static void gc_young_note_revived( unsigned char **free_maps ) {
 static unsigned char **gc_young_full_free_maps;
 
 static void gc_young_before_full_mark( void ) {
-	if( gc_young_enabled && gc_young_verify ) gc_young_full_free_maps = gc_young_free_maps();
+	if( !gc_young_enabled ) return;
+	if( gc_young_verify ) gc_young_full_free_maps = gc_young_free_maps();
+	// the mark sets the cards of the blocks it finds live again
+	gc_young_mask_cards(0);
 }
 
 /* After any full mark, the collection's or one a tool asked for: every live block is old and no card is dirty. */

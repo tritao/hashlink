@@ -5,6 +5,19 @@
 
 HL_API int hl_gc_write_barrier_active;
 HL_API void hl_gc_write_barrier(void *address, size_t bytes);
+/* With young collections (HL_GC_YOUNG), the card table: a byte per 512 bytes of address space, at
+ * (address >> HL_GC_CARD_BITS) & HL_GC_CARD_MASK; NULL otherwise. HL_GC_CARD_OLD when an old block lies there, and
+ * HL_GC_CARD_DIRTY once a store lands there after: a store changes the entry only from the one to the other, compiled
+ * code inline. Addresses that share an entry only make a young collection look at more blocks. */
+HL_API unsigned char *hl_gc_card_table;
+#define HL_GC_CARD_BITS 9
+#define HL_GC_CARD_OLD 1
+#define HL_GC_CARD_DIRTY 3
+#ifdef HL_64
+#	define HL_GC_CARD_MASK (((uintptr_t)1 << 24) - 1)
+#else
+#	define HL_GC_CARD_MASK (((uintptr_t)1 << 23) - 1)
+#endif
 static HL_INLINE void hl_gc_record_write(void *address, size_t bytes) {
 #if defined(__GNUC__)
 	if( __atomic_load_n(&hl_gc_write_barrier_active,__ATOMIC_RELAXED) )

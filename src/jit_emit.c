@@ -955,6 +955,21 @@ static void emit_store_size( emit_ctx *ctx, ereg dst, int dst_offset, ereg src, 
 /* The guard avoids native calls outside incremental cycles. This hook does not
  * allocate or introduce a GC safepoint; globals/stack destinations are ignored. */
 static void emit_managed_barrier(emit_ctx *ctx, ereg dst, int offset, int bytes) {
+	if( hl_gc_card_table ) {
+		// Young collections (gc_young.c): the card of the first byte stored becomes dirty if it holds an old block. One
+		// card is enough, as a young collection follows the whole of an old block on a dirty card.
+		hl_type *word = HL_WSIZE == 8 ? &hlt_i64 : &hlt_i32;
+		ereg address = OFFSET(dst,UNUSED,0,offset);
+		ereg index = emit_gen_ext(ctx,BINOP,address,LOAD_CONST(HL_GC_CARD_BITS,word),hl_type_mode(word),OUShr);
+		index = emit_gen_ext(ctx,BINOP,index,LOAD_CONST(HL_GC_CARD_MASK,word),hl_type_mode(word),OAnd);
+		ereg entry = OFFSET(LOAD_CONST_PTR(hl_gc_card_table),index,1,0);
+		emit_cmp(ctx,LOAD_MEM(entry,0,&hlt_ui8),LOAD_CONST(HL_GC_CARD_OLD,&hlt_ui8),OJNotEq);
+		int clean = emit_jump(ctx,true);
+		STORE_MEM(entry,0,LOAD_CONST(HL_GC_CARD_DIRTY,&hlt_ui8));
+		split_block(ctx);
+		patch_jump(ctx,clean);
+		return;
+	}
 	emit_test(ctx,LOAD_MEM(LOAD_CONST_PTR(&hl_gc_write_barrier_active),0,&hlt_i32),OJFalse);
 	int skip = emit_jump(ctx,true);
 	ereg args[2] = { OFFSET(dst,UNUSED,0,offset), LOAD_CONST(bytes,HL_WSIZE == 8 ? &hlt_i64 : &hlt_i32) };

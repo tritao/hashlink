@@ -176,10 +176,6 @@ struct _gc_pheader {
 	void *scan_profile;
 	void *measure;
 	void *cards;
-	// HL_GC_YOUNG's cards: a byte per 512 bytes, set by a store into an old block
-	unsigned char *young_cards;
-	// whether any of young_cards is set
-	unsigned char young_dirty;
 	// HL_GC_YOUNG_VERIFY's: a bit per block that a stale word marked while it was free
 	unsigned char *young_revived;
 	gc_pheader *software_dirty_next;
@@ -235,7 +231,7 @@ static bool gc_stress_due( void );
 static bool gc_young_enabled;
 static void gc_young_record( void *address, size_t bytes );
 static void gc_young_free_page( gc_pheader *ph );
-static void gc_young_attach_page( gc_pheader *ph );
+static void gc_young_note_old( void *block, int size );
 static void gc_young_before_full_mark( void );
 // Arena copies in progress (gc_arena.c), whose copies no root reaches yet: an explicit collection skips while any is.
 static int gc_arena_copies = 0;
@@ -896,7 +892,6 @@ static void gc_page_attach( gc_pheader *p ) {
 	p->mark_bmp = (unsigned char*)calloc((block_count + 7) >> 3,1);
 	if( !p->mark_bmp ) out_of_memory("mark bits");
 	p->bmp = p->mark_bmp;
-	gc_young_attach_page(p);
 	if( gc_incremental_active ) {
 		p->incremental_bmp = (unsigned char*)calloc(((block_count + 7) >> 3) * 2,1);
 		if( !p->incremental_bmp ) out_of_memory("incremental bitmap");
@@ -1766,6 +1761,7 @@ static int gc_flush_mark( gc_mstack *stack ) {
 #		ifdef GC_DEBUG
 		if( size <= 0 ) hl_fatal("assert");
 #		endif
+		if( hl_gc_card_table ) gc_young_note_old(block,size);
 		nwords = size / HL_WSIZE;
 #		ifdef GC_PRECISE
 		if( page->page_kind == MEM_KIND_DYNAMIC ) {
