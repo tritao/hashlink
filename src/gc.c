@@ -260,6 +260,10 @@ static void gc_incremental_discard(void);
 
 static gc_pheader *gc_alloc_page( int size, int kind, int block_count );
 static void gc_free_page( gc_pheader *page, int block_count );
+// Signalled after a collection for the sweeper thread to sweep the empty pages (gc_sweeper_main); NULL: the pause sweeps.
+static hl_semaphore *gc_sweeper_ready = NULL;
+// Set by hl_gc_major: a collection asked for explicitly gives the empty pages back before it returns.
+static bool gc_sweep_in_pause = false;
 static void gc_release_page_memory( gc_pheader *ph );
 static int64 gc_total_allocated_bytes( void );
 static void gc_page_attach( gc_pheader *ph );
@@ -696,17 +700,20 @@ HL_API hl_threads_info *hl_gc_threads_info() {
 /*
 	GC timeline: with HL_GC_TIMELINE naming a file, every stop-the-world pause writes `S <ticks>` when it begins and
 	`s <ticks>` when it ends. On Windows the ticks are QueryPerformanceCounter values, the clock NativeKit's input-latency
-	trace and an external input hook use, so pauses line up with input on one timeline.
+	trace and an external input hook use, so pauses line up with input on one timeline. A %p in the name is the process id,
+	and a `# process,cmd=...` line names the program.
 */
 #ifndef HL_WIN
 #	include <time.h>
 #endif
 static FILE *gc_timeline;
 
+static FILE *gc_cards_open( const char *path );
+static void gc_cards_print_process( FILE *out, const char *tag );
 static void gc_timeline_open() {
 	const char *path = getenv("HL_GC_TIMELINE");
 	if( !path || !*path ) return;
-	gc_timeline = fopen(path,"w");
+	gc_timeline = gc_cards_open(path);
 	if( !gc_timeline ) return;
 #	ifdef HL_WIN
 	LARGE_INTEGER frequency;
@@ -715,6 +722,7 @@ static void gc_timeline_open() {
 #	else
 	fprintf(gc_timeline,"# hashlink gc timeline clock=steady frequency=1000000000\n");
 #	endif
+	gc_cards_print_process(gc_timeline,"# process");
 	fflush(gc_timeline);
 }
 
@@ -2041,7 +2049,9 @@ HL_API void hl_gc_collect() {
 
 HL_API void hl_gc_major() {
 	gc_global_lock(true);
+	gc_sweep_in_pause = true;
 	if( !gc_arena_copies ) gc_major();
+	gc_sweep_in_pause = false;
 	gc_global_lock(false);
 }
 
@@ -2412,6 +2422,23 @@ static void gc_check_mark() {
 	}
 }
 
+/* Gives the empty pages' memory back after the pause, a slice at a time under the global lock: freeing memory costs the
+ * system time in proportion to it, which the pause would otherwise pay. Allocation flushes a page before using it, and
+ * the deferred sweep looks only at pages still to flush, so it never takes a page from under the allocator. Not a
+ * mutator: it allocates nothing and is not stopped or scanned, and takes the lock's mutex directly. */
+static void gc_sweeper_main( void *param ) {
+	(void)param;
+	while( true ) {
+		hl_semaphore_acquire(gc_sweeper_ready);
+		bool done = false;
+		while( !done ) {
+			hl_mutex_acquire(gc_threads.global_lock);
+			done = gc_empty_sweep_slice(hl_sys_time() + 0.0002,true);
+			hl_mutex_release(gc_threads.global_lock);
+		}
+	}
+}
+
 static void mark_thread_main( void *param ) {
 	int index = (int)(int_val)param;
 	gc_mthread *inf = &mark_threads[index];
@@ -2527,6 +2554,13 @@ static void hl_gc_init() {
 			t->ready = hl_semaphore_alloc(0);
 			t->tid = hl_thread_start(mark_thread_main, (void*)(int_val)i, false);
 		}
+	}
+	// HL_GC_SWEEPER=0 sweeps the empty pages in the pause instead; the incremental collector sweeps them in its slices.
+	const char *sweeper = getenv("HL_GC_SWEEPER");
+	if( !gc_incremental_enabled && !(sweeper && strcmp(sweeper,"0") == 0) ) {
+		hl_add_root(&gc_sweeper_ready);
+		gc_sweeper_ready = hl_semaphore_alloc(0);
+		hl_thread_start(gc_sweeper_main, NULL, false);
 	}
 #	endif
 }

@@ -643,6 +643,10 @@ static bool gc_empty_sweep_slice(double deadline, bool deferred) {
 }
 static void gc_flush_empty_pages(void) {
 	gc_empty_sweep_begin();
+	if( gc_sweeper_ready && !gc_sweep_in_pause ) {
+		hl_semaphore_release(gc_sweeper_ready);
+		return;
+	}
 	gc_empty_sweep_slice(0,false);
 }
 
