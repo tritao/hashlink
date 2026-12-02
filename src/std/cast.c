@@ -339,8 +339,10 @@ HL_PRIM void *hl_dyn_castp( void *data, hl_type *t, hl_type *to ) {
 			}
 		default:
 			{
+				// the value first: its cast can collect, and the reference be old by the store
+				void *value = hl_dyn_castp(data,t,to->tparam);
 				void **p = (void**)hl_gc_alloc_raw(sizeof(void*));
-				*p = hl_dyn_castp(data,t,to->tparam);
+				*p = value;
 				return p;
 			}
 			break;

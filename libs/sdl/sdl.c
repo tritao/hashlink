@@ -379,7 +379,7 @@ HL_PRIM bool HL_NAME(event_loop)( event_data *event ) {
 		case SDL_EVENT_DROP_FILE: case SDL_EVENT_DROP_TEXT: {
 			vbyte* bytes = hl_copy_bytes(e.drop.data, (int)strlen(e.drop.data) + 1);
 			event->type = e.type == SDL_EVENT_DROP_FILE ? DropFile : DropText;
-			event->dropFile = bytes;
+			hl_gc_store_ref(&event->dropFile,bytes,&hlt_bytes); // the event can be old
 			event->window = e.drop.windowID;
 			break;
 		}

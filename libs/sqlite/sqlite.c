@@ -247,9 +247,12 @@ HL_PRIM varray *HL_NAME(result_next)( sqlite_result *r ) {
 				vbyte *blob = (vbyte *)sqlite3_column_blob(r->r, i);
 				vbyte *vb = hl_copy_bytes(blob, size+1);
 
+				// the values first: each can collect, and the array be old by the store
+				vdynamic *blob_value = hl_make_dyn(&vb, &hlt_bytes);
+				vdynamic *size_value = hl_make_dyn(&size, &hlt_i32);
 				varray *bytes_data = hl_alloc_array(&hlt_dyn, 2);
-				hl_aptr(bytes_data, vdynamic*)[0] = hl_make_dyn(&vb, &hlt_bytes);
-				hl_aptr(bytes_data, vdynamic*)[1] = hl_make_dyn(&size, &hlt_i32);
+				hl_aptr(bytes_data, vdynamic*)[0] = blob_value;
+				hl_aptr(bytes_data, vdynamic*)[1] = size_value;
 
 				v = hl_make_dyn(&bytes_data, &hlt_array);
 				break;

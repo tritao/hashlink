@@ -910,7 +910,7 @@ HL_PRIM bool HL_NAME(win_get_next_event)( dx_window *win, dx_event *e ) {
 	if ( e->type == DropFile ) {
 		// See WM_DROPFILES comment regarding GC
 		vbyte* unmanaged = e->dropFile;
-		e->dropFile = hl_copy_bytes(unmanaged, e->value);
+		hl_gc_store_ref(&e->dropFile,hl_copy_bytes(unmanaged, e->value),&hlt_bytes); // the event can be old
 		free(unmanaged);
 		buf->events[buf->next_event - 1].dropFile = NULL;
 	}
