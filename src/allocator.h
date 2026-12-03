@@ -24,11 +24,10 @@ typedef struct {
 	unsigned char size_bits;
 	unsigned char need_flush;
 	short first_block;
-	int max_blocks;
-	// The page's memory went back to the OS while it sat empty; cleared once it is handed out again.
-	unsigned char released;
 	// Blocks were handed out from it since the last collection: with young collections, only such a page can change.
 	unsigned char allocated;
+	// The size partition of the page's list (GC_PID_PART), which the census reports by.
+	unsigned char part;
 	// mutable
 	gc_freelist free;
 	unsigned char *sizes;

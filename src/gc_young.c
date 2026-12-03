@@ -86,7 +86,6 @@ static void gc_young_init( void ) {
  * Free blocks keep such marks until then, which only keeps their page from counting as empty. */
 static void gc_young_taken( gc_pheader *ph, int bid, int count ) {
 	if( !gc_young_enabled ) return;
-	ph->alloc.allocated = 1;
 	gc_bits_clear(ph->bmp,bid,count);
 	if( ph->young_revived ) gc_bits_clear(ph->young_revived,bid,count);
 }
@@ -110,32 +109,9 @@ static void gc_young_call_finalizers( void ) {
 		gc_pheader *ph = GC_GET_PAGE(ptr);
 		// its page was released since, and the memory may belong to another page now
 		if( !ph || !INPAGE(ptr,ph) || ph->page_kind != MEM_KIND_FINALIZER ) continue;
-		gc_allocator_page_data *p = &ph->alloc;
-		int bid = (int)((ptr - ph->base) / p->block_size);
-		if( !p->sizes || !p->sizes[bid] || (ph->bmp[bid>>3] & (1<<(bid&7))) ) continue;
-		void *finalizer = *(void**)ptr;
-		p->sizes[bid] = 0;
-		if( finalizer )
-			((void(*)(void *))finalizer)(ptr);
+		gc_allocator_finalize_block(ph,ptr);
 	}
 	gc_young_finalizer_count = 0;
-}
-
-// The block holding the byte at `offset`, or -1 when no block does.
-static int gc_young_block_of( gc_pheader *ph, size_t offset ) {
-	gc_allocator_page_data *p = &ph->alloc;
-	int bid = p->size_bits ? (int)(offset >> p->size_bits) : (int)(offset / (size_t)p->block_size);
-	if( bid < p->first_block || bid >= p->max_blocks ) return -1;
-	if( p->sizes ) {
-		int start = bid, lowest = bid - 255;
-		if( lowest < p->first_block ) lowest = p->first_block;
-		while( p->sizes[bid] == 0 ) {
-			if( bid == lowest ) return -1;
-			bid--;
-		}
-		if( bid + p->sizes[bid] <= start ) return -1; // a free run between two blocks
-	}
-	return bid;
 }
 
 /* The barrier, on any thread and with no lock: the card of the first byte stored becomes dirty if it holds an old block.
@@ -159,74 +135,70 @@ static void gc_young_note_old( void *block, int size ) {
 // Pushes every marked block that starts on or crosses a dirty card, once, for the mark to follow.
 static void gc_young_push_cards( void ) {
 	GC_STACK_BEGIN(&global_mark_stack);
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			if( !MEM_HAS_PTR(ph->page_kind) ) continue;
-			gc_allocator_page_data *p = &ph->alloc;
-			int count = gc_young_card_count(ph), pushed = -1;
-			for(int card=0;card<count;card++) {
-				unsigned char *entry = gc_young_card(ph,card);
-				// clean cards eight at a time, where the page's entries run on
-				if( ((uintptr_t)entry & 7) == 0 && card + 8 <= count && entry + 8 <= hl_gc_card_table + HL_GC_CARD_MASK + 1 ) {
-					uint64 entries;
-					memcpy(&entries,entry,8);
-					if( !(entries & 0x0202020202020202ULL) ) {
-						card += 7;
-						continue;
-					}
-				}
-				if( *entry != HL_GC_CARD_DIRTY ) continue;
-				gc_young_dirty_cards++;
-				size_t from = (size_t)card << GC_YOUNG_CARD_BITS, to = from + (1 << GC_YOUNG_CARD_BITS);
-				if( to > (size_t)ph->page_size ) to = ph->page_size;
-				int bid = gc_young_block_of(ph,from);
-				if( bid < 0 ) {
-					// the card starts in a free run or in the page's header: begin at the first block after it
-					bid = (int)(from / (size_t)p->block_size);
-					if( bid < p->first_block ) bid = p->first_block;
-				}
-				while( bid < p->max_blocks && (size_t)bid * p->block_size < to ) {
-					int units = p->sizes ? p->sizes[bid] : 1;
-					if( units == 0 ) {
-						bid++;
-						continue;
-					}
-					if( bid > pushed && (ph->bmp[bid>>3] & (1<<(bid&7))) ) {
-						void *block = ph->base + (size_t)bid * p->block_size;
-						size_t bytes = (size_t)units * p->block_size;
-						gc_young_card_blocks++;
-						gc_young_card_bytes += bytes;
-						if( bytes > (1 << GC_YOUNG_CARD_BITS) ) gc_young_card_large_bytes += bytes;
-						pushed = bid;
-						GC_PUSH_GEN(block,ph);
-					}
-					bid += units;
+	GC_EACH_PAGE(ph) {
+		if( !MEM_HAS_PTR(ph->page_kind) ) continue;
+		int count = gc_young_card_count(ph), pushed = -1;
+		for(int card=0;card<count;card++) {
+			unsigned char *entry = gc_young_card(ph,card);
+			// clean cards eight at a time, where the page's entries run on
+			if( ((uintptr_t)entry & 7) == 0 && card + 8 <= count && entry + 8 <= hl_gc_card_table + HL_GC_CARD_MASK + 1 ) {
+				uint64 entries;
+				memcpy(&entries,entry,8);
+				if( !(entries & 0x0202020202020202ULL) ) {
+					card += 7;
+					continue;
 				}
 			}
+			if( *entry != HL_GC_CARD_DIRTY ) continue;
+			gc_young_dirty_cards++;
+			size_t from = (size_t)card << GC_YOUNG_CARD_BITS, to = from + (1 << GC_YOUNG_CARD_BITS);
+			if( to > (size_t)ph->page_size ) to = ph->page_size;
+			int bid = gc_allocator_block_holding(ph,from);
+			if( bid < 0 ) {
+				// the card starts in a free run or in the page's header: begin at the first block after it
+				bid = gc_allocator_block_index(ph,from);
+				if( bid < gc_allocator_first_block(ph) ) bid = gc_allocator_first_block(ph);
+			}
+			while( bid < ph->block_count && gc_allocator_block_offset(ph,bid) < to ) {
+				size_t bytes = (size_t)gc_allocator_block_bytes(ph,bid);
+				if( bytes == 0 ) {
+					bid++;
+					continue;
+				}
+				if( bid > pushed && (ph->bmp[bid>>3] & (1<<(bid&7))) ) {
+					void *block = gc_allocator_block(ph,bid);
+					gc_young_card_blocks++;
+					gc_young_card_bytes += bytes;
+					if( bytes > (1 << GC_YOUNG_CARD_BITS) ) gc_young_card_large_bytes += bytes;
+					pushed = bid;
+					GC_PUSH_GEN(block,ph);
+				}
+				bid = gc_allocator_next_block(ph,bid);
+			}
 		}
+	}
 	GC_STACK_END();
 }
 
 // Each card of the heap's pages that holds a pointer: to `keep` & its entry, a word at a time.
 static void gc_young_mask_cards( uint64 keep ) {
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			if( !MEM_HAS_PTR(ph->page_kind) ) continue;
-			size_t count = gc_young_card_count(ph), first = gc_young_card(ph,0) - hl_gc_card_table;
-			for(size_t card=0;card<count;) {
-				unsigned char *entry = hl_gc_card_table + ((first + card) & HL_GC_CARD_MASK);
-				if( ((uintptr_t)entry & 7) == 0 && card + 8 <= count && entry + 8 <= hl_gc_card_table + HL_GC_CARD_MASK + 1 ) {
-					uint64 entries;
-					memcpy(&entries,entry,8);
-					entries &= keep;
-					memcpy(entry,&entries,8);
-					card += 8;
-				} else {
-					*entry &= (unsigned char)keep;
-					card++;
-				}
+	GC_EACH_PAGE(ph) {
+		if( !MEM_HAS_PTR(ph->page_kind) ) continue;
+		size_t count = gc_young_card_count(ph), first = gc_young_card(ph,0) - hl_gc_card_table;
+		for(size_t card=0;card<count;) {
+			unsigned char *entry = hl_gc_card_table + ((first + card) & HL_GC_CARD_MASK);
+			if( ((uintptr_t)entry & 7) == 0 && card + 8 <= count && entry + 8 <= hl_gc_card_table + HL_GC_CARD_MASK + 1 ) {
+				uint64 entries;
+				memcpy(&entries,entry,8);
+				entries &= keep;
+				memcpy(entry,&entries,8);
+				card += 8;
+			} else {
+				*entry &= (unsigned char)keep;
+				card++;
 			}
 		}
+	}
 }
 
 // After a young collection: the dirty cards still hold their old blocks.
@@ -261,9 +233,8 @@ static int gc_young_missed_count;
 
 static void gc_young_report_miss( gc_pheader *ph, int bid ) {
 	if( gc_young_missed_count < GC_YOUNG_MISS_TRACE )
-		gc_young_missed[gc_young_missed_count++] = ph->base + (size_t)bid * ph->alloc.block_size;
-	gc_allocator_page_data *p = &ph->alloc;
-	hl_type *t = ph->page_kind == MEM_KIND_DYNAMIC ? *(hl_type**)(ph->base + (size_t)bid * p->block_size) : NULL;
+		gc_young_missed[gc_young_missed_count++] = gc_allocator_block(ph,bid);
+	hl_type *t = ph->page_kind == MEM_KIND_DYNAMIC ? *(hl_type**)(gc_allocator_block(ph,bid)) : NULL;
 	char name[128];
 	gc_cards_type_name(t,name,sizeof(name));
 	FILE *out = gc_young_log ? gc_young_log : stderr;
@@ -271,9 +242,9 @@ static void gc_young_report_miss( gc_pheader *ph, int bid ) {
 	// addr2line. The finalizers are static functions, which have no name at run time.
 	char finalizer[600] = "";
 	if( ph->page_kind == MEM_KIND_FINALIZER )
-		gc_young_code_location(*(void**)(ph->base + (size_t)bid * p->block_size),finalizer,sizeof(finalizer));
+		gc_young_code_location(*(void**)(gc_allocator_block(ph,bid)),finalizer,sizeof(finalizer));
 	fprintf(out,"GC-YOUNG-MISS,collection=%d,page_kind=%d,kind=%d,type=%s,size=%d,finalizer=%s\n",gc_young_count,ph->page_kind,
-		t ? (int)t->kind : -1,name,p->sizes ? p->sizes[bid] * p->block_size : p->block_size,finalizer);
+		t ? (int)t->kind : -1,name,gc_allocator_block_bytes(ph,bid),finalizer);
 	fflush(out);
 	gc_young_misses++;
 }
@@ -283,34 +254,32 @@ static void gc_young_report_miss( gc_pheader *ph, int bid ) {
 static void gc_young_trace_referrers( unsigned char **young_marks ) {
 	FILE *out = gc_young_log ? gc_young_log : stderr;
 	int i = 0;
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page,i++) {
-			if( !MEM_HAS_PTR(ph->page_kind) ) continue;
-			gc_allocator_page_data *p = &ph->alloc;
-			for(int bid=p->first_block;bid<p->max_blocks;bid++) {
-				if( !(ph->bmp[bid>>3] & (1<<(bid&7))) || (p->sizes && !p->sizes[bid]) ) continue;
-				void **block = (void**)(ph->base + (size_t)bid * p->block_size);
-				int words = (p->sizes ? p->sizes[bid] * p->block_size : p->block_size) / HL_WSIZE;
-				for(int w=0;w<words;w++) {
-					void *v = block[w];
-					if( !v ) continue;
-					for(int k=0;k<gc_young_missed_count;k++) {
-						void *m = gc_young_missed[k];
-						gc_pheader *mp = GC_GET_PAGE(m);
-						int size = mp->alloc.sizes ? mp->alloc.sizes[((unsigned char*)m - mp->base) / mp->alloc.block_size] * mp->alloc.block_size : mp->alloc.block_size;
-						if( (unsigned char*)v < (unsigned char*)m || (unsigned char*)v >= (unsigned char*)m + size ) continue;
-						hl_type *t = ph->page_kind == MEM_KIND_DYNAMIC ? (hl_type*)block[0] : NULL;
-						char name[128];
-						gc_cards_type_name(t,name,sizeof(name));
-						bool old = (young_marks[i][bid>>3] & (1<<(bid&7))) != 0;
-						size_t card = ((size_t)((unsigned char*)(block + w) - ph->base)) >> GC_YOUNG_CARD_BITS;
-						fprintf(out,"GC-YOUNG-REFERRER,collection=%d,missed=%d,page_kind=%d,kind=%d,type=%s,word=%d,size=%d,old=%d,card_dirty=%d\n",
-							gc_young_count,k,ph->page_kind,t ? (int)t->kind : -1,name,w,words * HL_WSIZE,old ? 1 : 0,
-							*gc_young_card(ph,card) ? 1 : 0);
-					}
+	GC_EACH_PAGE_INDEXED(ph,i) {
+		if( !MEM_HAS_PTR(ph->page_kind) ) continue;
+		for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
+			if( !(ph->bmp[bid>>3] & (1<<(bid&7))) || (!gc_allocator_block_bytes(ph,bid)) ) continue;
+			void **block = (void**)(gc_allocator_block(ph,bid));
+			int words = (gc_allocator_block_bytes(ph,bid)) / HL_WSIZE;
+			for(int w=0;w<words;w++) {
+				void *v = block[w];
+				if( !v ) continue;
+				for(int k=0;k<gc_young_missed_count;k++) {
+					void *m = gc_young_missed[k];
+					gc_pheader *mp = GC_GET_PAGE(m);
+					int size = gc_allocator_fast_block_size(mp,m);
+					if( (unsigned char*)v < (unsigned char*)m || (unsigned char*)v >= (unsigned char*)m + size ) continue;
+					hl_type *t = ph->page_kind == MEM_KIND_DYNAMIC ? (hl_type*)block[0] : NULL;
+					char name[128];
+					gc_cards_type_name(t,name,sizeof(name));
+					bool old = (young_marks[i][bid>>3] & (1<<(bid&7))) != 0;
+					size_t card = ((size_t)((unsigned char*)(block + w) - ph->base)) >> GC_YOUNG_CARD_BITS;
+					fprintf(out,"GC-YOUNG-REFERRER,collection=%d,missed=%d,page_kind=%d,kind=%d,type=%s,word=%d,size=%d,old=%d,card_dirty=%d\n",
+						gc_young_count,k,ph->page_kind,t ? (int)t->kind : -1,name,w,words * HL_WSIZE,old ? 1 : 0,
+						*gc_young_card(ph,card) ? 1 : 0);
 				}
 			}
 		}
+	}
 	fflush(out);
 }
 
@@ -320,34 +289,21 @@ static void gc_young_trace_referrers( unsigned char **young_marks ) {
  * allocated from since the last sweep (its free list not rebuilt yet), also every unmarked block. */
 static unsigned char **gc_young_free_maps( void ) {
 	int pages = 0, i = 0;
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) pages++;
+	GC_EACH_PAGE(ph) pages++;
 	unsigned char **maps = (unsigned char**)malloc(sizeof(unsigned char*) * (pages ? pages : 1));
 	if( !maps ) out_of_memory("young check");
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			gc_freelist *fl = &ph->alloc.free;
-			maps[i] = (unsigned char*)calloc((ph->alloc.max_blocks + 7) >> 3,1);
-			if( !maps[i] ) out_of_memory("young check");
-			for(int k=fl->current;k<fl->count;k++) {
-				gc_fl *run = GET_FL(fl,k);
-				for(int b=run->pos;b<run->pos+run->count;b++) maps[i][b>>3] |= 1<<(b&7);
-			}
-			if( ph->alloc.need_flush ) {
-				int bytes = (ph->alloc.max_blocks + 7) >> 3;
-				for(int b=0;b<bytes;b++) maps[i][b] |= ~ph->bmp[b];
-				// no bit past the last block, which nothing would clear
-				if( ph->alloc.max_blocks & 7 ) maps[i][bytes - 1] &= (1 << (ph->alloc.max_blocks & 7)) - 1;
-			}
-			i++;
-		}
+	GC_EACH_PAGE(ph) {
+		maps[i] = (unsigned char*)calloc((ph->block_count + 7) >> 3,1);
+		if( !maps[i] ) out_of_memory("young check");
+		gc_allocator_free_bits(ph,maps[i]);
+		i++;
+	}
 	return maps;
 }
 
 static void gc_young_free_maps_release( unsigned char **maps ) {
 	int i = 0;
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) free(maps[i++]);
+	GC_EACH_PAGE(ph) free(maps[i++]);
 	free(maps);
 }
 
@@ -359,16 +315,15 @@ static void gc_young_free_maps_release( unsigned char **maps ) {
  * them out as it does free blocks. Only blocks with pointers can lead anywhere. */
 static void gc_young_note_revived( unsigned char **free_maps ) {
 	int i = 0;
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page,i++) {
-			if( !MEM_HAS_PTR(ph->page_kind) ) continue;
-			int bytes = (ph->alloc.max_blocks + 7) >> 3;
-			if( !ph->young_revived ) {
-				ph->young_revived = (unsigned char*)calloc(bytes,1);
-				if( !ph->young_revived ) out_of_memory("young check");
-			}
-			for(int b=0;b<bytes;b++) ph->young_revived[b] = (ph->young_revived[b] | free_maps[i][b]) & ph->bmp[b];
+	GC_EACH_PAGE_INDEXED(ph,i) {
+		if( !MEM_HAS_PTR(ph->page_kind) ) continue;
+		int bytes = (ph->block_count + 7) >> 3;
+		if( !ph->young_revived ) {
+			ph->young_revived = (unsigned char*)calloc(bytes,1);
+			if( !ph->young_revived ) out_of_memory("young check");
 		}
+		for(int b=0;b<bytes;b++) ph->young_revived[b] = (ph->young_revived[b] | free_maps[i][b]) & ph->bmp[b];
+	}
 }
 
 // The free blocks before a full mark, for gc_young_after_full_mark.
@@ -381,12 +336,6 @@ static void gc_young_before_full_mark( void ) {
 	gc_young_mask_cards(0);
 }
 
-// Once a collection is done with the pages: none has been allocated from since.
-static void gc_young_pages_settled( void ) {
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) ph->alloc.allocated = 0;
-}
-
 /* After any full mark, the collection's or one a tool asked for: every live block is old and no card is dirty. */
 static void gc_young_after_full_mark( void ) {
 	if( !gc_young_enabled ) return;
@@ -396,7 +345,7 @@ static void gc_young_after_full_mark( void ) {
 		gc_young_full_free_maps = NULL;
 	}
 	gc_young_clear_cards();
-	gc_young_pages_settled(); // a full collection flushes and sweeps every page
+	gc_allocator_pages_settled(); // a full collection flushes and sweeps every page
 	gc_young_finalizer_count = 0; // a full collection walks every finalizer block
 	gc_young_old_growth = 0;
 	gc_young_live_after_full = gc_marked_bytes;
@@ -404,59 +353,52 @@ static void gc_young_after_full_mark( void ) {
 
 // With the young marks made, marks from scratch and reports each block that mark reaches and the young one did not.
 static void gc_young_check( unsigned char **free_maps ) {
-	int pages = 0, pid, i = 0;
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) pages++;
+	int pages = 0, i = 0;
+	GC_EACH_PAGE(ph) pages++;
 	unsigned char **saved = (unsigned char**)malloc(sizeof(unsigned char*) * (pages ? pages : 1));
 	if( !saved ) out_of_memory("young check");
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			int bytes = (ph->alloc.max_blocks + 7) >> 3;
-			saved[i] = (unsigned char*)malloc(bytes);
-			if( !saved[i] ) out_of_memory("young check");
-			memcpy(saved[i],ph->bmp,bytes);
-			MZERO(ph->bmp,bytes);
-			i++;
-		}
+	GC_EACH_PAGE(ph) {
+		int bytes = (ph->block_count + 7) >> 3;
+		saved[i] = (unsigned char*)malloc(bytes);
+		if( !saved[i] ) out_of_memory("young check");
+		memcpy(saved[i],ph->bmp,bytes);
+		MZERO(ph->bmp,bytes);
+		i++;
+	}
 	// free and revived blocks count as marked, so the mark does not follow them, and are unmarked after
 	i = 0;
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page,i++)
-			for(int b=0;b<(ph->alloc.max_blocks + 7) >> 3;b++) {
-				if( ph->young_revived ) free_maps[i][b] |= ph->young_revived[b];
-				ph->bmp[b] |= free_maps[i][b];
+	GC_EACH_PAGE_INDEXED(ph,i)
+		for(int b=0;b<(ph->block_count + 7) >> 3;b++) {
+			if( ph->young_revived ) free_maps[i][b] |= ph->young_revived[b];
+			ph->bmp[b] |= free_maps[i][b];
 			}
 	int64 marked = gc_marked_bytes;
 	gc_mark_from_roots();
 	gc_mark_drain();
 	i = 0;
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page,i++)
-			for(int b=0;b<(ph->alloc.max_blocks + 7) >> 3;b++) ph->bmp[b] &= ~free_maps[i][b];
+	GC_EACH_PAGE_INDEXED(ph,i)
+		for(int b=0;b<(ph->block_count + 7) >> 3;b++) ph->bmp[b] &= ~free_maps[i][b];
 	int64 misses = gc_young_misses;
 	gc_young_missed_count = 0;
 	i = 0;
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			gc_allocator_page_data *p = &ph->alloc;
-			for(int bid=p->first_block;bid<p->max_blocks;bid++) {
-				unsigned char bit = 1 << (bid&7);
-				if( (ph->bmp[bid>>3] & bit) && !(saved[i][bid>>3] & bit) ) gc_young_report_miss(ph,bid);
-			}
-			i++;
+	GC_EACH_PAGE(ph) {
+		for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
+			unsigned char bit = 1 << (bid&7);
+			if( (ph->bmp[bid>>3] & bit) && !(saved[i][bid>>3] & bit) ) gc_young_report_miss(ph,bid);
 		}
+		i++;
+	}
 	if( gc_young_missed_count ) gc_young_trace_referrers(saved);
 	// The young marks stay, with the blocks the full mark adds: the sweep frees nothing live, so each miss reported later
 	// has a cause of its own, not a block freed here and allocated again. Dead old blocks wait for a full collection,
 	// which runs their finalizers.
 	i = 0;
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			int bytes = (ph->alloc.max_blocks + 7) >> 3;
-			for(int b=0;b<bytes;b++) ph->bmp[b] |= saved[i][b];
-			free(saved[i]);
-			i++;
-		}
+	GC_EACH_PAGE(ph) {
+		int bytes = (ph->block_count + 7) >> 3;
+		for(int b=0;b<bytes;b++) ph->bmp[b] |= saved[i][b];
+		free(saved[i]);
+		i++;
+	}
 	free(saved);
 	gc_young_note_revived(free_maps);
 	gc_young_free_maps_release(free_maps);
@@ -494,12 +436,7 @@ static void gc_young_collect( void ) {
 	gc_young_collecting = true;
 	int64 marked_before = gc_count_marked_bytes(true);
 	unsigned char **free_maps = gc_young_verify ? gc_young_free_maps() : NULL;
-	// as gc_allocator_before_mark, without clearing the marks
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
-		gc_free_pages[pid] = gc_pages[pid];
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
-			if( ph->alloc.allocated ) ph->alloc.need_flush = true;
-	}
+	gc_allocator_before_young_mark();
 	gc_young_dirty_cards = gc_young_card_blocks = gc_young_card_bytes = gc_young_card_large_bytes = 0;
 	double prepared = hl_sys_time();
 	gc_young_push_cards();
@@ -515,7 +452,7 @@ static void gc_young_collect( void ) {
 	gc_young_clear_cards();
 	gc_allocator_after_mark();
 	gc_young_collecting = false;
-	gc_young_pages_settled();
+	gc_allocator_pages_settled();
 	double swept = hl_sys_time();
 	gc_stop_world(false);
 	double ended = hl_sys_time();

@@ -227,23 +227,20 @@ static void gc_census_walk( const char *label ) {
 	fprintf(stderr,"census %s rss %.1f MB hwm %.1f MB\n",label,rss/1048576.0,hwm/1048576.0);
 	int64 part_pages[GC_PARTITIONS] = {0}, part_bytes[GC_PARTITIONS] = {0}, part_res[GC_PARTITIONS] = {0}, part_live[GC_PARTITIONS] = {0}, part_empty[GC_PARTITIONS] = {0};
 	int64 live_blocks = 0;
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
-		int part = GC_PID_PART(pid);
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			part_pages[part]++;
-			part_bytes[part] += ph->page_size;
-			part_res[part] += cs_resident(ph->base,ph->page_size);
-			if( ph->bmp == NULL ) continue;
-			gc_allocator_page_data *p = &ph->alloc;
-			int64 live = 0;
-			for(int bid=p->first_block;bid<p->max_blocks;bid++) {
-				if( !gc_block_marked(ph,bid) ) continue;
-				live += p->sizes ? p->sizes[bid] * p->block_size : p->block_size;
-				live_blocks++;
-			}
-			part_live[part] += live;
-			if( live == 0 ) part_empty[part] += ph->page_size;
+	GC_EACH_PAGE(ph) {
+		int part = gc_allocator_page_part(ph);
+		part_pages[part]++;
+		part_bytes[part] += ph->page_size;
+		part_res[part] += cs_resident(ph->base,ph->page_size);
+		if( ph->bmp == NULL ) continue;
+		int64 live = 0;
+		for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
+			if( !gc_block_marked(ph,bid) ) continue;
+			live += gc_allocator_block_bytes(ph,bid);
+			live_blocks++;
 		}
+		part_live[part] += live;
+		if( live == 0 ) part_empty[part] += ph->page_size;
 	}
 	int64 tb = 0, tr = 0, tl = 0, te = 0;
 	for(int i=0;i<GC_PARTITIONS;i++) {
@@ -325,19 +322,17 @@ static void gc_census_walk( const char *label ) {
 		cs_add(byScan,ecap,gc_block_type_key(page,block),read * HL_WSIZE);
 	}
 	int64 unreachedBytes = 0;
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			if( ph->bmp == NULL ) continue;
-			gc_allocator_page_data *pd = &ph->alloc;
-			for(int bid=pd->first_block;bid<pd->max_blocks;bid++) {
-				if( !gc_block_marked(ph,bid) ) continue;
-				void *b = ph->base + bid * pd->block_size;
-				if( cs_find(b,false) ) continue;
-				int size = pd->sizes ? pd->sizes[bid] * pd->block_size : pd->block_size;
-				unreachedBytes += size;
-				cs_add(unreached,ecap,gc_block_type_key(ph,b),size);
-			}
+	GC_EACH_PAGE(ph) {
+		if( ph->bmp == NULL ) continue;
+		for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
+			if( !gc_block_marked(ph,bid) ) continue;
+			void *b = gc_allocator_block(ph,bid);
+			if( cs_find(b,false) ) continue;
+			int size = gc_allocator_block_bytes(ph,bid);
+			unreachedBytes += size;
+			cs_add(unreached,ecap,gc_block_type_key(ph,b),size);
 		}
+	}
 	fprintf(stderr,"census %s walked %lld blocks %.1f MB, unreached %.1f MB\n",label,(long long)cs_qlen,walked/1048576.0,unreachedBytes/1048576.0);
 	// What a mark of this heap reads: the blocks it scans and the words it reads in them, by type (`scan`).
 	fprintf(stderr,"census %s scanned %lld blocks, words read %.1f MB; not scanned %lld blocks %.1f MB\n",label,(long long)scannedBlocks,
@@ -391,12 +386,10 @@ static void gc_census_after_mark( int collection ) {
 static void gc_census_pages( const char *label ) {
 	int64 mapped[GC_PARTITIONS] = {0}, used[GC_PARTITIONS] = {0}, tm = 0, tu = 0, rss, hwm;
 	gc_global_lock(true);
-	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
-		int part = GC_PID_PART(pid);
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			mapped[part] += ph->page_size;
-			used[part] += part == GC_LARGE_PART ? ph->page_size : ph->page_size - gc_free_memory(ph);
-		}
+	GC_EACH_PAGE(ph) {
+		int part = gc_allocator_page_part(ph);
+		mapped[part] += ph->page_size;
+		used[part] += part == GC_LARGE_PART ? ph->page_size : ph->page_size - gc_allocator_free_bytes(ph);
 	}
 	gc_global_lock(false);
 	cs_rss(&rss,&hwm);

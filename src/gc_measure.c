@@ -111,8 +111,7 @@ static void gc_measure_free_page( gc_pheader *ph ) {
 }
 
 static int gc_measure_block_size( gc_pheader *ph, int bid ) {
-	gc_allocator_page_data *p = &ph->alloc;
-	return p->sizes ? p->sizes[bid] * p->block_size : p->block_size;
+	return gc_allocator_block_bytes(ph,bid);
 }
 
 /* Called by the write barrier, on any thread and with no lock. The page's measure data is only made or freed with the
@@ -133,12 +132,9 @@ static void gc_measure_store( void *address, size_t bytes ) {
 	gc_measure_page *m = (gc_measure_page*)ph->measure;
 	bool old = false;
 	if( m ) {
-		gc_allocator_page_data *p = &ph->alloc;
 		int offset = (int)((unsigned char*)address - ph->base);
-		int bid = offset / p->block_size;
-		if( p->sizes )
-			while( bid > p->first_block && p->sizes[bid] == 0 ) bid--;
-		old = m->prev && bid < m->prev_blocks && (m->prev[bid>>3] & (1<<(bid&7))) != 0;
+		int bid = gc_allocator_block_holding(ph,offset);
+		old = m->prev && bid >= 0 && bid < m->prev_blocks && (m->prev[bid>>3] & (1<<(bid&7))) != 0;
 		if( !m->dirty_any ) gc_measure_set(&m->dirty_any,1);
 		if( old && !m->dirty_old ) gc_measure_set(&m->dirty_old,1);
 		int64 last = (int64)offset + (int64)bytes - 1;
@@ -197,7 +193,7 @@ static void gc_measure_reach_range( void *start, void *end, int source, gc_measu
 
 static void gc_measure_prepare_page( gc_pheader *ph ) {
 	gc_measure_page *m = (gc_measure_page*)ph->measure;
-	int blocks = ph->alloc.max_blocks;
+	int blocks = ph->block_count;
 	if( !m ) {
 		m = (gc_measure_page*)calloc(1,sizeof(gc_measure_page));
 		if( !m ) out_of_memory("measure");
@@ -227,12 +223,11 @@ static int gc_measure_scan_kind( gc_pheader *ph, void *block, int *dyn_kind ) {
 }
 
 static void gc_measure_page_reach( gc_pheader *ph, gc_measure_totals *t ) {
-	gc_allocator_page_data *p = &ph->alloc;
-	for(int bid=p->first_block;bid<p->max_blocks;bid++) {
+	for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
 		if( (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) continue;
-		if( p->sizes && !p->sizes[bid] ) continue;
+		if( !gc_allocator_block_bytes(ph,bid) ) continue;
 		int size = gc_measure_block_size(ph,bid);
-		void **block = (void**)(ph->base + bid * p->block_size);
+		void **block = (void**)(gc_allocator_block(ph,bid));
 		int dyn_kind;
 		int kind = gc_measure_scan_kind(ph,block,&dyn_kind);
 		if( kind == -2 ) {
@@ -257,20 +252,19 @@ static void gc_measure_page_reach( gc_pheader *ph, gc_measure_totals *t ) {
 }
 
 static void gc_measure_page_tally( gc_pheader *ph, gc_measure_totals *t ) {
-	gc_allocator_page_data *p = &ph->alloc;
 	gc_measure_page *m = (gc_measure_page*)ph->measure;
 	int64 live = 0, old_bytes = 0;
-	for(int bid=p->first_block;bid<p->max_blocks;bid++) {
+	for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
 		bool was = m->prev && bid < m->prev_blocks && (m->prev[bid>>3] & (1<<(bid&7))) != 0;
 		bool is = (ph->bmp[bid>>3] & (1<<(bid&7))) != 0;
 		if( !was && !is ) continue;
-		if( p->sizes && !p->sizes[bid] ) continue;
+		if( !gc_allocator_block_bytes(ph,bid) ) continue;
 		int size = gc_measure_block_size(ph,bid);
 		if( was ) {
 			t->old_before_blocks++;
 			old_bytes += size;
 			if( m->cards ) {
-				int64 start = (int64)bid * p->block_size, end = start + size;
+				int64 start = (int64)gc_allocator_block_offset(ph,bid), end = start + size;
 				for(int64 card = start >> GC_MEASURE_CARD_BITS; card <= (end - 1) >> GC_MEASURE_CARD_BITS; card++) {
 					if( (card >> 3) >= m->cards_bytes || (m->cards_any[card>>3] & (1<<(card&7))) == 0 ) continue;
 					int64 from = card << GC_MEASURE_CARD_BITS, to = from + (1 << GC_MEASURE_CARD_BITS);
@@ -319,7 +313,7 @@ static void gc_measure_page_tally( gc_pheader *ph, gc_measure_totals *t ) {
 		t->dirty_cards += gc_popcount8(m->cards[i]);
 		t->dirty_cards_any += gc_popcount8(m->cards_any[i]);
 	}
-	int64 usable = (int64)(p->max_blocks - p->first_block) * p->block_size;
+	int64 usable = (int64)(gc_allocator_block_offset(ph,ph->block_count) - gc_allocator_block_offset(ph,gc_allocator_first_block(ph)));
 	int bucket = usable > 0 ? (int)((live * 10 + usable - 1) / usable) : 0;
 	if( bucket > 10 ) bucket = 10;
 	t->hist_pages[bucket]++;
@@ -331,7 +325,7 @@ static void gc_measure_page_tally( gc_pheader *ph, gc_measure_totals *t ) {
 // Keeps this collection's marks as the old blocks of the next, and clears what the barrier recorded.
 static void gc_measure_page_keep( gc_pheader *ph ) {
 	gc_measure_page *m = (gc_measure_page*)ph->measure;
-	int blocks = ph->alloc.max_blocks, bytes = (blocks + 7) >> 3;
+	int blocks = ph->block_count, bytes = (blocks + 7) >> 3;
 	if( m->prev_blocks != blocks ) {
 		free(m->prev);
 		m->prev = (unsigned char*)malloc(bytes);
@@ -370,10 +364,9 @@ static void gc_measure_after_mark( void ) {
 	double started = hl_sys_time();
 	gc_measure_totals *t = &gc_measure_last;
 	memset(t,0,sizeof(*t));
-	int pid, i;
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
-			gc_measure_prepare_page(ph);
+	int i;
+	GC_EACH_PAGE(ph)
+		gc_measure_prepare_page(ph);
 	for(i=0;i<gc_roots_count;i++) {
 		void *p = *gc_roots[i];
 		if( p ) gc_measure_reach(p,GC_MEASURE_ROOT,false);
@@ -387,14 +380,12 @@ static void gc_measure_after_mark( void ) {
 		gc_measure_reach_range(&th->gc_regs,(void**)&th->gc_regs + (sizeof(jmp_buf) / sizeof(void*) - 1),GC_MEASURE_STACK,t);
 		gc_measure_reach_range(&th->extra_stack_data,(void**)&th->extra_stack_data + th->extra_stack_size,GC_MEASURE_STACK,t);
 	}
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
-			gc_measure_page_reach(ph,t);
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			gc_measure_page_tally(ph,t);
-			gc_measure_page_keep(ph);
-		}
+	GC_EACH_PAGE(ph)
+		gc_measure_page_reach(ph,t);
+	GC_EACH_PAGE(ph) {
+		gc_measure_page_tally(ph,t);
+		gc_measure_page_keep(ph);
+	}
 	gc_measure_walk = hl_sys_time() - started;
 }
 

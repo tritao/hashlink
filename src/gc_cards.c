@@ -158,11 +158,10 @@ static bool gc_cards_was_marked( gc_pheader *ph, int bid ) {
 
 // The words of an old block that survived, as gc_flush_mark reads them.
 static void gc_cards_check_block( gc_pheader *ph, int bid ) {
-	gc_allocator_page_data *p = &ph->alloc;
 	gc_cards_page *c = (gc_cards_page*)ph->cards;
-	void **block = (void**)(ph->base + bid * p->block_size);
+	void **block = (void**)(gc_allocator_block(ph,bid));
 	void **start = block;
-	int bytes = p->sizes ? p->sizes[bid] * p->block_size : p->block_size;
+	int bytes = gc_allocator_block_bytes(ph,bid);
 	int nwords = bytes / HL_WSIZE;
 	unsigned int *mark_bits = NULL;
 	hl_type *type = NULL;
@@ -213,21 +212,18 @@ static void gc_cards_type_name( hl_type *t, char *out, int size ) {
 /* With the world stopped, after the mark and before anything is finalized or freed. */
 static void gc_cards_after_mark( void ) {
 	if( !gc_cards_enabled ) return;
-	int pid;
 	if( gc_cards_verify ) {
 		gc_cards_miss_count = 0;
 		gc_cards_miss_total = gc_cards_miss_dropped = gc_cards_checked_words = 0;
-		for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-			for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-				gc_allocator_page_data *p = &ph->alloc;
-				gc_cards_page *c = (gc_cards_page*)ph->cards;
-				if( !c || !c->prev || !MEM_HAS_PTR(ph->page_kind) ) continue;
-				for(int bid=p->first_block;bid<p->max_blocks && bid<c->prev_blocks;bid++) {
-					if( (c->prev[bid>>3] & (1<<(bid&7))) == 0 || (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) continue;
-					if( p->sizes && !p->sizes[bid] ) continue;
-					gc_cards_check_block(ph,bid);
-				}
+		GC_EACH_PAGE(ph) {
+			gc_cards_page *c = (gc_cards_page*)ph->cards;
+			if( !c || !c->prev || !MEM_HAS_PTR(ph->page_kind) ) continue;
+			for(int bid=gc_allocator_first_block(ph);bid<ph->block_count && bid<c->prev_blocks;bid++) {
+				if( (c->prev[bid>>3] & (1<<(bid&7))) == 0 || (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) continue;
+				if( !gc_allocator_block_bytes(ph,bid) ) continue;
+				gc_cards_check_block(ph,bid);
 			}
+		}
 		for(int i=0;i<gc_cards_miss_count;i++) {
 			gc_cards_miss *m = &gc_cards_misses[i];
 			char name[128];
@@ -241,31 +237,30 @@ static void gc_cards_after_mark( void ) {
 		if( gc_cards_verify >= 2 && gc_cards_miss_total ) hl_fatal("A pointer store went round the write barrier (GC-CARDS-MISS)");
 	}
 	// this collection's marks are the old blocks of the next, with every card clean
-	for(pid=0;pid<GC_PAGE_SLOTS;pid++)
-		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
-			gc_cards_page *c = (gc_cards_page*)ph->cards;
-			int blocks = ph->alloc.max_blocks, bytes = (blocks + 7) >> 3;
-			int count = (ph->page_size + (1 << GC_CARD_BITS) - 1) >> GC_CARD_BITS;
-			if( !c ) {
-				c = (gc_cards_page*)calloc(1,sizeof(gc_cards_page));
-				if( !c ) out_of_memory("cards");
-			}
-			if( c->prev_blocks != blocks ) {
-				free(c->prev);
-				c->prev = (unsigned char*)malloc(bytes);
-				if( !c->prev ) out_of_memory("cards");
-				c->prev_blocks = blocks;
-			}
-			if( c->cards_count != count ) {
-				free(c->cards);
-				c->cards = (unsigned char*)malloc(count);
-				if( !c->cards ) out_of_memory("cards");
-				c->cards_count = count;
-			}
-			memcpy(c->prev,ph->bmp,bytes);
-			memset(c->cards,0,count);
-			ph->cards = c;
+	GC_EACH_PAGE(ph) {
+		gc_cards_page *c = (gc_cards_page*)ph->cards;
+		int blocks = ph->block_count, bytes = (blocks + 7) >> 3;
+		int count = (ph->page_size + (1 << GC_CARD_BITS) - 1) >> GC_CARD_BITS;
+		if( !c ) {
+			c = (gc_cards_page*)calloc(1,sizeof(gc_cards_page));
+			if( !c ) out_of_memory("cards");
 		}
+		if( c->prev_blocks != blocks ) {
+			free(c->prev);
+			c->prev = (unsigned char*)malloc(bytes);
+			if( !c->prev ) out_of_memory("cards");
+			c->prev_blocks = blocks;
+		}
+		if( c->cards_count != count ) {
+			free(c->cards);
+			c->cards = (unsigned char*)malloc(count);
+			if( !c->cards ) out_of_memory("cards");
+			c->cards_count = count;
+		}
+		memcpy(c->prev,ph->bmp,bytes);
+		memset(c->cards,0,count);
+		ph->cards = c;
+	}
 }
 
 // Called where an allocation takes the collector's lock.

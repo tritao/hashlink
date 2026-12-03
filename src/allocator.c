@@ -180,28 +180,28 @@ static gc_pheader *gc_allocator_new_page( int pid, int block, int size, int kind
 		p->size_bits++;
 	if( (unsigned)block != (1U << p->size_bits) )
 		p->size_bits = 0;
-	p->max_blocks = max_blocks;
 	p->sizes = NULL;
-	if( p->max_blocks > GC_PAGE_SIZE )
+	if( ph->block_count > GC_PAGE_SIZE )
 		hl_fatal("Too many blocks for this page");
 	if( varsize ) {
-		if( p->max_blocks <= SIZES_PADDING )
+		if( ph->block_count <= SIZES_PADDING )
 			p->sizes = (unsigned char*)&p->sizes_ref;
 		else {
 			p->sizes = ph->base + start_pos;
-			start_pos += p->max_blocks;
+			start_pos += ph->block_count;
 			start_pos += (-start_pos) & 63; // align on cache line
 		}
-		MZERO(p->sizes,p->max_blocks);
+		MZERO(p->sizes,ph->block_count);
 	}
 	int m = start_pos % block;
 	if( m ) start_pos += block - m;
 	int fl_bits = 1;
-	while( fl_bits < 8 && (1<<fl_bits) < (p->max_blocks>>3) ) fl_bits++;
+	while( fl_bits < 8 && (1<<fl_bits) < (ph->block_count>>3) ) fl_bits++;
 	p->first_block = start_pos / block;
 	alloc_freelist(&p->free,fl_bits);
-	freelist_append(&p->free,p->first_block, p->max_blocks - p->first_block);
+	freelist_append(&p->free,p->first_block, ph->block_count - p->first_block);
 	p->need_flush = false;
+	p->part = (unsigned char)GC_PID_PART(pid);
 
 	ph->next_page = gc_pages[pid];
 	gc_pages[pid] = ph;
@@ -234,10 +234,10 @@ static void gc_bits_clear( unsigned char *bits, int from, int count ) {
 static void flush_free_list( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
 	double measure_started = gc_measure_now();
-	p->released = 0; // a flushed page is about to be allocated from
+	ph->released = 0; // a flushed page is about to be allocated from
 
 	int bid = p->first_block;
-	int last = p->max_blocks;
+	int last = ph->block_count;
 	gc_freelist new_fl;
 	alloc_freelist(&new_fl,p->free.size_bits);
 	gc_freelist old_fl = p->free;
@@ -251,7 +251,7 @@ static void flush_free_list( gc_pheader *ph ) {
 
 	if( !p->sizes ) {
 		// A fixed-class page: its free runs are the unmarked blocks and the old free runs, found a word at a time.
-		gc_fixed_free_runs(bmp,p->first_block,p->max_blocks,old_fl.current < old_fl.count ? GET_FL(&old_fl,old_fl.current) : NULL,old_fl.count - old_fl.current,flush_emit_run,&new_fl);
+		gc_fixed_free_runs(bmp,p->first_block,ph->block_count,old_fl.current < old_fl.count ? GET_FL(&old_fl,old_fl.current) : NULL,old_fl.count - old_fl.current,flush_emit_run,&new_fl);
 		bid = last;
 		reuse = NULL; // gc_fixed_free_runs walked old_fl itself
 	}
@@ -333,12 +333,12 @@ static void flush_free_list( gc_pheader *ph ) {
 		printf("\n");
 	}
 	if( reuse && reuse->count ) hl_fatal("assert");
-	for(bid=p->first_block;bid<p->max_blocks;bid++) {
+	for(bid=p->first_block;bid<ph->block_count;bid++) {
 		int k;
 		bool is_free = false;
 		for(k=0;k<p->free.count;k++) {
 			gc_fl *fl = GET_FL(&p->free,k);
-			if( fl->pos < p->first_block || fl->pos + fl->count > p->max_blocks ) hl_fatal("assert");
+			if( fl->pos < p->first_block || fl->pos + fl->count > ph->block_count ) hl_fatal("assert");
 			if( bid >= fl->pos && bid < fl->pos + fl->count ) {
 				if( is_free ) hl_fatal("assert");
 				is_free = true;
@@ -370,7 +370,7 @@ static void flush_free_list( gc_pheader *ph ) {
 // Every block position and run length of a page, including the end of a run that reaches the page's last block.
 typedef char gc_fl_cursor_holds_page_blocks[GC_PAGE_SIZE <= (fl_cursor)~0 ? 1 : -1];
 
-static void *gc_alloc_fixed_run( int oc, int part, int kind, int want, int *got, bool new_page ) {
+static void *gc_allocator_alloc_run( int oc, int part, int kind, int want, int *got, bool new_page ) {
 	int pid = GC_PID(oc,part,kind);
 	gc_pheader *ph = gc_free_pages[pid];
 	gc_allocator_page_data *p = NULL;
@@ -412,7 +412,7 @@ static void *gc_alloc_fixed_run( int oc, int part, int kind, int want, int *got,
 #	ifdef GC_DEBUG
 	{
 		int i;
-		if( bid < p->first_block || bid >= p->max_blocks )
+		if( bid < p->first_block || bid >= ph->block_count )
 			hl_fatal("assert");
 		for(i=0;i<p->block_size;i++)
 			if( ptr[i] != 0xDD )
@@ -421,6 +421,7 @@ static void *gc_alloc_fixed_run( int oc, int part, int kind, int want, int *got,
 				ptr[i] = 0xCD;
 	}
 #	endif
+	ph->alloc.allocated = 1;
 	gc_young_taken(ph,bid,taken);
 	gc_free_pages[pid] = ph;
 	return ptr;
@@ -428,7 +429,7 @@ static void *gc_alloc_fixed_run( int oc, int part, int kind, int want, int *got,
 
 static void *gc_alloc_fixed( int oc, int part, int kind ) {
 	int got;
-	return gc_alloc_fixed_run(oc,part,kind,1,&got,true);
+	return gc_allocator_alloc_run(oc,part,kind,1,&got,true);
 }
 
 static void *gc_alloc_var( int oc, int part, int size, int kind ) {
@@ -474,7 +475,7 @@ alloc_var:
 #	ifdef GC_DEBUG
 	{
 		int i;
-		if( bid < p->first_block || bid + nblocks > p->max_blocks )
+		if( bid < p->first_block || bid + nblocks > ph->block_count )
 			hl_fatal("assert");
 		for(i=0;i<size;i++)
 			if( ptr[i] != 0xDD )
@@ -494,6 +495,7 @@ alloc_var:
 #		endif
 		ph->bmp[bid>>3] |= 1<<(bid&7);
 	}
+	ph->alloc.allocated = 1;
 	gc_young_taken(ph,bid,nblocks);
 	if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 	p->sizes[bid] = (unsigned char)nblocks;
@@ -552,7 +554,7 @@ static bool is_zero( void *ptr, int size ) {
 // lock here and has invalidated TLABs, so the budget needs no atomic bookkeeping.
 static bool gc_page_is_empty( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
-	return ph->bmp && is_zero(ph->bmp+(p->first_block>>3),((p->max_blocks+7)>>3) - (p->first_block>>3));
+	return ph->bmp && is_zero(ph->bmp+(p->first_block>>3),((ph->block_count+7)>>3) - (p->first_block>>3));
 }
 
 // A cursor points to a live list link, not a remembered head: allocations can
@@ -599,7 +601,7 @@ static void gc_empty_sweep_begin(void) {
 	gc_empty_pid = 0;
 	gc_empty_link = NULL;
 }
-static bool gc_empty_sweep_slice(double deadline, bool deferred) {
+static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 	while( gc_empty_link || gc_empty_pid < GC_PAGE_SLOTS ) {
 		if( deferred && hl_sys_time() >= deadline ) return false;
 		if( !gc_empty_link ) gc_empty_link = &gc_pages[gc_empty_pid++];
@@ -612,7 +614,7 @@ static bool gc_empty_sweep_slice(double deadline, bool deferred) {
 		if( (!deferred || p->need_flush) && (!gc_young_collecting || p->allocated) && gc_page_is_empty(ph) ) {
 			if( GC_PID_PART(gc_empty_pid-1) != GC_LARGE_PART && ph->page_size <= gc_empty_budget-gc_empty_retained ) {
 				gc_empty_retained += ph->page_size;
-				if( !p->released ) {
+				if( !ph->released ) {
 					double release_started = gc_measure_now();
 					gc_release_page_memory(ph);
 					gc_measure_release += gc_measure_now() - release_started;
@@ -623,7 +625,7 @@ static bool gc_empty_sweep_slice(double deadline, bool deferred) {
 				if( gc_free_pages[gc_empty_pid-1] == ph ) gc_free_pages[gc_empty_pid-1] = next;
 				free_freelist(&p->free);
 				double release_started = gc_measure_now();
-				gc_free_page(ph,p->max_blocks);
+				gc_free_page(ph);
 				gc_measure_release += gc_measure_now() - release_started;
 				continue;
 			}
@@ -638,7 +640,7 @@ static void gc_flush_empty_pages(void) {
 		hl_semaphore_release(gc_sweeper_ready);
 		return;
 	}
-	gc_empty_sweep_slice(0,false);
+	gc_allocator_sweep_slice(0,false);
 }
 
 static int gc_popcount8( unsigned int x ) {
@@ -655,12 +657,12 @@ static int gc_allocator_class_live_blocks( int oc ) {
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page) {
 			gc_allocator_page_data *p = &ph->alloc;
 			if( ph->bmp == NULL ) continue;
-			int first = p->first_block, last = (p->max_blocks + 7) >> 3;
+			int first = p->first_block, last = (ph->block_count + 7) >> 3;
 			for(int byte=first>>3;byte<last;byte++) {
 				unsigned int bits = ph->bmp[byte];
 				// the first byte may start inside the page's header area, the last one may run past its blocks
 				if( byte == first >> 3 ) bits &= 0xFFu << (first & 7);
-				if( byte == last - 1 && (p->max_blocks & 7) ) bits &= (1u << (p->max_blocks & 7)) - 1;
+				if( byte == last - 1 && (ph->block_count & 7) ) bits &= (1u << (ph->block_count & 7)) - 1;
 				count += gc_popcount8(bits);
 			}
 		}
@@ -677,7 +679,7 @@ static void gc_allocator_release_class( int oc ) {
 		while( ph ) {
 			gc_pheader *next = ph->next_page;
 			free_freelist(&ph->alloc.free);
-			gc_free_page(ph,ph->alloc.max_blocks);
+			gc_free_page(ph);
 			ph = next;
 		}
 		gc_pages[pid] = NULL;
@@ -697,7 +699,7 @@ static void gc_allocator_release_empty_pages( int oc ) {
 				*link = ph->next_page;
 				if( gc_free_pages[pid] == ph ) gc_free_pages[pid] = ph->next_page;
 				free_freelist(&ph->alloc.free);
-				gc_free_page(ph,ph->alloc.max_blocks);
+				gc_free_page(ph);
 			} else
 				link = &ph->next_page;
 		}
@@ -707,11 +709,11 @@ static void gc_allocator_release_empty_pages( int oc ) {
 // Empties a page that keeps its layout: every block free, nothing to flush.
 static void gc_allocator_reset_page( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
-	if( p->sizes ) MZERO(p->sizes + p->first_block,p->max_blocks - p->first_block);
+	if( p->sizes ) MZERO(p->sizes + p->first_block,ph->block_count - p->first_block);
 	int bits = p->free.size_bits;
 	free_freelist(&p->free);
 	alloc_freelist(&p->free,bits);
-	freelist_append(&p->free,p->first_block,p->max_blocks - p->first_block);
+	freelist_append(&p->free,p->first_block,ph->block_count - p->first_block);
 	p->need_flush = false;
 }
 
@@ -719,7 +721,7 @@ static int64 gc_allocator_private_memory() {
 	return free_lists_size;
 }
 
-static int gc_free_memory( gc_pheader *ph ) {
+static int gc_allocator_free_bytes( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
 	if( p->need_flush )
 		flush_free_list(ph);
@@ -741,7 +743,7 @@ static void gc_clear_unmarked_mem() {
 		while( ph ) {
 			int bid;
 			gc_allocator_page_data *p = &ph->alloc;
-			for(bid=p->first_block;bid<p->max_blocks;bid++) {
+			for(bid=p->first_block;bid<ph->block_count;bid++) {
 				if( p->sizes && !p->sizes[bid] ) continue;
 				int size = p->sizes ? p->sizes[bid] * p->block_size : p->block_size;
 				unsigned char *ptr = ph->base + bid * p->block_size;
@@ -773,7 +775,7 @@ static void gc_call_finalizers(){
 		while( ph ) {
 			int bid;
 			gc_allocator_page_data *p = &ph->alloc;
-			for(bid=p->first_block;bid<p->max_blocks;bid++) {
+			for(bid=p->first_block;bid<ph->block_count;bid++) {
 				int size = p->sizes[bid];
 				if( !size ) continue;
 				if( (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
@@ -799,15 +801,18 @@ static void gc_allocator_before_mark( void ) {
 		gc_free_pages[pid] = p;
 		while( p ) {
 			p->bmp = p->mark_bmp;
-			MZERO(p->bmp,(p->alloc.max_blocks + 7) >> 3);
+			MZERO(p->bmp,(p->block_count + 7) >> 3);
 			p->alloc.need_flush = true;
 			p = p->next_page;
 		}
 	}
 }
 
-#define gc_allocator_fast_block_size(page,block) \
-	(page->alloc.sizes ? page->alloc.sizes[(int)(((unsigned char*)(block)) - page->base) / page->alloc.block_size] * page->alloc.block_size : page->alloc.block_size)
+// The bytes of the block starting at `block`, which is a valid block of `page`.
+static HL_INLINE int gc_allocator_fast_block_size( gc_pheader *page, void *block ) {
+	gc_allocator_page_data *p = &page->alloc;
+	return p->sizes ? p->sizes[(int)(((unsigned char*)block) - page->base) / p->block_size] * p->block_size : p->block_size;
+}
 
 static void gc_allocator_init() {
 	if( TRAILING_ONES(0x080003FF) != 10 || TRAILING_ONES(0) != 0 || TRAILING_ONES(0xFFFFFFFF) != 32 )
@@ -828,7 +833,7 @@ static int gc_allocator_get_block_id( gc_pheader *page, void *block ) {
 		if( bid * page->alloc.block_size != offset )
 			return -1;
 	}
-	if( bid >= page->alloc.max_blocks )
+	if( bid >= page->block_count )
 		return -1;
 	if( page->alloc.sizes ) {
 		if( bid < page->alloc.first_block )
@@ -843,7 +848,7 @@ static int gc_allocator_get_block_id( gc_pheader *page, void *block ) {
 static int gc_allocator_get_block_interior( gc_pheader *page, void **block ) {
 	int offset = (int)((unsigned char*)*block - page->base);
 	int bid = offset / page->alloc.block_size;
-	if( bid >= page->alloc.max_blocks )
+	if( bid >= page->block_count )
 		return -1;
 	if( page->alloc.sizes ) {
 		if( bid < page->alloc.first_block ) return -1;
@@ -897,7 +902,7 @@ static void gc_iter_pages( gc_page_iterator iter ) {
 		gc_pheader *p = gc_pages[i];
 		while( p ) {
 			int size = 0;
-			if( p->alloc.sizes && p->alloc.max_blocks > 8 ) size = p->alloc.max_blocks;
+			if( p->alloc.sizes && p->block_count > 8 ) size = p->block_count;
 			iter(p,size);
 			p = p->next_page;
 		}
@@ -907,8 +912,160 @@ static void gc_iter_pages( gc_page_iterator iter ) {
 static void gc_iter_live_blocks( gc_pheader *ph, gc_block_iterator iter ) {
 	int i;
 	gc_allocator_page_data *p = &ph->alloc;
-	for(i=0;i<p->max_blocks;i++) {
+	for(i=0;i<ph->block_count;i++) {
 		if( ph->bmp[(i>>3)] & (1<<(i&7)) )
 			iter(ph->base + i*p->block_size,p->sizes?p->sizes[i]*p->block_size:p->block_size);
 	}
+}
+
+/*
+	The rest of the collector reaches the allocator only through its gc_allocator_* functions, gc_iter_pages,
+	gc_iter_live_blocks and what follows; gc.c makes its state unreachable past the include. A page's base, size, kind,
+	block count, owner class and mark bits are the page layer's (gc_pheader); the free lists, block layout and page lists
+	are the allocator's.
+*/
+
+static HL_INLINE gc_pheader *gc_allocator_page_list( int pid ) {
+	return gc_pages[pid];
+}
+
+// Every page of the heap, in the allocator's order, which is the same from one walk to the next while nothing allocates.
+#define GC_EACH_PAGE(ph) \
+	for(int gc_each_pid_=0;gc_each_pid_<GC_PAGE_SLOTS;gc_each_pid_++) \
+		for(gc_pheader *ph=gc_allocator_page_list(gc_each_pid_);ph;ph=ph->next_page)
+
+// GC_EACH_PAGE, counting each page in `i` as it moves on (a `continue` counts too).
+#define GC_EACH_PAGE_INDEXED(ph,i) \
+	for(int gc_each_pid_=0;gc_each_pid_<GC_PAGE_SLOTS;gc_each_pid_++) \
+		for(gc_pheader *ph=gc_allocator_page_list(gc_each_pid_);ph;ph=ph->next_page,(i)++)
+
+// The pages of owner class `oc`.
+#define GC_EACH_CLASS_PAGE(oc,ph) \
+	for(int gc_each_pid_=(oc)*GC_ALL_PAGES;gc_each_pid_<((oc)+1)*GC_ALL_PAGES;gc_each_pid_++) \
+		for(gc_pheader *ph=gc_allocator_page_list(gc_each_pid_);ph;ph=ph->next_page)
+
+// The size partition the page belongs to (GC_LARGE_PART for a large block's own page).
+static HL_INLINE int gc_allocator_page_part( gc_pheader *ph ) {
+	return ph->alloc.part;
+}
+
+// The first block that can be handed out: a variable page keeps its sizes before it.
+static HL_INLINE int gc_allocator_first_block( gc_pheader *ph ) {
+	return ph->alloc.first_block;
+}
+
+static HL_INLINE unsigned char *gc_allocator_block( gc_pheader *ph, int bid ) {
+	return ph->base + (size_t)bid * ph->alloc.block_size;
+}
+
+// The bytes of the block starting at `bid`; 0 on a variable page where no block starts there.
+static HL_INLINE int gc_allocator_block_bytes( gc_pheader *ph, int bid ) {
+	gc_allocator_page_data *p = &ph->alloc;
+	return p->sizes ? p->sizes[bid] * p->block_size : p->block_size;
+}
+
+// Whether blocks were handed out from the page since gc_allocator_pages_settled.
+static HL_INLINE bool gc_allocator_page_allocated( gc_pheader *ph ) {
+	return ph->alloc.allocated != 0;
+}
+
+// Once a collection is done with the pages: none has been allocated from since.
+static void gc_allocator_pages_settled( void ) {
+	GC_EACH_PAGE(ph) ph->alloc.allocated = 0;
+}
+
+// As gc_allocator_before_mark, for a young collection: the marks stay, and only pages allocated from are flushed again.
+static void gc_allocator_before_young_mark( void ) {
+	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
+		gc_free_pages[pid] = gc_pages[pid];
+		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
+			if( ph->alloc.allocated ) ph->alloc.need_flush = true;
+	}
+}
+
+/*
+	Sets in `bits` (one per block, zeroed by the caller) the page's free blocks: those on its free list and, on a page not
+	allocated from since the last sweep (its free list not rebuilt yet), also every unmarked block.
+*/
+static void gc_allocator_free_bits( gc_pheader *ph, unsigned char *bits ) {
+	gc_freelist *fl = &ph->alloc.free;
+	for(int k=fl->current;k<fl->count;k++) {
+		gc_fl *run = GET_FL(fl,k);
+		for(int b=run->pos;b<run->pos+run->count;b++) bits[b>>3] |= 1<<(b&7);
+	}
+	if( ph->alloc.need_flush ) {
+		int bytes = (ph->block_count + 7) >> 3;
+		for(int b=0;b<bytes;b++) bits[b] |= ~ph->bmp[b];
+		// no bit past the last block, which nothing would clear
+		if( ph->block_count & 7 ) bits[bytes - 1] &= (1 << (ph->block_count & 7)) - 1;
+	}
+}
+
+// The offset in the page of block `bid`.
+static HL_INLINE size_t gc_allocator_block_offset( gc_pheader *ph, int bid ) {
+	return (size_t)bid * ph->alloc.block_size;
+}
+
+// The index of the block slot at `offset`, whether or not a block starts there.
+static HL_INLINE int gc_allocator_block_index( gc_pheader *ph, size_t offset ) {
+	return (int)(offset / (size_t)ph->alloc.block_size);
+}
+
+// The block after `bid` when one starts at `bid`, else `bid + 1`.
+static HL_INLINE int gc_allocator_next_block( gc_pheader *ph, int bid ) {
+	int units = ph->alloc.sizes ? ph->alloc.sizes[bid] : 1;
+	return bid + (units ? units : 1);
+}
+
+// The block holding the byte at `offset`, or -1 when no block does (the page's header or a free run).
+static int gc_allocator_block_holding( gc_pheader *ph, size_t offset ) {
+	gc_allocator_page_data *p = &ph->alloc;
+	int bid = p->size_bits ? (int)(offset >> p->size_bits) : (int)(offset / (size_t)p->block_size);
+	if( bid < p->first_block || bid >= ph->block_count ) return -1;
+	if( p->sizes ) {
+		int start = bid, lowest = bid - 255;
+		if( lowest < p->first_block ) lowest = p->first_block;
+		while( p->sizes[bid] == 0 ) {
+			if( bid == lowest ) return -1;
+			bid--;
+		}
+		if( bid + p->sizes[bid] <= start ) return -1; // a free run between two blocks
+	}
+	return bid;
+}
+
+// Runs the finalizer of the block at `ptr`, on a finalizer page, if the block is allocated and unmarked, and frees it.
+static void gc_allocator_finalize_block( gc_pheader *ph, unsigned char *ptr ) {
+	gc_allocator_page_data *p = &ph->alloc;
+	int bid = (int)((ptr - ph->base) / p->block_size);
+	if( !p->sizes || !p->sizes[bid] || (ph->bmp[bid>>3] & (1<<(bid&7))) ) return;
+	void *finalizer = *(void**)ptr;
+	p->sizes[bid] = 0;
+	if( finalizer )
+		((void(*)(void *))finalizer)(ptr);
+}
+
+// The bytes of the page's marked blocks.
+static int64 gc_allocator_marked_bytes( gc_pheader *ph ) {
+	gc_allocator_page_data *p = &ph->alloc;
+	unsigned char *bmp = ph->bmp;
+	int bytes = (ph->block_count + 7) >> 3;
+	int64 units = 0;
+	// a word of 32 blocks at a time; the bits past block_count are never set
+	for(int i=0;i<bytes;i+=4) {
+		unsigned int bits = 0;
+		memcpy(&bits,bmp + i,bytes - i < 4 ? bytes - i : 4);
+		if( !bits ) continue;
+		if( !p->sizes ) {
+			bits = bits - ((bits >> 1) & 0x55555555);
+			bits = (bits & 0x33333333) + ((bits >> 2) & 0x33333333);
+			units += (((bits + (bits >> 4)) & 0x0F0F0F0F) * 0x01010101) >> 24;
+			continue;
+		}
+		while( bits ) {
+			units += p->sizes[(i << 3) + TRAILING_ZEROES(bits)];
+			bits &= bits - 1;
+		}
+	}
+	return units * p->block_size;
 }
