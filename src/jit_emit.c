@@ -952,7 +952,7 @@ static void emit_store_size( emit_ctx *ctx, ereg dst, int dst_offset, ereg src, 
 }
 
 
-/* The guard avoids native calls outside incremental cycles. This hook does not
+/* The guard avoids native calls while no barrier is on (gc.c's hl_gc_write_barrier). This hook does not
  * allocate or introduce a GC safepoint; globals/stack destinations are ignored. */
 static void emit_managed_barrier(emit_ctx *ctx, ereg dst, int offset, int bytes) {
 	if( hl_gc_card_table ) {

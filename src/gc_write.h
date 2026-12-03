@@ -35,7 +35,7 @@ static HL_INLINE void hl_gc_record_write(void *address, size_t bytes) {
 }
 
 
-/* Typed mutation boundaries record destination pages during incremental marking.
+/* Typed mutation boundaries go through the write barrier (young collections, cards, HL_GC_MEASURE=2).
  * Ownership bookkeeping is not enabled here. Preserve the destination, source and layout
  * until the write, so a future implementation can inspect overwritten values.
  * These helpers never allocate, lock or introduce a safepoint. Callers must

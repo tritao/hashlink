@@ -171,21 +171,14 @@ void gc_iter_live_blocks( gc_pheader *p, gc_block_iterator i );
 struct _gc_pheader {
 	// const
 	unsigned char *base;
-	// the mark bits the collector reads: mark_bmp, or the incremental collector's own during its cycles
+	// the mark bits the collector reads: mark_bmp
 	unsigned char *bmp;
 	// the page's mark bits, kept from one collection to the next
 	unsigned char *mark_bmp;
-	unsigned char *incremental_bmp;
-	uint64 incremental_epoch;
-	unsigned char *validation_bmp;
-	unsigned int software_dirty;
-	unsigned int scan_dirty_sources;
-	void *scan_profile;
 	void *measure;
 	void *cards;
 	// HL_GC_YOUNG_VERIFY's: a bit per block that a stale word marked while it was free
 	unsigned char *young_revived;
-	gc_pheader *software_dirty_next;
 	int page_size;
 	int page_kind;
 	// The owner class whose lists hold the page (see allocator.c).
@@ -218,7 +211,6 @@ static gc_pheader *gc_free_pheaders = NULL;
 
 /* Opt-in diagnostics: no per-phase clocks when disabled. */
 static bool gc_latency_trace;
-static bool gc_scan_profile_enabled;
 static double gc_latency_finalizers;
 // gc_measure.c: HL_GC_MEASURE's level, and the clocks the allocator and the collection read for it.
 static int gc_measure_level;
@@ -251,16 +243,6 @@ static void gc_young_add_finalizer( void *block );
 static void gc_young_call_finalizers( void );
 static int gc_young_verify;
 static void gc_young_taken( gc_pheader *ph, int bid, int count );
-// The flag is also a generated allocation guard: incremental cycles cannot use TLABs.
-static uint64 gc_incremental_epoch;
-static bool gc_incremental_active = false;
-static bool gc_incremental_enabled = false;
-// Experimental pacing controls; pressure limits retain the ordinary threshold.
-static int gc_inc_start_percent = 100;
-static int64 gc_inc_step_bytes = 256 << 10;
-static bool gc_incremental_bitmaps = false;
-static void gc_incremental_allocated(void *ptr);
-static void gc_incremental_discard(void);
 
 
 static gc_pheader *gc_alloc_page( int size, int kind, int block_count );
@@ -926,12 +908,6 @@ static void gc_page_attach( gc_pheader *p ) {
 	p->mark_bmp = (unsigned char*)calloc((block_count + 7) >> 3,1);
 	if( !p->mark_bmp ) out_of_memory("mark bits");
 	p->bmp = p->mark_bmp;
-	if( gc_incremental_active ) {
-		p->incremental_bmp = (unsigned char*)calloc(((block_count + 7) >> 3) * 2,1);
-		if( !p->incremental_bmp ) out_of_memory("incremental bitmap");
-		p->bmp = p->incremental_bmp;
-		p->incremental_epoch = gc_incremental_epoch;
-	}
 
 	// update stats
 	gc_stats.pages_count++;
@@ -971,8 +947,6 @@ static void gc_page_detach( gc_pheader *ph ) {
 	gc_stats.pages_blocks -= ph->alloc.max_blocks;
 	gc_stats.pages_total_memory -= ph->page_size;
 	gc_stats.mark_bytes -= (ph->alloc.max_blocks + 7) >> 3;
-	free(ph->incremental_bmp);
-	ph->incremental_bmp = NULL;
 	free(ph->mark_bmp);
 	ph->mark_bmp = NULL;
 	ph->bmp = NULL;
@@ -985,8 +959,6 @@ static void gc_free_page( gc_pheader *ph, int block_count ) {
 	ph->alloc.max_blocks = block_count;
 	gc_page_detach(ph);
 	gc_free_page_memory(ph->base,ph->page_size);
-	free(ph->scan_profile);
-	ph->scan_profile = NULL;
 	gc_measure_free_page(ph);
 	ph->next_page = gc_free_pheaders;
 	gc_free_pheaders = ph;
@@ -1241,7 +1213,6 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) { (void
 #define GC_TLAB_POLICY(X) \
 	X(gc_flags, GC_PROFILE|GC_FORCE_MAJOR|GC_STRESS, 4) \
 	X(gc_census_on, 1, 1) \
-	X(gc_incremental_active, 1, 1) \
 	X(gc_profile_allocation_callback, ~(uint64)0, sizeof(void*)) \
 	GC_TLAB_TRACK_POLICY(X)
 #define GC_TLAB_ALLOWED(value, mask, bytes) && (((uint64)(value) & (mask)) == 0)
@@ -1498,7 +1469,6 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 #	ifdef GC_MEMCHK
 	memset((char*)ptr+(allocated - HL_WSIZE),0xEE,HL_WSIZE);
 #	endif
-	if( gc_incremental_active ) gc_incremental_allocated(ptr);
 	gc_global_lock(false);
 	if( census_sample && hl_get_thread() != NULL ) {
 		void *frames[CENSUS_FRAMES + 4];
@@ -1817,9 +1787,27 @@ static void gc_mark_stack( void *start, void *end ) {
 	GC_STACK_END();
 }
 
-#include "gc_incremental.c"
 #include "gc_measure.c"
 #include "gc_cards.c"
+
+/*
+	The write barrier of stores the runtime's C code makes (gc_write.h) and of those compiled code makes when no card
+	table is set: young collections and cards record the store, HL_GC_MEASURE=2 counts it. Read by generated code;
+	the flag changes only with mutators suspended.
+*/
+int hl_gc_write_barrier_active = 0;
+HL_API void hl_gc_write_barrier( void *address, size_t bytes ) {
+	if( !bytes ) return;
+	if( gc_young_enabled ) gc_young_record(address,bytes);
+	else if( gc_cards_enabled ) gc_cards_record(address,bytes);
+	else if( gc_measure_level >= 2 ) gc_measure_store(address,bytes);
+}
+
+HL_API double hl_gc_trigger_bytes( void ) {
+	if( gc_young_enabled && gc_young_trigger ) return (double)gc_young_trigger;
+	double trigger = gc_stats.pages_total_memory * gc_mark_threshold;
+	return trigger < gc_min_trigger_bytes ? (double)gc_min_trigger_bytes : trigger;
+}
 
 // Marks what the roots, the pinned lists and the threads' stacks and registers reach, and everything reachable from
 // that and from the blocks already pushed. A block that is already marked is not followed again.
@@ -1909,7 +1897,6 @@ static void gc_mark_drain() {
 }
 
 static void gc_mark() {
-	gc_incremental_discard();
 	gc_young_before_full_mark();
 	gc_allocator_before_mark();
 	gc_measure_stamps[2] = gc_measure_now();
@@ -2323,11 +2310,6 @@ static void gc_check_mark() {
 	if( bytes_limit < gc_min_trigger_bytes ) bytes_limit = gc_min_trigger_bytes;
 	// the same floor for the block count, assuming the smallest blocks are 16 bytes
 	if( blocks_limit < gc_min_trigger_bytes / 16 ) blocks_limit = gc_min_trigger_bytes / 16;
-	int64 start_bytes = bytes_limit, start_blocks = blocks_limit;
-	if( gc_incremental_enabled && gc_inc_start_percent != 100 && gc_write_tracking.supported() ) {
-		start_bytes = (int64)(bytes_limit * (gc_inc_start_percent / 100.0));
-		start_blocks = (int64)(blocks_limit * (gc_inc_start_percent / 100.0));
-	}
 	if( gc_young_enabled ) {
 		// at the points the default collector would collect, each collection costing what is young
 		bool due = gc_young_trigger ? m > gc_young_trigger : m > bytes_limit || b > blocks_limit;
@@ -2339,22 +2321,8 @@ static void gc_check_mark() {
 		}
 		return;
 	}
-	if( gc_is_active && (gc_incremental_active || gc_inc_reclaiming || m > start_bytes || b > start_blocks || (gc_flags & GC_FORCE_MAJOR) || gc_stress_due()) ) {
-		// A mutator that outruns marking must eventually reclaim, even during continuous animation.
-		if( (gc_incremental_enabled || gc_incremental_active || gc_inc_reclaiming) && !(gc_flags & GC_FORCE_MAJOR) && m <= bytes_limit * 4 ) {
-			if( (!gc_incremental_active && !gc_inc_reclaiming) || gc_stats.total_allocated - gc_inc_last_step_bytes >= gc_inc_step_bytes )
-				gc_incremental_step_locked(1000.0,true);
-		}
-		else {
-			if( (gc_incremental_enabled || gc_incremental_active || gc_inc_reclaiming) && !(gc_flags & GC_FORCE_MAJOR) ) gc_inc_pressure_fallbacks++;
-			double started = gc_frame_recording ? gc_frame_clock() : 0;
-			gc_major();
-			if( gc_frame_recording ) {
-				gc_frame_charge(started);
-				gc_frame.full_collections++;
-			}
-		}
-	}
+	if( gc_is_active && (m > bytes_limit || b > blocks_limit || (gc_flags & GC_FORCE_MAJOR) || gc_stress_due()) )
+		gc_major();
 }
 
 /*
@@ -2421,27 +2389,10 @@ HL_API int hl_gc_get_mark_threads( hl_thread **tids ) {
 	return gc_mark_threads;
 }
 
-// Invalid diagnostic settings leave defaults intact; avoid atoi overflow/trailing text.
-static int gc_inc_setting(const char *name, int fallback, int minimum, int maximum) {
-	const char *value = getenv(name);
-	if( !value || !*value ) return fallback;
-	char *end;
-	double parsed = strtod(value,&end);
-	if( *end || !(parsed >= minimum && parsed <= maximum) || parsed != (int)parsed ) return fallback;
-	return (int)parsed;
-}
-
 static void hl_gc_init() {
 	gc_timeline_open();
 	const char *latency_trace = getenv("HL_GC_LATENCY_TRACE");
 	gc_latency_trace = latency_trace && strcmp(latency_trace,"1") == 0;
-#ifdef GC_INCREMENTAL_SOFTWARE
-	gc_inc_tracking_configure();
-#endif
-	const char *incremental = getenv("HL_GC_INCREMENTAL");
-	gc_incremental_enabled = incremental && strcmp(incremental,"1") == 0;
-	gc_inc_start_percent = gc_inc_setting("HL_GC_INCREMENTAL_START_PERCENT",100,1,100);
-	gc_inc_step_bytes = gc_inc_setting("HL_GC_INCREMENTAL_STEP_BYTES",256<<10,64<<10,16<<20);
 	gc_measure_init();
 	gc_cards_init();
 	gc_young_init();
@@ -2505,9 +2456,9 @@ static void hl_gc_init() {
 			t->tid = hl_thread_start(mark_thread_main, (void*)(int_val)i, false);
 		}
 	}
-	// HL_GC_SWEEPER=0 sweeps the empty pages in the pause instead; the incremental collector sweeps them in its slices.
+	// HL_GC_SWEEPER=0 sweeps the empty pages in the pause instead.
 	const char *sweeper = getenv("HL_GC_SWEEPER");
-	if( !gc_incremental_enabled && !(sweeper && strcmp(sweeper,"0") == 0) ) {
+	if( !(sweeper && strcmp(sweeper,"0") == 0) ) {
 		hl_add_root(&gc_sweeper_ready);
 		gc_sweeper_ready = hl_semaphore_alloc(0);
 		hl_thread_start(gc_sweeper_main, NULL, false);
@@ -2516,7 +2467,6 @@ static void hl_gc_init() {
 }
 
 static void hl_gc_free() {
-	gc_incremental_shutdown();
 #	ifdef HL_THREADS
 	hl_remove_root(&gc_threads.global_lock);
 #	endif
@@ -2726,36 +2676,7 @@ static pextra *extra_pages = NULL;
 #define EXTRA_SIZE (GC_PAGE_SIZE + (4<<10))
 #endif
 
-#ifdef GC_INCREMENTAL_LINUX
-typedef struct _gc_inc_mapping {
-	void *address, *mapping;
-	size_t reserved;
-	struct _gc_inc_mapping *next;
-} gc_inc_mapping;
-static gc_inc_mapping *gc_inc_mappings;
-#endif
-
 static void *gc_alloc_page_memory( int size ) {
-#ifdef GC_INCREMENTAL_LINUX
-	if( gc_write_tracking.isolated_mappings() && (gc_incremental_enabled || gc_incremental_active || gc_inc_reclaiming) ) {
-		// A new adjacent mmap can set VM_SOFTDIRTY on a merged VMA, making an
-		// unchanged heap appear dirty. PROT_NONE guards prevent that merge.
-		size_t reserved = (size_t)size + 2 * GC_PAGE_SIZE;
-		void *mapping = mmap(base_addr,reserved,PROT_NONE,MAP_PRIVATE | MAP_ANONYMOUS,-1,0);
-		if( mapping == MAP_FAILED ) return NULL;
-		void *address = (void*)(((uintptr_t)mapping + GC_PAGE_SIZE) & ~(uintptr_t)(GC_PAGE_SIZE-1));
-		if( mprotect(address,size,PROT_READ | PROT_WRITE) != 0 ) {
-			munmap(mapping,reserved);
-			return NULL;
-		}
-		gc_inc_mapping *entry = (gc_inc_mapping*)malloc(sizeof(gc_inc_mapping));
-		if( !entry ) { munmap(mapping,reserved); return NULL; }
-		entry->address = address; entry->mapping = mapping; entry->reserved = reserved;
-		entry->next = gc_inc_mappings; gc_inc_mappings = entry;
-		base_addr = (char*)mapping + reserved;
-		return address;
-	}
-#endif
 #if defined(HL_WIN)
 #	if defined(GC_DEBUG) && defined(HL_64)
 #		define STATIC_ADDRESS
@@ -2827,19 +2748,6 @@ static void *gc_alloc_page_memory( int size ) {
 }
 
 static void gc_free_page_memory( void *ptr, int size ) {
-#ifdef GC_INCREMENTAL_LINUX
-	gc_inc_mapping **cursor = &gc_inc_mappings;
-	while( *cursor ) {
-		gc_inc_mapping *entry = *cursor;
-		if( entry->address == ptr ) {
-			*cursor = entry->next;
-			munmap(entry->mapping,entry->reserved);
-			free(entry);
-			return;
-		}
-		cursor = &entry->next;
-	}
-#endif
 #ifdef HL_WIN
 	VirtualFree(ptr, 0, MEM_RELEASE);
 #elif defined(HL_CONSOLE)
@@ -3532,14 +3440,7 @@ HL_API vdynamic *hl_debug_call( int mode, vdynamic *v ) {
 
 DEFINE_PRIM(_VOID, gc_major, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_collect, _NO_ARG);
-DEFINE_PRIM(_BOOL, gc_step, _F64);
-DEFINE_PRIM(_BOOL, gc_frame_begin, _F64);
-DEFINE_PRIM(_VOID, gc_frame_end, _NO_ARG);
-DEFINE_PRIM(_F64, gc_frame_remaining, _NO_ARG);
 DEFINE_PRIM(_F64, gc_trigger_bytes, _NO_ARG);
-DEFINE_PRIM(_BOOL, gc_incremental_supported, _NO_ARG);
-DEFINE_PRIM(_BOOL, gc_incremental_pending, _NO_ARG);
-DEFINE_PRIM(_BOOL, gc_incremental_reclaiming, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_enable, _BOOL);
 DEFINE_PRIM(_VOID, gc_profile, _BOOL);
 DEFINE_PRIM(_VOID, gc_stats, _REF(_F64) _REF(_F64) _REF(_F64));

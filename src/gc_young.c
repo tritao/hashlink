@@ -60,8 +60,8 @@ static void gc_young_init( void ) {
 	const char *young = getenv("HL_GC_YOUNG");
 	gc_young_enabled = young && strcmp(young,"1") == 0;
 	if( !gc_young_enabled ) return;
-	if( gc_incremental_enabled || gc_cards_enabled || gc_measure_level >= 2 )
-		hl_fatal("HL_GC_YOUNG uses the write barrier, which HL_GC_INCREMENTAL, HL_GC_CARDS and HL_GC_MEASURE=2 also own");
+	if( gc_cards_enabled || gc_measure_level >= 2 )
+		hl_fatal("HL_GC_YOUNG uses the write barrier, which HL_GC_CARDS and HL_GC_MEASURE=2 also own");
 	const char *trigger = getenv("HL_GC_YOUNG_TRIGGER");
 	if( trigger && atoll(trigger) > 0 ) gc_young_trigger = atoll(trigger);
 	const char *verify = getenv("HL_GC_YOUNG_VERIFY");

@@ -920,37 +920,7 @@ HL_API int hl_gc_root_holder( void *value, void *stack_floor, void ***root );
 HL_API int hl_gc_live_closures( void **funs, int nfuns, void *types_lo, void *types_hi, void ***out );
 /** A live block other than `skip` holding `target`, with the offset of the word, and whether the block is typed; or NULL. */
 HL_API void *hl_gc_find_referrer( void *target, void *skip, int *offset, bool *typed );
-// Opt-in, best-effort microsecond budget. True means the cycle completed (including fallback).
-HL_API bool hl_gc_step( double budget_micros );
-// Shared soft allowance until the next host frame boundary; -1 records unlimited
-// work, 0 defers incremental work. Invalid values leave the current frame intact.
-HL_API bool hl_gc_frame_begin( double budget_micros );
-HL_API void hl_gc_frame_end( void );
-HL_API double hl_gc_frame_remaining( void );
-typedef struct {
-	double budget_micros, spent_micros;
-	unsigned long long automatic_slices, explicit_slices, deferred_checks, full_collections;
-} hl_gc_frame_metrics;
-HL_API void hl_gc_frame_stats( hl_gc_frame_metrics *out );
 HL_API double hl_gc_trigger_bytes( void );
-HL_API bool hl_gc_incremental_supported( void );
-HL_API bool hl_gc_incremental_pending( void );
-// Marks are committed; budgeted empty-page reclamation remains.
-HL_API bool hl_gc_incremental_reclaiming( void );
-// Native diagnostic: pending cycle is still preparing allocator pages.
-HL_API bool hl_gc_incremental_preparing( void );
-// Native diagnostic: a dirty page rescan is suspended between slices.
-HL_API bool hl_gc_incremental_rescanning( void );
-// Native diagnostics; queue counts exclude unharvested kernel dirty bits.
-typedef struct {
-	unsigned long long cycles_started, cycles_completed;
-	unsigned long long pressure_fallbacks, tracking_fallbacks;
-	// Cycles ended in a full collection because marking drained and rescanned four times the heap without finishing.
-	unsigned long long work_fallbacks;
-	unsigned int dirty_pages, mark_objects;
-	double cycle_age_micros, last_cycle_micros;
-} hl_gc_incremental_metrics;
-HL_API void hl_gc_incremental_stats( hl_gc_incremental_metrics *out );
 HL_API bool hl_is_gc_ptr( void *ptr );
 HL_API int hl_gc_get_memsize( void *ptr );
 

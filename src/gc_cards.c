@@ -90,8 +90,8 @@ static void gc_cards_init( void ) {
 	}
 	gc_cards_test_drop = getenv("HL_GC_CARDS_TEST_DROP") != NULL;
 	if( !gc_cards_enabled ) return;
-	if( gc_incremental_enabled || gc_measure_level >= 2 )
-		hl_fatal("HL_GC_CARDS uses the write barrier, which HL_GC_INCREMENTAL and HL_GC_MEASURE=2 also own");
+	if( gc_measure_level >= 2 )
+		hl_fatal("HL_GC_CARDS uses the write barrier, which HL_GC_MEASURE=2 also owns");
 	if( gc_cards_verify ) {
 		gc_cards_out = gc_cards_open(getenv("HL_GC_CARDS_FILE"));
 		if( !gc_cards_out ) gc_cards_out = stderr;

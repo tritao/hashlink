@@ -12,11 +12,10 @@
  *   - a histogram of pages by the tenth of their space that is live.
  * HL_GC_MEASURE=2 also turns the write barrier on for the whole run and counts stores: single slots and ranges, those
  * into a block that was live at the last collection, the pages they dirty, and the bytes of old blocks a collection
- * of the young blocks alone would scan again, by page and by 512-byte card. It slows the program and excludes the
- * incremental collector.
+ * of the young blocks alone would scan again, by page and by 512-byte card. It slows the program.
  *
  * The walk that gathers this runs inside the pause, after the mark, and its time is reported apart (measure_ms), not
- * in the stages. A line describes the incremental collector's cycles in no way: they do not come through gc_major.
+ * in the stages.
  */
 
 #ifndef HL_WIN
@@ -97,14 +96,7 @@ static void gc_measure_init( void ) {
 	} else
 		gc_measure_out = path && *path ? fopen(path,"w") : NULL;
 	if( !gc_measure_out ) gc_measure_out = stderr;
-	if( gc_measure_level >= 2 ) {
-		if( gc_incremental_enabled ) hl_fatal("HL_GC_MEASURE=2 counts stores through the write barrier, which HL_GC_INCREMENTAL owns");
-#		ifdef GC_INCREMENTAL_SOFTWARE
-		gc_measure_set(&hl_gc_write_barrier_active,1);
-#		else
-		gc_measure_level = 1;
-#		endif
-	}
+	if( gc_measure_level >= 2 ) gc_measure_set(&hl_gc_write_barrier_active,1);
 }
 
 static void gc_measure_free_page( gc_pheader *ph ) {
@@ -123,7 +115,6 @@ static int gc_measure_block_size( gc_pheader *ph, int bid ) {
 	return p->sizes ? p->sizes[bid] * p->block_size : p->block_size;
 }
 
-#ifdef GC_INCREMENTAL_SOFTWARE
 /* Called by the write barrier, on any thread and with no lock. The page's measure data is only made or freed with the
  * world stopped; the counters are approximate where threads race on a variable block's size. */
 static void gc_measure_store( void *address, size_t bytes ) {
@@ -161,7 +152,6 @@ static void gc_measure_store( void *address, size_t bytes ) {
 	}
 	gc_measure_add(old ? &gc_measure_stores.old_target : &gc_measure_stores.young_target,1);
 }
-#endif
 
 typedef struct {
 	int64 live_blocks, live_bytes;
