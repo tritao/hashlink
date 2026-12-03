@@ -23,6 +23,10 @@
 #include "hlprof.h"
 #if defined(__GLIBC__)
 #	include <malloc.h>
+#elif defined(__APPLE__)
+#	include <malloc/malloc.h>
+#elif defined(HL_WIN)
+#	include <malloc.h>
 #endif
 HL_API double hl_sys_time( void );
 #ifdef HL_WIN
@@ -2430,12 +2434,16 @@ static void gc_check_mark() {
 
 /*
 	Blocks the collector frees can leave free memory inside malloc's heap, such as native buffers released by finalizers
-	or data that moved into collector pages. glibc keeps that memory resident until asked; after the empty pages go back,
-	the same goes for malloc's. It runs outside the pause and outside the collector's lock.
+	or data that moved into collector pages. The C libraries keep that memory resident until asked; after the empty pages
+	go back, the same goes for malloc's. It runs outside the pause and outside the collector's lock.
 */
 static void gc_return_malloc_memory( void ) {
 #if defined(__GLIBC__)
 	malloc_trim(0);
+#elif defined(__APPLE__)
+	malloc_zone_pressure_relief(NULL,0);
+#elif defined(HL_WIN)
+	_heapmin();
 #endif
 }
 
