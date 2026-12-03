@@ -155,6 +155,8 @@ struct _gc_pheader {
 	unsigned char released;
 	gc_allocator_page_data alloc;
 	gc_pheader *next_page;
+	// The allocator's page lists are doubly linked; a free page header uses next_page only.
+	gc_pheader *prev_page;
 #ifdef GC_DEBUG
 	int page_id;
 #endif
@@ -1847,6 +1849,83 @@ static void gc_mark_drain() {
 	if( !gc_young_collecting ) gc_marked_bytes = gc_young_enabled || gc_measure_level ? gc_count_marked_bytes(false) : 0;
 }
 
+/*
+	HL_GC_FREE_VERIFY=1 checks hl_gc_free_block: a freed block is not handed out again but poisoned and kept until the next
+	full mark, which reports each one it still reaches (GC-FREE-REACHED) and then lets the sweep free it; =2 also stops the
+	program. The poison keeps a block safe to scan: a block without pointers is filled with 0xFB, one with pointers zeroed,
+	keeping a typed block's type. Its mark stays set, so no young collection frees it first. A stale word on a stack can
+	reach a freed block as well, which a report cannot tell from a kept reference.
+*/
+typedef struct {
+	void *block;
+	gc_pheader *page;
+	int bid;
+	hl_type *type;
+} gc_freed_block;
+static int gc_free_verify = 0;
+static gc_freed_block *gc_freed_blocks = NULL;
+static int gc_freed_count = 0, gc_freed_max = 0;
+static int64 gc_free_reached = 0;
+// The addresses of gc_freed_blocks, to tell a second free: open addressing, at most half full.
+static void **gc_freed_index = NULL;
+static int gc_freed_index_size = 0;
+
+static void gc_freed_index_put( void *block ) {
+	unsigned int mask = (unsigned int)gc_freed_index_size - 1;
+	unsigned int slot = (unsigned int)(((uint64)(uintptr_t)block * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
+	while( gc_freed_index[slot] ) slot = (slot + 1) & mask;
+	gc_freed_index[slot] = block;
+}
+
+static bool gc_freed_index_contains( void *block ) {
+	if( !gc_freed_index_size ) return false;
+	unsigned int mask = (unsigned int)gc_freed_index_size - 1;
+	unsigned int slot = (unsigned int)(((uint64)(uintptr_t)block * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
+	while( gc_freed_index[slot] ) {
+		if( gc_freed_index[slot] == block ) return true;
+		slot = (slot + 1) & mask;
+	}
+	return false;
+}
+
+// Records a freed block; the caller has checked it is not recorded yet.
+static void gc_freed_record( gc_freed_block freed ) {
+	if( gc_freed_count == gc_freed_max ) {
+		gc_freed_max = gc_freed_max ? gc_freed_max * 2 : 256;
+		gc_freed_blocks = (gc_freed_block*)realloc(gc_freed_blocks,sizeof(gc_freed_block) * gc_freed_max);
+		if( !gc_freed_blocks ) out_of_memory("free verify");
+	}
+	gc_freed_blocks[gc_freed_count++] = freed;
+	if( gc_freed_count * 2 > gc_freed_index_size ) {
+		free(gc_freed_index);
+		gc_freed_index_size = gc_freed_max * 2;
+		gc_freed_index = (void**)calloc(gc_freed_index_size,sizeof(void*));
+		if( !gc_freed_index ) out_of_memory("free verify");
+		for(int i=0;i<gc_freed_count;i++) gc_freed_index_put(gc_freed_blocks[i].block);
+	} else
+		gc_freed_index_put(freed.block);
+}
+
+static void gc_cards_type_name( hl_type *t, char *out, int size );
+
+static void gc_free_verify_after_full_mark( void ) {
+	if( !gc_freed_count ) return;
+	int64 reached = 0;
+	for(int i=0;i<gc_freed_count;i++) {
+		gc_freed_block *f = &gc_freed_blocks[i];
+		if( GC_GET_PAGE(f->block) != f->page || !(f->page->bmp[f->bid>>3] & (1<<(f->bid&7))) ) continue;
+		char name[128];
+		gc_cards_type_name(f->type,name,sizeof(name));
+		fprintf(stderr,"GC-FREE-REACHED,block=%p,page_kind=%d,type=%s,size=%d\n",f->block,f->page->page_kind,name,gc_allocator_block_bytes(f->page,f->bid));
+		reached++;
+	}
+	gc_freed_count = 0;
+	memset(gc_freed_index,0,sizeof(void*) * gc_freed_index_size);
+	gc_free_reached += reached;
+	if( reached ) fflush(stderr);
+	if( reached && gc_free_verify >= 2 ) hl_fatal("A freed block was still reached (GC-FREE-REACHED)");
+}
+
 static void gc_mark() {
 	gc_young_before_full_mark();
 	gc_allocator_before_mark();
@@ -1855,6 +1934,7 @@ static void gc_mark() {
 	gc_measure_stamps[3] = gc_measure_now();
 	gc_mark_drain();
 	gc_measure_stamps[4] = gc_measure_now();
+	gc_free_verify_after_full_mark();
 	gc_measure_after_mark();
 	gc_cards_after_mark();
 	gc_young_after_full_mark();
@@ -1957,6 +2037,58 @@ HL_API void hl_gc_collect() {
 		gc_young_collect();
 	else
 		gc_major();
+	gc_global_lock(false);
+}
+
+/*
+	Frees `block` at once, for a caller that holds its only reference and drops it: the block can be handed out again before
+	any collection, and its bytes no longer count towards the next one. NULL does nothing. A block that is not one the
+	collector allocated, or has a finalizer, is a fatal error, as is freeing one twice where that can be told.
+*/
+HL_API void hl_gc_free_block( void *block ) {
+	if( block == NULL ) return;
+	gc_global_lock(true);
+	gc_pheader *ph = GC_GET_PAGE(block);
+	int bid = ph && INPAGE(block,ph) ? gc_allocator_get_block_id(ph,block) : -1;
+	if( bid < 0 ) {
+		gc_global_lock(false);
+		hl_fatal("hl_gc_free_block: not the start of a block the collector allocated");
+	}
+	if( ph->page_kind == MEM_KIND_FINALIZER ) {
+		gc_global_lock(false);
+		hl_fatal("hl_gc_free_block: the block has a finalizer");
+	}
+	int bytes;
+	if( gc_free_verify ) {
+		bytes = gc_allocator_block_bytes(ph,bid);
+		if( bytes == 0 ) {
+			gc_global_lock(false);
+			hl_fatal("hl_gc_free_block: the block is free already");
+		}
+		if( gc_freed_index_contains(block) ) {
+			gc_global_lock(false);
+			hl_fatal("hl_gc_free_block: the block is free already");
+		}
+		hl_type *t = ph->page_kind == MEM_KIND_DYNAMIC ? *(hl_type**)block : NULL;
+		gc_freed_record((gc_freed_block){ block, ph, bid, t });
+		if( ph->page_kind == MEM_KIND_NOPTR )
+			memset(block,0xFB,bytes);
+		else if( ph->page_kind == MEM_KIND_DYNAMIC )
+			memset((char*)block + sizeof(void*),0,bytes - sizeof(void*));
+		else
+			memset(block,0,bytes);
+		if( ph->bmp ) ph->bmp[bid>>3] |= 1<<(bid&7);
+	} else {
+		bytes = gc_allocator_free_block(ph,bid);
+		if( bytes < 0 ) {
+			gc_global_lock(false);
+			hl_fatal("hl_gc_free_block: the block is free already");
+		}
+	}
+	// What was allocated since the last collection and is freed again does not bring the next one closer.
+	int64 since = gc_stats.total_allocated - gc_stats.last_mark;
+	gc_stats.last_mark += bytes < since ? bytes : (since > 0 ? since : 0);
+	if( gc_stats.allocation_count > gc_stats.last_mark_allocs ) gc_stats.last_mark_allocs++;
 	gc_global_lock(false);
 }
 
@@ -2358,6 +2490,8 @@ static void hl_gc_init() {
 		gc_flags |= GC_PROFILE_MEM;
 	if( getenv("HL_DUMP_MEMORY") )
 		gc_flags |= GC_DUMP_MEM;
+	const char *free_verify = getenv("HL_GC_FREE_VERIFY");
+	if( free_verify ) gc_free_verify = atoi(free_verify);
 	// HL_GC_MIN_TRIGGER=<bytes>: the least allocation between two major collections (default 64 MB).
 	const char *min_trigger = getenv("HL_GC_MIN_TRIGGER");
 	if( min_trigger && atoll(min_trigger) >= 0 )
@@ -3381,6 +3515,7 @@ HL_API vdynamic *hl_debug_call( int mode, vdynamic *v ) {
 #endif
 
 DEFINE_PRIM(_VOID, gc_major, _NO_ARG);
+DEFINE_PRIM(_VOID, gc_free_block, _BYTES);
 DEFINE_PRIM(_VOID, gc_collect, _NO_ARG);
 DEFINE_PRIM(_F64, gc_trigger_bytes, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_enable, _BOOL);

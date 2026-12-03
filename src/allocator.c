@@ -145,6 +145,23 @@ static void freelist_append( gc_freelist *fl, int pos, int count ) {
 	p->count = (fl_cursor)count;
 }
 
+// Takes `taken` blocks from the front of run k. A run used up leaves the list, so every run from current on holds a block.
+static void freelist_take( gc_freelist *fl, int k, int taken ) {
+	gc_fl *run = GET_FL(fl,k);
+	if( taken <= 0 || taken > run->count ) hl_fatal("GC took an empty or oversized run from a free list");
+	run->pos += (fl_cursor)taken;
+	run->count -= (fl_cursor)taken;
+	if( run->count ) return;
+	if( k == fl->current ) {
+		fl->current++;
+		return;
+	}
+	memmove(run,run + 1,sizeof(gc_fl) * (fl->count - k - 1));
+	fl->count--;
+}
+
+static int64 gc_page_serial = 0;
+
 static gc_pheader *gc_allocator_new_page( int pid, int block, int size, int kind, bool varsize ) {
 	// increase size based on previously allocated pages
 	if( block < 256 ) {
@@ -203,7 +220,10 @@ static gc_pheader *gc_allocator_new_page( int pid, int block, int size, int kind
 	p->need_flush = false;
 	p->part = (unsigned char)GC_PID_PART(pid);
 
+	p->serial = ++gc_page_serial;
+	ph->prev_page = NULL;
 	ph->next_page = gc_pages[pid];
+	if( ph->next_page ) ph->next_page->prev_page = ph;
 	gc_pages[pid] = ph;
 
 	return ph;
@@ -385,12 +405,7 @@ static void *gc_allocator_alloc_run( int oc, int part, int kind, int want, int *
 			gc_fl *c = GET_FL(fl,fl->current);
 			taken = c->count < want ? c->count : want;
 			bid = c->pos;
-			c->pos += taken;
-			c->count -= taken;
-#			ifdef GC_DEBUG
-			if( c->count < 0 ) hl_fatal("assert");
-#			endif
-			if( !c->count ) fl->current++;
+			freelist_take(fl,fl->current,taken);
 			break;
 		}
 		ph = ph->next_page;
@@ -400,13 +415,11 @@ static void *gc_allocator_alloc_run( int oc, int part, int kind, int want, int *
 			return NULL;
 		ph = gc_allocator_new_page(pid, GC_SIZES[part], GC_PAGE_SIZE, kind, false);
 		p = &ph->alloc;
-		bid = p->free.data->pos;
-		taken = p->free.data->count < want ? p->free.data->count : want;
-		p->free.data->pos += taken;
-		p->free.data->count -= taken;
+		gc_fl *c = GET_FL(&p->free,p->free.current);
+		bid = c->pos;
+		taken = c->count < want ? c->count : want;
+		freelist_take(&p->free,p->free.current,taken);
 	}
-	if( taken <= 0 || taken > want )
-		hl_fatal("GC took an empty or oversized run from a free list");
 	*got = taken;
 	unsigned char *ptr = ph->base + bid * p->block_size;
 #	ifdef GC_DEBUG
@@ -449,12 +462,7 @@ static void *gc_alloc_var( int oc, int part, int size, int kind ) {
 			gc_fl *c = GET_FL(fl,k);
 			if( c->count >= nblocks ) {
 				bid = c->pos;
-				c->pos += nblocks;
-				c->count -= nblocks;
-#				ifdef GC_DEBUG
-				if( c->count < 0 ) hl_fatal("assert");
-#				endif
-				if( c->count == 0 ) fl->current++;
+				freelist_take(fl,k,nblocks);
 				goto alloc_var;
 			}
 		}
@@ -467,8 +475,7 @@ static void *gc_alloc_var( int oc, int part, int size, int kind ) {
 		ph = gc_allocator_new_page(pid, GC_SIZES[part], psize, kind, true);
 		p = &ph->alloc;
 		bid = p->first_block;
-		p->free.data->pos += nblocks;
-		p->free.data->count -= nblocks;
+		freelist_take(&p->free,p->free.current,nblocks);
 	}
 alloc_var:
 	ptr = ph->base + bid * p->block_size;
@@ -514,10 +521,7 @@ static void *gc_allocator_alloc( int *size, int page_kind, int oc ) {
 		// The page is its one block, taken as any other: left on the free list, it would count as free memory, and a
 		// flush with young collections would clear its mark as a free block's.
 		gc_freelist *fl = &ph->alloc.free;
-		gc_fl *run = GET_FL(fl,fl->current);
-		run->pos += run->count;
-		run->count = 0;
-		fl->current++;
+		freelist_take(fl,fl->current,GET_FL(fl,fl->current)->count);
 		ph->alloc.allocated = 1;
 		return ph->base;
 	}
@@ -563,6 +567,16 @@ static int gc_empty_pid;
 static gc_pheader **gc_empty_link;
 static int64 gc_empty_budget, gc_empty_retained;
 static void gc_empty_sweep_cancel(void) { gc_empty_link = NULL; gc_empty_pid = GC_PAGE_SLOTS; }
+
+// Takes ph out of the list pid, keeping the allocation cursor and the empty-page sweep's place valid.
+static void gc_allocator_unlink_page( int pid, gc_pheader *ph ) {
+	gc_pheader *prev = ph->prev_page, *next = ph->next_page;
+	gc_pheader **link = prev ? &prev->next_page : &gc_pages[pid];
+	*link = next;
+	if( next ) next->prev_page = prev;
+	if( gc_free_pages[pid] == ph ) gc_free_pages[pid] = next;
+	if( gc_empty_link == &ph->next_page ) gc_empty_link = link;
+}
 static void gc_empty_sweep_begin(void) {
 	static int keep = -1;
 	static int64 cap;
@@ -620,9 +634,7 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 					gc_measure_release += gc_measure_now() - release_started;
 				}
 			} else {
-				gc_pheader *next = ph->next_page;
-				*gc_empty_link = next;
-				if( gc_free_pages[gc_empty_pid-1] == ph ) gc_free_pages[gc_empty_pid-1] = next;
+				gc_allocator_unlink_page(gc_empty_pid-1,ph);
 				free_freelist(&p->free);
 				double release_started = gc_measure_now();
 				gc_free_page(ph);
@@ -696,8 +708,7 @@ static void gc_allocator_release_empty_pages( int oc ) {
 		while( *link ) {
 			gc_pheader *ph = *link;
 			if( gc_page_is_empty(ph) ) {
-				*link = ph->next_page;
-				if( gc_free_pages[pid] == ph ) gc_free_pages[pid] = ph->next_page;
+				gc_allocator_unlink_page(pid,ph);
 				free_freelist(&ph->alloc.free);
 				gc_free_page(ph);
 			} else
@@ -1068,4 +1079,75 @@ static int64 gc_allocator_marked_bytes( gc_pheader *ph ) {
 		}
 	}
 	return units * p->block_size;
+}
+
+/*
+	Inserts the run [pos, pos + count) among the free runs still to hand out, which are in ascending order, merging it with
+	its neighbours. False when it overlaps one of them: those blocks are free already.
+*/
+static bool freelist_insert( gc_freelist *fl, int pos, int count ) {
+	int lo = fl->current, hi = fl->count;
+	while( lo < hi ) {
+		int mid = (lo + hi) >> 1;
+		if( (int)GET_FL(fl,mid)->pos < pos ) lo = mid + 1; else hi = mid;
+	}
+	gc_fl *prev = lo > fl->current ? GET_FL(fl,lo - 1) : NULL, *next = lo < fl->count ? GET_FL(fl,lo) : NULL;
+	if( (prev && (int)(prev->pos + prev->count) > pos) || (next && pos + count > (int)next->pos) ) return false;
+	bool join_prev = prev && (int)(prev->pos + prev->count) == pos, join_next = next && pos + count == (int)next->pos;
+	if( join_prev && join_next ) {
+		prev->count += (fl_cursor)count + next->count;
+		memmove(next,next + 1,sizeof(gc_fl) * (fl->count - lo - 1));
+		fl->count--;
+	} else if( join_prev )
+		prev->count += (fl_cursor)count;
+	else if( join_next ) {
+		next->pos = (fl_cursor)pos;
+		next->count += (fl_cursor)count;
+	} else {
+		if( fl->count == 1<<fl->size_bits ) {
+			gc_freelist grown;
+			alloc_freelist(&grown,fl->size_bits + 1);
+			memcpy(GET_FL(&grown,0),GET_FL(fl,0),sizeof(gc_fl) * fl->count);
+			free_freelist(fl);
+			fl->size_bits++;
+			fl->data = grown.data;
+		}
+		memmove(GET_FL(fl,lo + 1),GET_FL(fl,lo),sizeof(gc_fl) * (fl->count - lo));
+		gc_fl *run = GET_FL(fl,lo);
+		run->pos = (fl_cursor)pos;
+		run->count = (fl_cursor)count;
+		fl->count++;
+	}
+	return true;
+}
+
+/*
+	Frees the block `bid` of `ph` at once, for the caller that holds its only reference (hl_gc_free_block): it can be handed
+	out again before any collection. Returns the bytes freed, or -1 when the block is free already. A large block's page goes
+	back whole. The caller holds the global lock.
+*/
+static int gc_allocator_free_block( gc_pheader *ph, int bid ) {
+	gc_allocator_page_data *p = &ph->alloc;
+	int bytes = gc_allocator_block_bytes(ph,bid), count = p->sizes ? p->sizes[bid] : 1;
+	if( bytes == 0 ) return -1;
+	int pid = GC_PID(ph->owner_class,p->part,ph->page_kind);
+	if( p->part == GC_LARGE_PART ) {
+		gc_allocator_unlink_page(pid,ph);
+		free_freelist(&p->free);
+		gc_free_page(ph);
+		return bytes;
+	}
+	if( ph->bmp ) gc_bits_clear(ph->bmp,bid,1);
+	if( p->need_flush ) {
+		// Not flushed since the last mark, whose bits it will read: unmarked, the block is free at the flush.
+		if( p->sizes ) p->sizes[bid] = 0;
+		return bytes;
+	}
+	if( !freelist_insert(&p->free,bid,count) ) return -1;
+	if( p->sizes ) p->sizes[bid] = 0;
+	// Allocation looks for room from gc_free_pages[pid] on, and pages are prepended: a page newer than the cursor's lies before
+	// it, where allocation would not look until the next collection.
+	gc_pheader *cursor = gc_free_pages[pid];
+	if( !cursor || p->serial > cursor->alloc.serial ) gc_free_pages[pid] = ph;
+	return bytes;
 }

@@ -898,6 +898,8 @@ HL_API void hl_add_root_owner( void *ptr, void *owner );
 HL_API void hl_remove_root( void *ptr );
 HL_API int hl_gc_owner_root_count( void *owner );
 HL_API void hl_gc_major( void );
+// Frees a block whose only reference the caller holds and drops, without a collection (gc.c).
+HL_API void hl_gc_free_block( void *block );
 HL_API void hl_gc_collect( void );
 /**
  * Live objects of any of `types` (object types), after a full mark. The array is pinned: every collection marks the

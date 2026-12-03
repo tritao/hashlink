@@ -1,6 +1,8 @@
 #ifndef HL_ALLOCATOR_H
 #define HL_ALLOCATOR_H
 
+#include <stdint.h>
+
 // Positions and lengths of free-block runs in a page. A page holds up to GC_PAGE_SIZE blocks, and a run that ends
 // at the last block has its end position equal to that count, so 16 bits are not enough.
 typedef unsigned int fl_cursor;
@@ -28,6 +30,8 @@ typedef struct {
 	unsigned char allocated;
 	// The size partition of the page's list (GC_PID_PART), which the census reports by.
 	unsigned char part;
+	// Creation order. Lists are prepended, so a newer page lies nearer the head.
+	int64_t serial;
 	// mutable
 	gc_freelist free;
 	unsigned char *sizes;
