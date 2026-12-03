@@ -96,7 +96,11 @@ static int resolve_stable_id( hl_runtime_module *runtime, int stable_id );
 static hl_function *find_function( hl_module *module, int stable_id );
 
 /* String results are String objects; HBYTES is kept for modules predating them. */
+/* A result kind call_checked takes that HashLink has no kind for: a String object. */
+#define RESULT_STRING ((hl_type_kind)-2)
+
 static bool result_kind_matches( hl_type *result, hl_type_kind kind ) {
+	if( kind == RESULT_STRING ) return hl_is_string_type(result);
 	if( kind == (hl_type_kind)-1 || result->kind == kind ) return true;
 	return kind == HBYTES && hl_is_string_type(result);
 }
@@ -382,13 +386,12 @@ hl_runtime_status hl_runtime_module_call_void( hl_runtime_module *runtime, int s
 	return call_checked(runtime,stable_id,0,HVOID,NULL,NULL,exception);
 }
 
-hl_runtime_status hl_runtime_module_call_bytes( hl_runtime_module *runtime, int stable_id, vbyte **out, vdynamic **exception ) {
+hl_runtime_status hl_runtime_module_call_string( hl_runtime_module *runtime, int stable_id, vstring **out, vdynamic **exception ) {
 	vdynamic *result = NULL;
 	hl_runtime_status status;
 	if( out == NULL ) return HL_RUNTIME_BAD_ARGUMENT;
-	status = call_checked(runtime,stable_id,0,HBYTES,NULL,&result,exception);
-	if( status == HL_RUNTIME_OK )
-		*out = result == NULL ? NULL : hl_is_string_type(result->t) ? (vbyte*)((vstring*)result)->bytes : result->v.bytes;
+	status = call_checked(runtime,stable_id,0,RESULT_STRING,NULL,&result,exception);
+	if( status == HL_RUNTIME_OK ) *out = (vstring*)result;
 	return status;
 }
 
@@ -405,17 +408,9 @@ hl_runtime_status hl_runtime_module_call_abstract( hl_runtime_module *runtime, i
 	return status;
 }
 
-hl_runtime_status hl_runtime_module_call_bytes1( hl_runtime_module *runtime, int stable_id, vbyte *argument, vdynamic **exception ) {
-	vdynamic *args[1];
+hl_runtime_status hl_runtime_module_call_string1( hl_runtime_module *runtime, int stable_id, vstring *argument, vdynamic **exception ) {
+	vdynamic *args[1] = { (vdynamic*)argument };
 	if( runtime == NULL ) return HL_RUNTIME_BAD_ARGUMENT;
-	if( argument == NULL )
-		args[0] = NULL;
-	else if( hl_string_type != NULL )
-		args[0] = (vdynamic*)hl_alloc_string((uchar*)argument,(int)ustrlen((uchar*)argument));
-	else {
-		args[0] = hl_alloc_dynamic(&hlt_bytes);
-		args[0]->v.bytes = argument;
-	}
 	return call_checked(runtime,stable_id,1,HVOID,args,NULL,exception);
 }
 
