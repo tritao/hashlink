@@ -19,6 +19,25 @@
  * in the stages. A line describes the incremental collector's cycles in no way: they do not come through gc_major.
  */
 
+#ifndef HL_WIN
+#	include <unistd.h>
+#endif
+
+/* The atomics the measurements and cards use: GCC's builtins, or the MSVC intrinsics gc.c's own use. */
+#if defined(__GNUC__)
+#	define gc_measure_add(p,v)		__atomic_add_fetch(p,v,__ATOMIC_RELAXED)
+#	define gc_measure_take(p)		__atomic_exchange_n(p,0,__ATOMIC_RELAXED)
+#	define gc_measure_set(p,v)		__atomic_store_n(p,v,__ATOMIC_RELAXED)
+#	define gc_measure_or(p,v)		__atomic_fetch_or(p,v,__ATOMIC_RELAXED)
+#	define gc_measure_load(p)		__atomic_load_n(p,__ATOMIC_ACQUIRE)
+#else
+#	define gc_measure_add(p,v)		InterlockedExchangeAdd64((volatile LONG64*)(p),(LONG64)(v))
+#	define gc_measure_take(p)		InterlockedExchange64((volatile LONG64*)(p),0)
+#	define gc_measure_set(p,v)		InterlockedExchange((volatile LONG*)(p),(LONG)(v))
+#	define gc_measure_or(p,v)		InterlockedOr8((volatile char*)(p),(char)(v))
+#	define gc_measure_load(p)		(*(void * volatile *)(p))
+#endif
+
 #define GC_MEASURE_STACK		1
 #define GC_MEASURE_PINNED		2
 #define GC_MEASURE_ROOT			4
@@ -81,7 +100,7 @@ static void gc_measure_init( void ) {
 	if( gc_measure_level >= 2 ) {
 		if( gc_incremental_enabled ) hl_fatal("HL_GC_MEASURE=2 counts stores through the write barrier, which HL_GC_INCREMENTAL owns");
 #		ifdef GC_INCREMENTAL_SOFTWARE
-		__atomic_store_n(&hl_gc_write_barrier_active,1,__ATOMIC_RELAXED);
+		gc_measure_set(&hl_gc_write_barrier_active,1);
 #		else
 		gc_measure_level = 1;
 #		endif
@@ -109,15 +128,15 @@ static int gc_measure_block_size( gc_pheader *ph, int bid ) {
  * world stopped; the counters are approximate where threads race on a variable block's size. */
 static void gc_measure_store( void *address, size_t bytes ) {
 	if( bytes <= sizeof(void*) )
-		__atomic_add_fetch(&gc_measure_stores.single,1,__ATOMIC_RELAXED);
+		gc_measure_add(&gc_measure_stores.single,1);
 	else {
-		__atomic_add_fetch(&gc_measure_stores.range,1,__ATOMIC_RELAXED);
-		__atomic_add_fetch(&gc_measure_stores.range_bytes,(int64)bytes,__ATOMIC_RELAXED);
+		gc_measure_add(&gc_measure_stores.range,1);
+		gc_measure_add(&gc_measure_stores.range_bytes,(int64)bytes);
 	}
-	gc_pheader **level = __atomic_load_n(&GC_GET_LEVEL1(address),__ATOMIC_ACQUIRE);
-	gc_pheader *ph = __atomic_load_n(&level[(gc_hash(address)>>GC_MASK_BITS)&GC_LEVEL1_MASK],__ATOMIC_ACQUIRE);
+	gc_pheader **level = gc_measure_load(&GC_GET_LEVEL1(address));
+	gc_pheader *ph = gc_measure_load(&level[(gc_hash(address)>>GC_MASK_BITS)&GC_LEVEL1_MASK]);
 	if( !ph || !INPAGE(address,ph) || !MEM_HAS_PTR(ph->page_kind) ) {
-		__atomic_add_fetch(&gc_measure_stores.outside,1,__ATOMIC_RELAXED);
+		gc_measure_add(&gc_measure_stores.outside,1);
 		return;
 	}
 	gc_measure_page *m = (gc_measure_page*)ph->measure;
@@ -129,18 +148,18 @@ static void gc_measure_store( void *address, size_t bytes ) {
 		if( p->sizes )
 			while( bid > p->first_block && p->sizes[bid] == 0 ) bid--;
 		old = m->prev && bid < m->prev_blocks && (m->prev[bid>>3] & (1<<(bid&7))) != 0;
-		if( !m->dirty_any ) __atomic_store_n(&m->dirty_any,1,__ATOMIC_RELAXED);
-		if( old && !m->dirty_old ) __atomic_store_n(&m->dirty_old,1,__ATOMIC_RELAXED);
+		if( !m->dirty_any ) gc_measure_set(&m->dirty_any,1);
+		if( old && !m->dirty_old ) gc_measure_set(&m->dirty_old,1);
 		int64 last = (int64)offset + (int64)bytes - 1;
 		if( last >= ph->page_size ) last = ph->page_size - 1;
 		for(int card = offset >> GC_MEASURE_CARD_BITS; card <= (int)(last >> GC_MEASURE_CARD_BITS); card++) {
 			if( (card >> 3) >= m->cards_bytes ) break;
 			unsigned char bit = (unsigned char)(1<<(card&7));
-			if( (m->cards_any[card>>3] & bit) == 0 ) __atomic_fetch_or(&m->cards_any[card>>3],bit,__ATOMIC_RELAXED);
-			if( old && (m->cards[card>>3] & bit) == 0 ) __atomic_fetch_or(&m->cards[card>>3],bit,__ATOMIC_RELAXED);
+			if( (m->cards_any[card>>3] & bit) == 0 ) gc_measure_or(&m->cards_any[card>>3],bit);
+			if( old && (m->cards[card>>3] & bit) == 0 ) gc_measure_or(&m->cards[card>>3],bit);
 		}
 	}
-	__atomic_add_fetch(old ? &gc_measure_stores.old_target : &gc_measure_stores.young_target,1,__ATOMIC_RELAXED);
+	gc_measure_add(old ? &gc_measure_stores.old_target : &gc_measure_stores.young_target,1);
 }
 #endif
 
@@ -427,12 +446,12 @@ static void gc_measure_report( void ) {
 	gc_measure_list(f,"hist_bytes",t->hist_bytes,11);
 	if( gc_measure_level >= 2 ) {
 		fprintf(f,",stores_single=%lld,stores_range=%lld,stores_range_bytes=%lld,stores_outside=%lld,stores_old=%lld,stores_young=%lld",
-			(long long)__atomic_exchange_n(&gc_measure_stores.single,0,__ATOMIC_RELAXED),
-			(long long)__atomic_exchange_n(&gc_measure_stores.range,0,__ATOMIC_RELAXED),
-			(long long)__atomic_exchange_n(&gc_measure_stores.range_bytes,0,__ATOMIC_RELAXED),
-			(long long)__atomic_exchange_n(&gc_measure_stores.outside,0,__ATOMIC_RELAXED),
-			(long long)__atomic_exchange_n(&gc_measure_stores.old_target,0,__ATOMIC_RELAXED),
-			(long long)__atomic_exchange_n(&gc_measure_stores.young_target,0,__ATOMIC_RELAXED));
+			(long long)gc_measure_take(&gc_measure_stores.single),
+			(long long)gc_measure_take(&gc_measure_stores.range),
+			(long long)gc_measure_take(&gc_measure_stores.range_bytes),
+			(long long)gc_measure_take(&gc_measure_stores.outside),
+			(long long)gc_measure_take(&gc_measure_stores.old_target),
+			(long long)gc_measure_take(&gc_measure_stores.young_target));
 		fprintf(f,",dirty_any_pages=%lld,dirty_old_pages=%lld,dirty_cards=%lld,rescan_any_bytes=%lld,rescan_old_bytes=%lld,rescan_card_bytes=%lld,dirty_cards_any=%lld,rescan_card_any_bytes=%lld",
 			(long long)t->dirty_any_pages,(long long)t->dirty_old_pages,(long long)t->dirty_cards,
 			(long long)t->rescan_any_bytes,(long long)t->rescan_old_bytes,(long long)t->rescan_card_bytes,

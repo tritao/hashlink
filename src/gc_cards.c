@@ -113,8 +113,8 @@ static void gc_cards_free_page( gc_pheader *ph ) {
  * it lives through: before that it holds no old block, and a store into a young block needs no card. */
 static void gc_cards_record( void *address, size_t bytes ) {
 #	if defined(__GNUC__)
-	gc_pheader **level = __atomic_load_n(&GC_GET_LEVEL1(address),__ATOMIC_ACQUIRE);
-	gc_pheader *ph = __atomic_load_n(&level[(gc_hash(address)>>GC_MASK_BITS)&GC_LEVEL1_MASK],__ATOMIC_ACQUIRE);
+	gc_pheader **level = gc_measure_load(&GC_GET_LEVEL1(address));
+	gc_pheader *ph = gc_measure_load(&level[(gc_hash(address)>>GC_MASK_BITS)&GC_LEVEL1_MASK]);
 #	else
 	gc_pheader *ph = GC_GET_PAGE(address);
 #	endif
