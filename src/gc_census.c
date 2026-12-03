@@ -4,6 +4,8 @@
 	hl_gc_census(label) collects and prints to stderr, one `census <label> ...` line per entry:
 	- per size class: pages, bytes mapped, bytes resident (Linux and macOS), bytes live, bytes in pages with nothing live;
 	- live bytes by type;
+	- what a mark reads, by type (`scan`): the bytes of the words it reads in the blocks it scans, with the scanned and
+	  unscanned totals before the lists;
 	- live bytes by nearest owner: arrays, maps, strings, closures and untyped blocks are charged to the closest block on
 	  their path from the roots that is none of these (an `IrBlock`'s instruction array is charged to the `IrBlock`);
 	- live bytes by root path: the first owners on a breadth-first path from the roots, with the fields that lead to them,
@@ -262,8 +264,8 @@ static void gc_census_walk( const char *label ) {
 	cs_prefix_hcap = cs_prefix_cap * 2 + 1;
 	cs_prefix_hash = (int*)malloc(cs_prefix_hcap * sizeof(int));
 	int ecap = 1 << 16;
-	cs_entry *byType = (cs_entry*)calloc(ecap,sizeof(cs_entry)), *byOwner = (cs_entry*)calloc(ecap,sizeof(cs_entry)), *unreached = (cs_entry*)calloc(ecap,sizeof(cs_entry));
-	if( !cs_tab || !cs_queue || !cs_prefixes || !cs_prefix_hash || !byType || !byOwner || !unreached ) {
+	cs_entry *byType = (cs_entry*)calloc(ecap,sizeof(cs_entry)), *byOwner = (cs_entry*)calloc(ecap,sizeof(cs_entry)), *unreached = (cs_entry*)calloc(ecap,sizeof(cs_entry)), *byScan = (cs_entry*)calloc(ecap,sizeof(cs_entry));
+	if( !cs_tab || !cs_queue || !cs_prefixes || !cs_prefix_hash || !byType || !byOwner || !unreached || !byScan ) {
 		fprintf(stderr,"census %s: out of memory for the walk\n",label);
 		goto done;
 	}
@@ -286,7 +288,7 @@ static void gc_census_walk( const char *label ) {
 				for(int i=0;i<l->count;i++) if( l->values[i] ) cs_visit(l->values[i],NULL,0,true,rootStack);
 		}
 	}
-	int64 walked = 0;
+	int64 walked = 0, scannedBlocks = 0, scannedWords = 0;
 	for(int64 q=0;q<cs_qlen;q++) {
 		void **block = (void**)cs_queue[q];
 		gc_pheader *page = GC_GET_PAGE(block);
@@ -312,10 +314,15 @@ static void gc_census_walk( const char *label ) {
 			}
 		}
 		int start = (int)(base - block);
+		int64 read = 0;
 		for(int w=0;pos<nwords;w++,pos++) {
 			if( mark_bits && (mark_bits[pos >> 5] & (1 << (pos&31))) == 0 ) continue;
+			read++;
 			if( base[w] ) cs_visit(base[w],&here,(start + w) * HL_WSIZE,false,0);
 		}
+		scannedBlocks++;
+		scannedWords += read;
+		cs_add(byScan,ecap,gc_block_type_key(page,block),read * HL_WSIZE);
 	}
 	int64 unreachedBytes = 0;
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++)
@@ -332,11 +339,15 @@ static void gc_census_walk( const char *label ) {
 			}
 		}
 	fprintf(stderr,"census %s walked %lld blocks %.1f MB, unreached %.1f MB\n",label,(long long)cs_qlen,walked/1048576.0,unreachedBytes/1048576.0);
+	// What a mark of this heap reads: the blocks it scans and the words it reads in them, by type (`scan`).
+	fprintf(stderr,"census %s scanned %lld blocks, words read %.1f MB; not scanned %lld blocks %.1f MB\n",label,(long long)scannedBlocks,
+		scannedWords * HL_WSIZE / 1048576.0,(long long)(cs_qlen - scannedBlocks),(walked - scannedWords * HL_WSIZE) / 1048576.0);
 	int top = 60;
 	const char *topEnv = getenv("HL_GC_CENSUS_TOP");
 	if( topEnv ) top = atoi(topEnv);
 	cs_print(label,"type",byType,ecap,top);
 	cs_print(label,"owner",byOwner,ecap,top);
+	cs_print(label,"scan",byScan,ecap,top);
 	if( unreachedBytes ) cs_print(label,"unreached",unreached,ecap,top < 20 ? top : 20);
 	// Each path's bytes with its longer paths', deepest first: a path's id is always above its parent's.
 	int64 *incl = (int64*)calloc(cs_nprefix,sizeof(int64));
@@ -362,7 +373,7 @@ static void gc_census_walk( const char *label ) {
 	}
 	free(incl); free(paths);
 done:
-	free(byType); free(byOwner); free(unreached); free(cs_tab); free(cs_queue); free(cs_prefixes); free(cs_prefix_hash);
+	free(byType); free(byOwner); free(unreached); free(byScan); free(cs_tab); free(cs_queue); free(cs_prefixes); free(cs_prefix_hash);
 	cs_tab = NULL; cs_queue = NULL; cs_prefixes = NULL; cs_prefix_hash = NULL;
 }
 
