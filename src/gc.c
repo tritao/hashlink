@@ -21,6 +21,9 @@
  */
 #include "hl.h"
 #include "hlprof.h"
+#if defined(__GLIBC__)
+#	include <malloc.h>
+#endif
 HL_API double hl_sys_time( void );
 #ifdef HL_WIN
 #	undef _GUID
@@ -265,6 +268,7 @@ static hl_semaphore *gc_sweeper_ready = NULL;
 // Set by hl_gc_major: a collection asked for explicitly gives the empty pages back before it returns.
 static bool gc_sweep_in_pause = false;
 static void gc_release_page_memory( gc_pheader *ph );
+static void gc_return_malloc_memory( void );
 static int64 gc_total_allocated_bytes( void );
 static void gc_page_attach( gc_pheader *ph );
 static void gc_page_detach( gc_pheader *ph );
@@ -2053,6 +2057,8 @@ HL_API void hl_gc_major() {
 	if( !gc_arena_copies ) gc_major();
 	gc_sweep_in_pause = false;
 	gc_global_lock(false);
+	// the pause gave the empty pages back already; malloc's free memory goes back off this thread when there is one
+	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
 }
 
 HL_API void hl_gc_owner_register( void *owner ) {
@@ -2422,6 +2428,17 @@ static void gc_check_mark() {
 	}
 }
 
+/*
+	Blocks the collector frees can leave free memory inside malloc's heap, such as native buffers released by finalizers
+	or data that moved into collector pages. glibc keeps that memory resident until asked; after the empty pages go back,
+	the same goes for malloc's. It runs outside the pause and outside the collector's lock.
+*/
+static void gc_return_malloc_memory( void ) {
+#if defined(__GLIBC__)
+	malloc_trim(0);
+#endif
+}
+
 /* Gives the empty pages' memory back after the pause, a slice at a time under the global lock: freeing memory costs the
  * system time in proportion to it, which the pause would otherwise pay. Allocation flushes a page before using it, and
  * the deferred sweep looks only at pages still to flush, so it never takes a page from under the allocator. Not a
@@ -2436,6 +2453,7 @@ static void gc_sweeper_main( void *param ) {
 			done = gc_empty_sweep_slice(hl_sys_time() + 0.0002,true);
 			hl_mutex_release(gc_threads.global_lock);
 		}
+		gc_return_malloc_memory();
 	}
 }
 
