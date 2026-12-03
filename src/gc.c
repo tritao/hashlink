@@ -322,6 +322,27 @@ typedef struct {
 } gc_tlab_stash;
 #	define GC_TLAB_STASHES(th)	((gc_tlab_stash**)((gc_tlab_slot*)(th)->gc_tlab + GC_TLAB_ALL_SLOTS))
 static int gc_tlab_epoch = 0;
+
+// The blocks thread `t` has reserved in its buffers and not handed out yet. A refill counts a whole run as allocated, so
+// the totals subtract these to count only what was handed out.
+static void gc_tlab_unused( hl_thread_info *t, int64 *bytes, int64 *count ) {
+	*bytes = 0;
+	*count = 0;
+	if( t == NULL || t->gc_tlab == NULL ) return;
+	gc_tlab_slot *slots = (gc_tlab_slot*)t->gc_tlab;
+	gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
+	int i, j;
+	for(i=0;i<GC_TLAB_ALL_SLOTS;i++) {
+		int block = GC_SIZES[(i % GC_TLAB_SLOTS) >> PAGE_KIND_BITS];
+		int64 left = (int64)(slots[i].end - slots[i].cur);
+		gc_tlab_stash *stash = stashes[i];
+		if( stash && stash->epoch == gc_tlab_epoch )
+			for(j=stash->next;j<stash->count;j++)
+				left += (int64)(stash->end[j] - stash->start[j]);
+		*bytes += left;
+		*count += left / block;
+	}
+}
 #endif
 
 // Publishes this thread's earlier writes before the collector can see it blocked (the collector then clears the
@@ -427,6 +448,10 @@ static struct {
 	double max_mark_ms;
 	int mark_count;
 	int alloc_time; // only measured if gc_profile active
+	// Blocks counted as allocated when a thread reserved them in a buffer, and dropped by a collection before it handed
+	// them out: the reported totals leave them out.
+	int64 discarded_bytes;
+	int64 discarded_count;
 } gc_stats = {0};
 
 static int64 gc_total_allocated_bytes( void ) {
@@ -794,6 +819,10 @@ static void gc_stop_world( bool b ) {
 		// buffers must be empty before that, or they would hand out blocks the free lists have again.
 		for(i=0;i<gc_threads.count;i++) {
 			hl_thread_info *t = gc_threads.threads[i];
+			int64 unused_bytes, unused_count;
+			gc_tlab_unused(t,&unused_bytes,&unused_count);
+			gc_stats.discarded_bytes += unused_bytes;
+			gc_stats.discarded_count += unused_count;
 			if( t->gc_tlab ) memset(t->gc_tlab,0,GC_TLAB_ALL_SLOTS*sizeof(gc_tlab_slot));
 		}
 		gc_tlab_epoch++; // and every stash with them
@@ -3093,9 +3122,15 @@ HL_PRIM double hl_gc_mark_micros() {
 	return gc_stats.mark_duration_ms * 1000.0;
 }
 
+// The allocated totals count what was handed out: exact for the calling thread's allocations, while another thread's
+// current buffers count as allocated until it hands them out or a collection drops them.
 HL_API void hl_gc_profile_stats( unsigned long long *allocated, unsigned long long *allocations, unsigned long long *heap, unsigned long long *collections, unsigned long long *mark_micros ) {
-	*allocated = (unsigned long long)gc_stats.total_allocated;
-	*allocations = (unsigned long long)gc_stats.allocation_count;
+	int64 unused_bytes = 0, unused_count = 0;
+#	ifdef GC_TLAB
+	gc_tlab_unused(hl_get_thread(),&unused_bytes,&unused_count);
+#	endif
+	*allocated = (unsigned long long)(gc_stats.total_allocated - gc_stats.discarded_bytes - unused_bytes);
+	*allocations = (unsigned long long)(gc_stats.allocation_count - gc_stats.discarded_count - unused_count);
 	*heap = (unsigned long long)gc_stats.pages_total_memory;
 	*collections = (unsigned long long)gc_stats.mark_count;
 	*mark_micros = (unsigned long long)(gc_stats.mark_duration_ms * 1000.0);
