@@ -46,6 +46,12 @@
 #define HL_JIT_ENTRY_PAD 4
 #endif
 
+/*
+	The first character of a native's library when the native is a plain C function: the loader resolves its own symbol in the
+	library, not an hlp_ registration, and calls it with the type the bytecode gives it.
+*/
+#define HL_PLAIN_C_LIBRARY '!'
+
 typedef struct {
 	const char *lib;
 	const char *name;

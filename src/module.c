@@ -51,7 +51,7 @@ static void *hl_dlopen( const char *name, int flags ) {
 		SetLastError(error);
 		return NULL;
 	}
-	module = LoadLibraryW(wide);
+	module = LoadLibraryExW(wide,NULL,(DWORD)flags);
 	if( module == NULL ) {
 		error = GetLastError();
 		free(wide);
@@ -980,6 +980,54 @@ static void *resolve_library( const char *lib, bool is_opt ) {
 	return h;
 }
 
+/*
+	The library of a plain C function (HL_PLAIN_C_LIBRARY), by the platform's name for a shared library: a name with no path
+	or extension is lib<name>.so, lib<name>.dylib or <name>.dll, anything else a path. A library given by an absolute path on
+	Windows loads the libraries it depends on from its own directory, as a native package places them beside it.
+
+	A library or function that does not load fails the first call to it, not the start: a program may carry C functions of a
+	library it never calls where that library is missing. The first failure is what such a call reports.
+*/
+static char c_load_failure[512];
+
+static void unloaded_c_function() {
+	hl_error("%s",hl_to_utf16(c_load_failure));
+}
+
+static void record_c_load_failure( const char *format, const char *a, const char *b ) {
+	if( c_load_failure[0] == 0 ) snprintf(c_load_failure,sizeof(c_load_failure),format,a,b);
+}
+
+static void *resolve_c_library( const char *lib ) {
+	char tmp[256];
+	void *h;
+	if( strchr(lib,'/') || strchr(lib,'\\') || strchr(lib,'.') ) {
+		if( strlen(lib) >= sizeof(tmp) ) hl_fatal1("Library path too long: %s",lib);
+		strcpy(tmp,lib);
+	} else {
+#	if defined(HL_WIN)
+		const char *prefix = "", *suffix = ".dll";
+#	elif defined(HL_MAC)
+		const char *prefix = "lib", *suffix = ".dylib";
+#	else
+		const char *prefix = "lib", *suffix = ".so";
+#	endif
+		if( strlen(prefix) + strlen(lib) + strlen(suffix) >= sizeof(tmp) ) hl_fatal1("Library name too long: %s",lib);
+		strcpy(tmp,prefix);
+		strcat(tmp,lib);
+		strcat(tmp,suffix);
+	}
+#	ifdef HL_WIN
+	bool absolute = (tmp[0] != 0 && tmp[1] == ':') || (tmp[0] == '\\' && tmp[1] == '\\');
+	h = hl_dlopen(tmp,absolute ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
+#	else
+	h = dlopen(tmp,RTLD_NOW | RTLD_LOCAL);
+#	endif
+	if( h == NULL )
+		record_c_load_failure("Failed to load library %s (%s)",tmp,dlerror());
+	return h;
+}
+
 static void disabled_primitive() {
 	hl_error("This library primitive has been disabled");
 }
@@ -1180,12 +1228,23 @@ static void hl_module_init_natives( hl_module *m ) {
 		hl_native *n = m->code->natives + i;
 		const char *lib = n->lib;
 		bool is_opt = *lib == '?';
+		// A plain C function (HL_PLAIN_C_LIBRARY): its own symbol, typed by the bytecode's signature, with no hlp_ registration.
+		bool is_c = *lib == HL_PLAIN_C_LIBRARY;
 		char *p = tmp;
 		void *f;
-		if( is_opt ) lib++;
+		if( is_opt || is_c ) lib++;
 		if( curlib != lib ) {
 			curlib = lib;
-			libHandler = resolve_library(lib, is_opt);
+			libHandler = is_c ? resolve_c_library(lib) : resolve_library(lib, is_opt);
+		}
+		if( is_c ) {
+			f = libHandler == NULL ? NULL : dlsym(libHandler,n->name);
+			if( f == NULL ) {
+				if( libHandler != NULL ) record_c_load_failure("Failed to load function %s@%s",lib,n->name);
+				f = unloaded_c_function;
+			}
+			m->functions_ptrs[n->findex] = f;
+			continue;
 		}
 		if( libHandler == DISABLED_LIB_PTR ) {
 			m->functions_ptrs[n->findex] = disabled_primitive;
