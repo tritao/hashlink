@@ -756,7 +756,7 @@ static void *gc_arena_copy_block( void *value, gc_slot_kind kind ) {
 	case MEM_KIND_DYNAMIC:
 		if( start != value ) return value; // a typed block is pointed to by its start
 		if( kind.kind == GC_SLOT_STORAGE ) {
-			if( t != &hlt_array ) return value;
+			if( t != &hlt_array_storage ) return value;
 			break;
 		}
 		if( kind.kind != GC_SLOT_VALUE || !t || !gc_plausible_type(t) ) return value;

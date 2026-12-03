@@ -1162,9 +1162,9 @@ static bool patch_holder_path( hl_module *m, hl_patch *patch, void *value, char 
 		return true;
 	}
 	case HARRAY: {
-		// A native array keeps its elements in a storage block of its own, which starts with the array type too: the array's
-		// path is its storage's, and an element's index counts from after the storage's type word.
-		if( *(hl_type**)value == &hlt_array && offset == (int)offsetof(varray,data) ) {
+		// A native array keeps its elements in a storage block of its own (hlt_array_storage), which starts with a type word:
+		// the storage's path is its header's, and an element's index counts from after the storage's type word.
+		if( t == &hlt_array && offset == (int)offsetof(varray,data) ) {
 			if( depth > 0 && patch_holder_path(m,patch,block,out,size,depth - 1) ) return true;
 			snprintf(out,size,"an array");
 			return true;

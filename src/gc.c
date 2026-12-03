@@ -3234,6 +3234,7 @@ HL_API void hl_gc_dump_memory( const char *filename ) {
 	fdump_t(hlt_f64);
 	fdump_t(hlt_dyn);
 	fdump_t(hlt_array);
+	fdump_t(hlt_array_storage);
 	fdump_t(hlt_bytes);
 	fdump_t(hlt_dynobj);
 	fdump_t(hlt_bool);

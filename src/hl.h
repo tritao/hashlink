@@ -628,6 +628,8 @@ HL_API hl_type hlt_f64;
 HL_API hl_type hlt_f32;
 HL_API hl_type hlt_dyn;
 HL_API hl_type hlt_array;
+// The type word of an array's storage block (hl_alloc_array), which code never reads: hlt_array is the header's.
+HL_API hl_type hlt_array_storage;
 HL_API hl_type hlt_bytes;
 HL_API hl_type hlt_dynobj;
 HL_API hl_type hlt_bool;

@@ -22,7 +22,11 @@
 #include <hl.h>
 #include "hlsystem.h"
 
-HL_PRIM hl_type hlt_array = { HARRAY };
+/* An array's header is read precisely: of its words, only `data` points to a block of the collector's (`at` is a type,
+ * `size` and `capacity` are numbers). Its storage is typed hlt_array_storage, whose words are all read. */
+static unsigned int hl_array_header_mark_bits[1] = { 1u << (offsetof(varray,data) / sizeof(void*)) };
+HL_PRIM hl_type hlt_array = { HARRAY, { NULL }, NULL, hl_array_header_mark_bits };
+HL_PRIM hl_type hlt_array_storage = { HARRAY };
 HL_PRIM hl_type hlt_bytes = { HBYTES };
 HL_PRIM hl_type *hl_string_type = NULL;
 
