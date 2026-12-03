@@ -357,6 +357,8 @@ void hl_jit_patch_method( void *old_fun, void **new_fun_table );
 bool hl_jit_patch_entry_jump( void *entry, void *stub );
 /* Bytes of patchable nop that start every function of the module being compiled (0 when calls go through the table). */
 int hl_jit_entry_pad( hl_module *m );
+/** Where a jump table entry to register-pass instruction `target` lands: past the edge blocks that hold only a jump. */
+int hl_jit_jump_destination( jit_ctx *jit, int target );
 
 static ereg _reg_chk( ereg r, rkind k, ereg ret ) {
 	if( REG_KIND(r) != k ) jit_assert();

@@ -1574,7 +1574,7 @@ static void emit_jump_table( code_ctx *ctx, einstr *e ) {
 	ereg *args = hl_emit_get_args(ctx->jit->emit, e);
 	for( int k = 0; k < n; k++ ) {
 		int_arr_add_impl(&ctx->jit->galloc, &ctx->const_addr, start + k * 8);
-		int_arr_add_impl(&ctx->jit->galloc, &ctx->const_addr, ctx->cur_op + (int)args[k] + 1);
+		int_arr_add_impl(&ctx->jit->galloc, &ctx->const_addr, hl_jit_jump_destination(ctx->jit, ctx->cur_op + (int)args[k] + 1));
 	}
 }
 

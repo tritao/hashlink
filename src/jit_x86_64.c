@@ -1841,7 +1841,7 @@ void hl_codegen_function( jit_ctx *jit ) {
 				ereg *args = hl_emit_get_args(jit->emit,e);
 				for(int k=0;k<e->nargs;k++) {
 					int_arr_add_impl(&jit->galloc,&ctx->const_addr,start + k * HL_WSIZE);
-					int_arr_add_impl(&jit->galloc,&ctx->const_addr,ctx->cur_op + (int)args[k] + 1);
+					int_arr_add_impl(&jit->galloc,&ctx->const_addr,hl_jit_jump_destination(jit,ctx->cur_op + (int)args[k] + 1));
 				}
 			}
 			break;

@@ -1110,7 +1110,9 @@ static void regs_emit_instrs( regs_ctx *ctx ) {
 		case JUMP_TABLE:
 			{
 				bool noret = e.op == JCOND && e.mode == M_NORET;
-				if( !noret ) flush_phis(ctx,cur_block, e.op == JCOND ? PHI_COND: PHI_JUMP);
+				// The emitter reaches a table's targets through edge blocks of their own, which carry the moves.
+				if( e.op == JUMP_TABLE && cur_block && int_arr_count(ctx->blocks_phis[cur_block - jit->blocks]) ) jit_assert();
+				if( !noret && e.op != JUMP_TABLE ) flush_phis(ctx,cur_block, e.op == JCOND ? PHI_COND: PHI_JUMP);
 				if( e.op == JUMP_TABLE ) {
 					// copy args (remap later)
 					hl_emit_store_table(jit->emit,&e,hl_emit_get_args(jit->emit,&e),e.nargs);

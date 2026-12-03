@@ -95,6 +95,13 @@ int hl_jit_entry_pad( hl_module *m ) {
 #endif
 }
 
+int hl_jit_jump_destination( jit_ctx *jit, int target ) {
+	// A chain of jumps is as long as the edge blocks in it; the bound keeps a jump to itself from looping.
+	for(int hops=0;hops<8 && target < jit->reg_instr_count && jit->reg_instrs[target].op == JUMP;hops++)
+		target += jit->reg_instrs[target].size_offs + 1;
+	return target;
+}
+
 void hl_jit_define_function( jit_ctx *ctx, int start, int size ) {
 #ifdef WIN64_UNWIND_TABLES
 	int fid = ctx->fdef_index++;

@@ -2770,18 +2770,31 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			emit_cmp(ctx,v,LOAD_CONST(count,&hlt_i32),OJUGte);
 			add_jump_target(ctx, 0);
 			int jdefault = emit_jump(ctx, true);
+			emit_block *table_block = ctx->current_block;
 			int pos = ctx->emit_pos;
 			einstr *e = emit_instr(ctx, JUMP_TABLE);
 			e->a = v;
 			patch_instr_mode(ctx, M_NORET);
-			hl_emit_store_table(ctx,e,(ereg*)o->extra,count);
-			register_jump(ctx, pos, 0);
+			/* Each target is reached through an edge block of its own that only jumps to it. The moves into a target's phis
+			   then run on the edge to that target alone: placed before the table, they would also run on the way to the
+			   others, where the registers they write may hold live values. Codegen sends an entry whose edge block needs
+			   no moves straight to the target (hl_jit_jump_destination). */
+			ereg *entries = (ereg*)hl_malloc(&ctx->jit->falloc, sizeof(ereg) * count);
 			for(int k=0;k<count;k++) {
 				int offs = o->extra[k];
-				if( offs < 0 ) jit_assert();
-				if( offs == 0 ) continue;
-				add_jump_target(ctx, offs);
+				int same = 0;
+				while( same < k && o->extra[same] != offs ) same++;
+				if( same < k ) {
+					entries[k] = entries[same];
+					continue;
+				}
+				if( !split_block(ctx) ) jit_assert();
+				block_add_pred(ctx, ctx->current_block, table_block);
+				entries[k] = ctx->current_block->start_pos - (pos + 1);
+				register_block_jump(ctx, offs, false);
+				if( offs == 0 ) add_jump_target(ctx, 0);
 			}
+			hl_emit_store_table(ctx,ctx->instrs + pos,entries,count);
 			patch_jump(ctx, jdefault);
 		}
 		break;
