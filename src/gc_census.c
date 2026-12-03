@@ -7,7 +7,9 @@
 	- live bytes by nearest owner: arrays, maps, strings, closures and untyped blocks are charged to the closest block on
 	  their path from the roots that is none of these (an `IrBlock`'s instruction array is charged to the `IrBlock`);
 	- live bytes by root path: the first owners on a breadth-first path from the roots, with the fields that lead to them,
-	  to a depth of CENSUS_DEPTH (`stack > Compiler.state > SessionState.modules > ModuleState`).
+	  to a depth of HL_GC_CENSUS_DEPTH (4 unless set, at most 16: `stack > Compiler.state > SessionState.modules >
+	  ModuleState`), each path that holds at least HL_GC_CENSUS_PATH_MIN bytes (1 MB unless set; 0 lists them all). A
+	  deep, complete listing names what keeps a single object alive: grep the paths that end at its type.
 
 	HL_GC_CENSUS_AT=N runs the same census inside the Nth collection, right after its mark (0: every collection), so it
 	shows what that collection keeps without adding one. HL_GC_CENSUS_NOGC makes hl_gc_census print, without collecting,
@@ -23,7 +25,9 @@
 #	define CENSUS_MINCORE
 #endif
 
-#define CENSUS_DEPTH 4
+#define CENSUS_MAX_DEPTH 16
+// HL_GC_CENSUS_DEPTH, read when a census starts.
+static int cs_depth = 4;
 // The owner of a container no owner holds: a root, or another such container.
 #define CS_ROOT_OWNER ((void*)(int_val)8)
 
@@ -117,7 +121,7 @@ static void cs_visit( void *p, cs_slot *from, int off, bool interior, int root )
 		s->owner = key;
 		s->owner_off = -1;
 		int depth = cs_prefixes[fromPrefix].depth;
-		s->prefix = depth < CENSUS_DEPTH ? cs_intern(fromPrefix,fromOwnerOff,key,fromOwner,depth + 1) : fromPrefix;
+		s->prefix = depth < cs_depth ? cs_intern(fromPrefix,fromOwnerOff,key,fromOwner,depth + 1) : fromPrefix;
 	}
 	if( cs_qlen == cs_qcap ) { cs_qcap *= 2; cs_queue = (void**)realloc(cs_queue,cs_qcap*sizeof(void*)); }
 	cs_queue[cs_qlen++] = p;
@@ -146,8 +150,8 @@ static void cs_field( void *key, int off, char *out, int size ) {
 }
 
 static void cs_prefix_name( int id, char *out, int size ) {
-	int chain[CENSUS_DEPTH+2]; int n = 0;
-	while( id >= 0 && n < CENSUS_DEPTH+2 ) { chain[n++] = id; id = cs_prefixes[id].parent; }
+	int chain[CENSUS_MAX_DEPTH+2]; int n = 0;
+	while( id >= 0 && n < CENSUS_MAX_DEPTH+2 ) { chain[n++] = id; id = cs_prefixes[id].parent; }
 	int len = 0;
 	char name[200], field[100];
 	for(int i=n-1;i>=0 && len < size - 320;i--) {
@@ -212,6 +216,10 @@ static void cs_rss( int64 *rss, int64 *hwm ) {
 
 // With the marks of the last collection in place and the global lock held.
 static void gc_census_walk( const char *label ) {
+	const char *depthEnv = getenv("HL_GC_CENSUS_DEPTH");
+	cs_depth = depthEnv && *depthEnv ? atoi(depthEnv) : 4;
+	if( cs_depth < 1 ) cs_depth = 1;
+	if( cs_depth > CENSUS_MAX_DEPTH ) cs_depth = CENSUS_MAX_DEPTH;
 	int64 rss, hwm;
 	cs_rss(&rss,&hwm);
 	fprintf(stderr,"census %s rss %.1f MB hwm %.1f MB\n",label,rss/1048576.0,hwm/1048576.0);
@@ -338,13 +346,15 @@ static void gc_census_walk( const char *label ) {
 			incl[i] += cs_prefixes[i].bytes;
 			if( cs_prefixes[i].parent >= 0 ) incl[cs_prefixes[i].parent] += incl[i];
 		}
-		char path[1600], title[16];
-		for(int d=1;d<=CENSUS_DEPTH;d++) {
+		const char *minEnv = getenv("HL_GC_CENSUS_PATH_MIN");
+		int64 pathMin = minEnv && *minEnv ? atoll(minEnv) : (1 << 20);
+		char path[4096], title[16];
+		for(int d=1;d<=cs_depth;d++) {
 			int n = 0;
 			for(int i=0;i<cs_nprefix;i++) if( cs_prefixes[i].depth == d ) { paths[n].key = (void*)(int_val)i; paths[n].bytes = incl[i]; paths[n].count = cs_prefixes[i].count; n++; }
 			qsort(paths,n,sizeof(cs_entry),cs_entry_cmp);
 			snprintf(title,sizeof(title),"path%d",d);
-			for(int i=0;i<n && i<top && paths[i].bytes >= (1 << 20);i++) {
+			for(int i=0;i<n && i<top && paths[i].bytes >= pathMin;i++) {
 				cs_prefix_name((int)(int_val)paths[i].key,path,sizeof(path));
 				fprintf(stderr,"census %s %s %9.2f MB  %s\n",label,title,paths[i].bytes/1048576.0,path);
 			}
