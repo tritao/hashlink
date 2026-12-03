@@ -45,7 +45,7 @@ HL_PRIM varray *hl_alloc_array( hl_type *at, int size ) {
 	a->at = at;
 	a->size = size;
 	a->capacity = capacity;
-	hl_gc_store_ref(&a->data,hl_array_alloc_storage(at, capacity, hl_gc_arena_owner(at->gc_owner)),&hlt_bytes);
+	hl_gc_store_ref(&a->data,hl_array_alloc_storage(at, capacity, at->gc_owner),&hlt_bytes);
 	return a;
 }
 
@@ -60,8 +60,8 @@ HL_PRIM void hl_array_reserve( varray *a, int capacity ) {
 		}
 		next = grown;
 	}
-	// The storage goes where the array is, not to the current arena: an array that outlives an arena can grow inside one.
-	vbyte *data = hl_array_alloc_storage(a->at, next, hl_gc_arena_owner_of(a));
+	// The storage goes where the array is.
+	vbyte *data = hl_array_alloc_storage(a->at, next, hl_gc_owner_of(a));
 	int stride = hl_type_size(a->at);
 	if( a->size > 0 )
 		hl_gc_copy_values(data + HL_WSIZE, a->data + HL_WSIZE, (size_t)a->size * stride,a->at);

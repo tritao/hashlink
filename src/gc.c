@@ -240,8 +240,6 @@ static void gc_young_record( void *address, size_t bytes );
 static void gc_young_free_page( gc_pheader *ph );
 static void gc_young_note_old( void *block, int size );
 static void gc_young_before_full_mark( void );
-// Arena copies in progress (gc_arena.c), whose copies no root reaches yet: an explicit collection skips while any is.
-static int gc_arena_copies = 0;
 static void gc_young_after_full_mark( void );
 static void gc_young_init( void );
 static bool gc_young_collecting;
@@ -276,8 +274,6 @@ static void gc_return_malloc_memory( void );
 static int64 gc_total_allocated_bytes( void );
 static void gc_page_attach( gc_pheader *ph );
 static void gc_page_detach( gc_pheader *ph );
-static gc_pheader *gc_arena_pool_take( int pid, int size );
-static void gc_arena_track_page( gc_pheader *ph );
 
 #ifndef GC_EXTERN_API
 #include "allocator.c"
@@ -289,10 +285,9 @@ static void gc_arena_track_page( gc_pheader *ph );
 // out without taking the global lock or touching shared counters. A slot is only written by its own thread while it
 // runs, and by the collector once the thread is blocked, so no atomic is needed.
 #	define GC_TLAB_SLOTS	(GC_FIXED_PARTS << PAGE_KIND_BITS)
-// One group of slots per owner class: the unowned class and each registered one take part in the fast path. The overflow
-// class has a group too, never filled, because an arena in it is the thread's current one and compiled code then reads
-// its slots, which must exist and stay empty so that every allocation takes the helper.
-#	define GC_TLAB_ALL_SLOTS	(GC_PAGE_CLASSES * GC_TLAB_SLOTS)
+// One group of slots per owner class: the unowned class and each registered one take part in the fast path. The shared
+// overflow class has none: its owners allocate through the locked path.
+#	define GC_TLAB_ALL_SLOTS	((GC_OWNER_CLASSES + 1) * GC_TLAB_SLOTS)
 #	define GC_TLAB_RUN		2048
 // The largest object compiled code allocates inline (five words on 64 bits).
 #	define GC_JIT_INLINE_MAX	(5 * (int)sizeof(void*))
@@ -352,10 +347,6 @@ static void gc_tlab_unused( hl_thread_info *t, int64 *bytes, int64 *count ) {
 #else
 #	define gc_release_fence()
 #endif
-
-// The home of types whose objects never go to the current arena (hl_gc_arena_set_home): the collector's own pages.
-static char gc_arena_global_key;
-#define GC_ARENA_GLOBAL	((void*)&gc_arena_global_key)
 
 // Owner classes. The table is written under the global lock and read without it: an entry only ever says "this owner
 // has this class", the class itself being nothing but static page lists, so a stale read just takes the locked path.
@@ -660,7 +651,6 @@ HL_API void hl_register_thread( void *stack_top ) {
 #	ifdef GC_TLAB
 	t->gc_tlab = calloc(1,GC_TLAB_ALL_SLOTS * (sizeof(gc_tlab_slot) + sizeof(gc_tlab_stash*)));
 	if( t->gc_tlab == NULL ) out_of_memory("thread allocation buffers");
-	t->gc_tlab_unowned = t->gc_tlab;
 #	endif
 	t->thread_id = hl_thread_id();
 	#ifdef HL_MAC
@@ -927,7 +917,6 @@ static gc_pheader *gc_alloc_page( int size, int kind, int block_count ) {
 	p->alloc.max_blocks = block_count;
 	gc_stats.pages_allocated++;
 	gc_page_attach(p);
-	gc_arena_track_page(p);
 	return p;
 }
 
@@ -1028,9 +1017,6 @@ typedef struct {
 } gc_census_stack;
 
 static bool gc_census_on = false;
-// HL_GC_ARENA_SITES: blocks allocated in arenas record their call stacks (gc_arena.c), through the locked path.
-static bool gc_arena_sites = false;
-static void gc_arena_site_record( void *block, void **frames, int nframes );
 static int gc_census_every = 0;
 static int64 gc_census_budget = 0;
 static unsigned int gc_census_rng = 2463534242u;
@@ -1237,8 +1223,7 @@ HL_API void hl_gc_set_profile_allocation_callback( void (*callback)(hl_type*,int
 	gc_profile_allocation_callback = callback;
 }
 
-// Bytes and blocks each owner class allocated since the last collection: an arena released without a collection takes
-// its share out of the count that starts the next one. Kept with allocation buffers or without.
+// Bytes and blocks each owner class allocated since the last collection. Kept with allocation buffers or without.
 static int64 gc_class_allocated[GC_PAGE_CLASSES];
 static int64 gc_class_allocations[GC_PAGE_CLASSES];
 
@@ -1256,7 +1241,6 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) { (void
 #define GC_TLAB_POLICY(X) \
 	X(gc_flags, GC_PROFILE|GC_FORCE_MAJOR|GC_STRESS, 4) \
 	X(gc_census_on, 1, 1) \
-	X(gc_arena_sites, 1, 1) \
 	X(gc_incremental_active, 1, 1) \
 	X(gc_profile_allocation_callback, ~(uint64)0, sizeof(void*)) \
 	GC_TLAB_TRACK_POLICY(X)
@@ -1302,15 +1286,11 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
 	// An owner's objects live in the owner's pages, so they use that owner's slots. The class is fixed when the module
 	// registers, before it is compiled. Without a class of its own the type allocates through the helper.
 	int oc = 0;
-	bool home = type->gc_owner != NULL;
-	if( home && type->gc_owner != GC_ARENA_GLOBAL ) {
+	if( type->gc_owner != NULL ) {
 		oc = gc_owner_class_lookup(type->gc_owner);
 		if( oc < 0 ) return false;
 	}
-	// An object of no owner allocates from the thread's unowned slots, which are an arena's while one is current.
-	data->tlab_field = !home ? (int)offsetof(hl_thread_info,gc_tlab_unowned) : (int)offsetof(hl_thread_info,gc_tlab);
 	data->slot_offset = (oc * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | (rt->hasPtr ? MEM_KIND_DYNAMIC : MEM_KIND_NOPTR))) * sizeof(gc_tlab_slot);
-// One statement, so that `if( !home ) GC_TLAB_GUARD(...)` guards all of it.
 #define GC_TLAB_GUARD(value, bits, width) { \
 	data->guards[data->nguards].address = (void*)&(value); \
 	data->guards[data->nguards].mask = (bits); \
@@ -1318,8 +1298,6 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
 	GC_TLAB_POLICY(GC_TLAB_GUARD)
 	// A pending collection must force a safepoint through the existing slow path.
 	GC_TLAB_GUARD(gc_threads.stopping_world,1,1)
-	// A home given after compilation takes the helper, which reads it.
-	if( !home ) GC_TLAB_GUARD(type->gc_owner,~(uint64)0,sizeof(void*))
 #undef GC_TLAB_GUARD
 	return true;
 #else
@@ -1436,7 +1414,6 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 	int time = 0;
 	int allocated = 0;
 	int census_sample = 0;
-	if( owner == GC_ARENA_GLOBAL ) owner = NULL;
 	if( size == 0 )
 		return NULL;
 	if( size < 0 )
@@ -1523,13 +1500,6 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 #	endif
 	if( gc_incremental_active ) gc_incremental_allocated(ptr);
 	gc_global_lock(false);
-	if( gc_arena_sites && oc > 0 && hl_get_thread() != NULL ) {
-		void *frames[CENSUS_FRAMES + 4];
-		int n = hl_setup.capture_stack ? hl_setup.capture_stack(frames,CENSUS_FRAMES + 4) : 0;
-		gc_global_lock(true);
-		gc_arena_site_record(ptr,frames,n);
-		gc_global_lock(false);
-	}
 	if( census_sample && hl_get_thread() != NULL ) {
 		void *frames[CENSUS_FRAMES + 4];
 		int n = hl_setup.capture_stack ? hl_setup.capture_stack(frames,CENSUS_FRAMES + 4) : 0;
@@ -1553,7 +1523,6 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 
 #ifdef GC_ALLOC_FAST_SUPPORTED
 void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
-	if( owner == GC_ARENA_GLOBAL ) owner = NULL;
 	if( gc_alloc_fast && size > 0 ) {
 		int oc = owner == NULL ? 0 : gc_owner_class_lookup(owner);
 		hl_thread_info *th = oc < 0 ? NULL : gc_tlab_thread(size,flags);
@@ -1578,45 +1547,16 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 #endif
 
 void *hl_gc_alloc_gen( hl_type *t, int size, int flags ) {
-	return hl_gc_alloc_gen_owner(t,size,flags,hl_gc_arena_owner(t == NULL ? NULL : t->gc_owner));
+	return hl_gc_alloc_gen_owner(t,size,flags,t == NULL ? NULL : t->gc_owner);
 }
 
-/* The owner an allocation of a type with this owner (its home) takes: the home, or the thread's current arena, if any. */
-HL_API void *hl_gc_arena_owner( void *home ) {
-	if( home == NULL ) {
-		hl_thread_info *th = current_thread;
-		if( th ) return th->gc_arena;
-	}
-	return home;
-}
 
-/*
-	Gives a type a home: its objects go to `arena` whatever arena is current, or to the collector's own pages when `arena`
-	is hl_gc_arena_global(); NULL makes them follow the current arena again. Compiled code that allocates the type inline
-	reads its home on every allocation, so a home can be set at any time. A patchable module's types have the module as
-	home, which this replaces.
-*/
-HL_API void hl_gc_arena_set_home( hl_type *t, void *arena ) {
-	if( t == NULL ) return;
-	t->gc_owner = arena;
-}
-
-HL_API void *hl_gc_arena_global( void ) {
-	return GC_ARENA_GLOBAL;
-}
-
-/* The owner whose pages hold `block`: its arena or module, or hl_gc_arena_global() for the collector's own pages. */
-HL_API void *hl_gc_arena_owner_of( void *block ) {
+/* The owner whose pages hold `block`, or NULL for the collector's own pages and the shared overflow class. */
+HL_API void *hl_gc_owner_of( void *block ) {
 	gc_pheader *ph = GC_GET_PAGE(block);
-	if( !ph || !INPAGE(block,ph) || ph->owner_class == 0 ) return GC_ARENA_GLOBAL;
-	void *owner = ph->owner_class <= GC_OWNER_CLASSES ? gc_owner_table[ph->owner_class] : NULL;
-	// The shared overflow class and a retired one have no single owner: their blocks' growth goes to the collector.
-	return owner == NULL || owner == GC_RETIRED_OWNER ? GC_ARENA_GLOBAL : owner;
-}
-
-/* The home of a value's type, for code that has the value but no way to name its type. */
-HL_API void hl_gc_arena_set_home_of( vdynamic *value, void *arena ) {
-	if( value ) hl_gc_arena_set_home(value->t,arena);
+	if( !ph || !INPAGE(block,ph) || ph->owner_class == 0 || ph->owner_class > GC_OWNER_CLASSES ) return NULL;
+	void *owner = gc_owner_table[ph->owner_class];
+	return owner == GC_RETIRED_OWNER ? NULL : owner;
 }
 
 // -------------------------  MARKING ----------------------------------------------------------
@@ -2075,9 +2015,7 @@ static void gc_major() {
    which is always full. */
 HL_API void hl_gc_collect() {
 	gc_global_lock(true);
-	if( gc_arena_copies )
-		;
-	else if( gc_young_enabled && !gc_young_full_due() )
+	if( gc_young_enabled && !gc_young_full_due() )
 		gc_young_collect();
 	else
 		gc_major();
@@ -2087,7 +2025,7 @@ HL_API void hl_gc_collect() {
 HL_API void hl_gc_major() {
 	gc_global_lock(true);
 	gc_sweep_in_pause = true;
-	if( !gc_arena_copies ) gc_major();
+	gc_major();
 	gc_sweep_in_pause = false;
 	gc_global_lock(false);
 	// the pause gave the empty pages back already; malloc's free memory goes back off this thread when there is one
@@ -2154,52 +2092,15 @@ HL_API int hl_gc_owner_live_blocks( void *owner, void **blocks, bool *typed, int
 }
 
 static int gc_owner_release_counting( void *owner );
-static void gc_arena_open( int oc );
-static void gc_arena_close( int oc );
 
 HL_API void hl_gc_owner_release( void *owner ) {
 	gc_owner_release_counting(owner);
 }
 
-/* Makes `arena` the current arena of this thread (NULL for none) and returns the one it replaces. */
-HL_API void *hl_gc_arena_enter( void *arena ) {
-	hl_thread_info *th = hl_get_thread();
-	if( th == NULL ) hl_fatal("Arena entered on an unregistered thread");
-	void *previous = th->gc_arena;
-	int oc = 0;
-	if( arena ) {
-		oc = gc_owner_class_lookup(arena);
-		if( oc < 0 ) {
-			gc_global_lock(true);
-			oc = gc_owner_class_register(arena);
-			gc_arena_open(oc);
-			gc_global_lock(false);
-		}
-	}
-	th->gc_arena = arena;
-#	ifdef GC_TLAB
-	if( th->gc_tlab ) th->gc_tlab_unowned = (gc_tlab_slot*)th->gc_tlab + oc * GC_TLAB_SLOTS;
-#	endif
-	return previous;
-}
-
-/* Restores the arena `hl_gc_arena_enter` replaced. */
-HL_API void hl_gc_arena_leave( void *previous ) {
-	hl_gc_arena_enter(previous);
-}
 
 /*
-	Releases `arena`: collects, then gives its pages back when none of its blocks is live, and returns how many are, which
-	is what escaped the arena. Pages that still hold a live block stay until it dies. No thread may still have it current.
-*/
-HL_API int hl_gc_arena_release( void *arena ) {
-	if( arena == NULL ) return 0;
-	return gc_owner_release_counting(arena);
-}
-
-/*
-	With HL_GC_ARENA_CENSUS set, a release that leaves blocks behind prints them by type to stderr: what escaped an
-	arena, so the reference holding them can be found. Typed blocks are named by their type, others by their kind.
+	With HL_GC_OWNER_CENSUS set, a release that leaves blocks behind prints them by type to stderr: what escaped an
+	owner, so the reference holding them can be found. Typed blocks are named by their type, others by their kind.
 */
 typedef struct { void *key; int64 count; int64 bytes; } gc_escape_entry;
 
@@ -2212,7 +2113,7 @@ static int64 gc_class_page_bytes( int oc ) {
 
 static void gc_escape_census( int oc ) {
 	static int enabled = -1;
-	if( enabled < 0 ) enabled = getenv("HL_GC_ARENA_CENSUS") != NULL;
+	if( enabled < 0 ) enabled = getenv("HL_GC_OWNER_CENSUS") != NULL;
 	if( !enabled ) return;
 	int cap = 8192, used = 0;
 	gc_escape_entry *entries = (gc_escape_entry*)calloc(cap,sizeof(gc_escape_entry));
@@ -2247,14 +2148,14 @@ static void gc_escape_census( int oc ) {
 	for(int i=0;i<used && i<40;i++) {
 		int_val k = (int_val)entries[i].key;
 		const char *name = k >= 1 && k <= 4 ? kinds[k-1] : hl_to_utf8(hl_type_str((hl_type*)entries[i].key));
-		fprintf(stderr,"HL arena escape: %10lld blocks %10lld bytes %s\n",(long long)entries[i].count,(long long)entries[i].bytes,name);
+		fprintf(stderr,"HL owner escape: %10lld blocks %10lld bytes %s\n",(long long)entries[i].count,(long long)entries[i].bytes,name);
 	}
 	free(entries);
 }
 
 /*
-	With HL_GC_ARENA_HOLDERS set as well, it also prints which live blocks outside the arena point into its live blocks, by
-	holder and target type: the references that keep the arena alive (roots such as globals and stacks are not counted).
+	With HL_GC_OWNER_HOLDERS set as well, it also prints which live blocks outside the owner point into its live blocks, by
+	holder and target type: the references that keep the owner alive (roots such as globals and stacks are not counted).
 */
 typedef struct { void *holder; void *target; int64 count; } gc_holder_entry;
 
@@ -2295,7 +2196,7 @@ static void gc_type_key_name( void *key, char *out, int size ) {
 }
 
 static void gc_holder_census( int oc ) {
-	if( getenv("HL_GC_ARENA_HOLDERS") == NULL ) return;
+	if( getenv("HL_GC_OWNER_HOLDERS") == NULL ) return;
 	int npages = 0, cap = 1024;
 	void **pages = (void**)malloc(cap * sizeof(void*));
 	for(int pid=oc*GC_ALL_PAGES;pid<(oc+1)*GC_ALL_PAGES;pid++)
@@ -2344,7 +2245,7 @@ static void gc_holder_census( int oc ) {
 	for(int i=0;i<used && i<40;i++) {
 		gc_type_key_name(entries[i].holder,h,sizeof(h));
 		gc_type_key_name(entries[i].target,t,sizeof(t));
-		fprintf(stderr,"HL arena holder: %10lld  %s  ->  %s\n",(long long)entries[i].count,h,t);
+		fprintf(stderr,"HL owner holder: %10lld  %s  ->  %s\n",(long long)entries[i].count,h,t);
 	}
 	free(entries);
 	free(pages);
@@ -2378,22 +2279,18 @@ static int gc_owner_release_counting( void *owner ) {
 		} else if( live == 0 ) {
 			gc_allocator_release_class(oc);
 			gc_owner_table[oc] = NULL;
-			gc_arena_close(oc);
 		} else {
 			// The pages holding what escaped stay until it dies; the rest go now.
 			int64 before = gc_class_page_bytes(oc);
 			gc_allocator_release_empty_pages(oc);
-			if( getenv("HL_GC_ARENA_CENSUS") ) fprintf(stderr,"HL arena pages: %.1f MB before release, %.1f MB kept\n",before/1048576.0,gc_class_page_bytes(oc)/1048576.0);
+			if( getenv("HL_GC_OWNER_CENSUS") ) fprintf(stderr,"HL owner pages: %.1f MB before release, %.1f MB kept\n",before/1048576.0,gc_class_page_bytes(oc)/1048576.0);
 			gc_owner_table[oc] = GC_RETIRED_OWNER;
-			gc_arena_close(oc);
 		}
 	}
 	gc_global_lock(false);
 	return live;
 }
 
-static bool gc_is_active;
-#include "gc_arena.c"
 
 HL_API bool hl_is_gc_ptr( void *ptr ) {
 	gc_pheader *page = GC_GET_PAGE(ptr);
@@ -2414,7 +2311,6 @@ HL_API int hl_gc_get_memsize( void *ptr ) {
 static bool gc_is_active = true;
 
 static void gc_check_mark() {
-	if( gc_arena_copies ) return;
 	int64 m = gc_stats.total_allocated - gc_stats.last_mark;
 	int64 b = gc_stats.allocation_count - gc_stats.last_mark_allocs;
 	int64 bytes_limit = (int64)(gc_stats.pages_total_memory * gc_mark_threshold);
@@ -2569,7 +2465,6 @@ static void hl_gc_init() {
 		gc_flags |= GC_PROFILE_MEM;
 	if( getenv("HL_DUMP_MEMORY") )
 		gc_flags |= GC_DUMP_MEM;
-	gc_arena_sites = getenv("HL_GC_ARENA_SITES") != NULL;
 	// HL_GC_MIN_TRIGGER=<bytes>: the least allocation between two major collections (default 64 MB).
 	const char *min_trigger = getenv("HL_GC_MIN_TRIGGER");
 	if( min_trigger && atoll(min_trigger) >= 0 )
@@ -3657,19 +3552,6 @@ DEFINE_PRIM(_F64, gc_heap_bytes, _NO_ARG);
 DEFINE_PRIM(_F64, gc_allocated_since_collection, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_set_mark_threshold, _F64);
 DEFINE_PRIM(_VOID, gc_set_min_trigger, _F64);
-DEFINE_PRIM(_DYN, gc_arena_enter, _DYN);
-DEFINE_PRIM(_VOID, gc_arena_leave, _DYN);
-DEFINE_PRIM(_I32, gc_arena_release, _DYN);
-DEFINE_PRIM(_I32, gc_arena_free, _DYN);
-DEFINE_PRIM(_BOOL, gc_arena_tracking_available, _NO_ARG);
-DEFINE_PRIM(_VOID, gc_arena_set_home, _TYPE _DYN);
-DEFINE_PRIM(_DYN, gc_arena_global, _NO_ARG);
-DEFINE_PRIM(_VOID, gc_arena_set_home_of, _DYN _DYN);
-DEFINE_PRIM(_DYN, gc_arena_copy, _DYN _DYN _DYN);
-DEFINE_PRIM(_VOID, gc_arena_set_evacuation, _BOOL);
-DEFINE_PRIM(_F64, gc_arena_evacuated, _NO_ARG);
-DEFINE_PRIM(_F64, gc_arena_evacuated_bytes, _NO_ARG);
-DEFINE_PRIM(_VOID, gc_arena_stats, _REF(_F64) _REF(_F64) _REF(_F64) _REF(_F64));
 DEFINE_PRIM(_F64, gc_get_min_trigger, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_set_live_ratio, _F64);
 DEFINE_PRIM(_F64, gc_get_live_ratio, _NO_ARG);
@@ -3705,7 +3587,6 @@ HL_API GC_JIT_COLD bool hl_jit_box_prepare(hl_type *type, hl_jit_alloc_data *dat
 	intptr_t tls = (intptr_t)((uintptr_t)&current_thread - (uintptr_t)__builtin_thread_pointer());
 	if(tls < (-2147483647-1) || tls > 2147483647) return false;
 	data->tls_offset = (int)tls;
-	data->tlab_field = (int)offsetof(hl_thread_info,gc_tlab_unowned);
 	data->slot_offset = (((sizeof(vdynamic) >> GC_ALIGN_BITS)-1) << PAGE_KIND_BITS | MEM_KIND_NOPTR) * sizeof(gc_tlab_slot);
 #define GC_BOX_GUARD(value, bits, width) \
 	data->guards[data->nguards].address = (void*)&(value); \

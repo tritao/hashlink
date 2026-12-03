@@ -717,46 +717,11 @@ typedef struct {
 	hl_type *type;
 	hl_runtime_obj *runtime; // NULL for a fixed primitive box.
 	int tls_offset, slot_offset, block;
-	// the hl_thread_info field holding the slots slot_offset is relative to: gc_tlab, or gc_tlab_unowned for no owner
-	int tlab_field;
 	hl_jit_alloc_guard guards[8];
 	int nguards;
 } hl_jit_alloc_data;
-/*
-	Arenas: while an arena is current on a thread, everything the thread allocates that has no owner of its own
-	goes to the arena's pages. Releasing an arena collects and returns how many of its blocks are still live: zero when
-	everything it allocated is dead, when its pages go back. An arena is identified by any pointer its user keeps alive.
-*/
-HL_API void *hl_gc_arena_enter( void *arena );
-HL_API void hl_gc_arena_leave( void *previous );
-HL_API int hl_gc_arena_release( void *arena );
-/*
-	Releases an arena without collecting (gc_arena.c): 0 when nothing outside it pointed into it and its pages were reused at
-	once, otherwise the references found (or -1 when its writes could not be tracked) and its pages are left to the collector.
-*/
-HL_API int hl_gc_arena_free( void *arena );
-HL_API bool hl_gc_arena_tracking_available( void );
-HL_API void hl_gc_arena_stats( double *released, double *kept, double *scan_ms, double *check_ms );
-/* Type homes: where a type's objects go whatever arena is current (gc.c). */
-HL_API void hl_gc_arena_set_home( hl_type *t, void *arena );
-HL_API void *hl_gc_arena_global( void );
-HL_API void hl_gc_arena_set_home_of( vdynamic *value, void *arena );
-HL_API void *hl_gc_arena_owner( void *home );
-HL_API void *hl_gc_arena_owner_of( void *block );
-HL_API vdynamic *hl_gc_arena_copy( vdynamic *value, void *arena, void *target );
-/*
-	The pointers of an untyped block: a layout visits each word of `block` (of `size` bytes) that holds a pointer, with the
-	layout of the untyped block it points to, or NULL when that block is typed or bytes. Arenas copy and evacuate only along
-	these and typed layouts; a library registers the abstract types whose blocks have one.
-*/
-typedef void (*hl_gc_arena_visit)( void **slot, void *layout, void *ctx ); // layout: an hl_gc_arena_layout, or NULL
-typedef void (*hl_gc_arena_layout)( void *block, int size, hl_gc_arena_visit visit, void *ctx );
-HL_API void hl_gc_arena_register_layout( const uchar *abstract_name, hl_gc_arena_layout layout );
-/* The layout of the std library's maps (maps.h). */
-HL_API void hl_gc_arena_map_layout( void *block, int size, hl_gc_arena_visit visit, void *ctx );
-HL_API void hl_gc_arena_set_evacuation( bool on );
-HL_API double hl_gc_arena_evacuated( void );
-HL_API double hl_gc_arena_evacuated_bytes( void );
+/* The owner whose pages hold `block` (gc.c), or NULL for the collector's own pages: where its growth goes. */
+HL_API void *hl_gc_owner_of( void *block );
 
 HL_API bool hl_jit_alloc_supported( void );
 HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data);
@@ -1228,10 +1193,6 @@ typedef struct {
 	pthread_t pthread_id;
 	#endif
 	hl_cleanup_trap_ctx *cleanup_trap;
-	// The arena current on this thread (hl_gc_arena_enter), or NULL, and the allocation slots that objects
-	// of no owner take: gc_tlab's own, or the arena's while one is current. Compiled code reads the second.
-	void *gc_arena;
-	void *gc_tlab_unowned;
 } hl_thread_info;
 
 typedef struct {

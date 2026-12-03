@@ -114,8 +114,8 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 	ncells = H_PRIMES[i];
 
 	int ksize = maxentries < _MLIMIT ? 1 : sizeof(int);
-	// The storage goes where the map is, not to the current arena: a map that outlives an arena can grow inside one.
-	void *home = hl_gc_arena_owner_of(m);
+	// The storage goes where the map is.
+	void *home = hl_gc_owner_of(m);
 	hl_gc_store_ref(&m->entries,(t_entry*)hl_gc_alloc_gen_owner(&hlt_bytes,maxentries * sizeof(t_entry),MEM_KIND_NOPTR,home),&hlt_bytes);
 	hl_gc_store_ref(&m->values,(t_value*)hl_gc_alloc_gen_owner(&_MVALUES_TYPE,maxentries * sizeof(t_value),_MVALUES_KIND,home),&hlt_bytes);
 	hl_gc_store_ref(&m->cells,hl_gc_alloc_gen_owner(&hlt_bytes,(ncells + maxentries) * ksize,MEM_KIND_NOPTR,home),&hlt_bytes);

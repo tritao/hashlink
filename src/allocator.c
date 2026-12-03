@@ -166,15 +166,6 @@ static gc_pheader *gc_allocator_new_page( int pid, int block, int size, int kind
 		}
 	}
 
-	// A page a released arena left, of this size, partition and kind, has this layout already.
-	gc_pheader *pooled = gc_arena_pool_take(pid,size);
-	if( pooled ) {
-		pooled->owner_class = pid / GC_ALL_PAGES;
-		pooled->next_page = gc_pages[pid];
-		gc_pages[pid] = pooled;
-		return pooled;
-	}
-
 	int start_pos = 0;
 	int max_blocks = size / block;
 
