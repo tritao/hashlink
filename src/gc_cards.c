@@ -8,9 +8,13 @@
  * HL_GC_CARDS_VERIFY=1 checks the barrier at every major collection, after the mark. A block that was live at the
  * last collection and holds a pointer to a block allocated since must hold it in a dirty card: a collection of the
  * young blocks would otherwise never look at it, and free a live block. Each such word is a store that went round
- * the barrier. They are reported by the type of the block that holds the word and the word's index, to stderr or to
- * the file HL_GC_CARDS_FILE names (a %p in it is the process id):
- *     GC-CARDS-MISS,collection=N,page_kind=P,kind=K,type=NAME,word=W,size=BYTES,count=C
+ * the barrier. Old means marked at the last collection and not handed out since; young, handed out since. A block
+ * whose words hash as they did at the last collection is not looked at: no store has changed it. A word pointing to a
+ * block that is neither old nor young is garbage a stale word kept marked, and is counted as stale. Misses are
+ * reported by the type of the block that holds the word, the word's index and what it points to, to stderr or to the
+ * file HL_GC_CARDS_FILE names (a %p in it is the process id):
+ *     GC-CARDS-MISS,collection=N,page_kind=P,kind=K,type=NAME,word=W,size=BYTES,target_page_kind=P,target_kind=K,
+ *         target_type=NAME,count=C
  * and HL_GC_CARDS_VERIFY=2 makes the first one fatal. A word of a block the mark scans without a layout counts when
  * it holds the address of a young block, whether or not it is a pointer, as it does for the mark.
  *
@@ -26,6 +30,9 @@ typedef struct {
 	// the marks of the last collection: the page's old blocks
 	unsigned char *prev;
 	int prev_blocks;
+	// the blocks handed out since the last collection, and a hash of each old block's words then, with the checker on
+	unsigned char *taken;
+	uint64 *hash;
 } gc_cards_page;
 
 typedef struct {
@@ -48,7 +55,7 @@ static const char *gc_cards_test_drop;
 static FILE *gc_cards_out;
 static gc_cards_miss gc_cards_misses[GC_CARDS_MISSES];
 static int gc_cards_miss_count;
-static int64 gc_cards_miss_total, gc_cards_miss_dropped, gc_cards_checked_words;
+static int64 gc_cards_miss_total, gc_cards_miss_dropped, gc_cards_checked_words, gc_cards_stale_words;
 static int64 gc_stress_every, gc_stress_left;
 
 static FILE *gc_cards_open( const char *path ) {
@@ -108,6 +115,8 @@ static void gc_cards_free_page( gc_pheader *ph ) {
 	if( !c ) return;
 	free(c->cards);
 	free(c->prev);
+	free(c->taken);
+	free(c->hash);
 	free(c);
 	ph->cards = NULL;
 }
@@ -164,6 +173,12 @@ static bool gc_cards_was_marked( gc_pheader *ph, int bid ) {
 	return c && c->prev && bid < c->prev_blocks && (c->prev[bid>>3] & (1<<(bid&7))) != 0;
 }
 
+// Whether the block was handed out since the last collection; every block of a page made since is.
+static bool gc_cards_was_taken( gc_pheader *ph, int bid ) {
+	gc_cards_page *c = (gc_cards_page*)ph->cards;
+	return !c || !c->taken || bid >= c->prev_blocks || (c->taken[bid>>3] & (1<<(bid&7))) != 0;
+}
+
 /* Called by the allocator, under its lock, for each run of blocks it hands out: a block handed out since the last
  * collection is new, whatever that collection's marks say of the free block it was. A conservative word can mark a free
  * block, and hl_gc_free_block frees a marked one; the stores that fill the new block need no card. */
@@ -172,7 +187,17 @@ static void gc_cards_taken( gc_pheader *ph, int bid, int count ) {
 	gc_cards_page *c = (gc_cards_page*)ph->cards;
 	if( !c || !c->prev ) return;
 	if( bid + count > c->prev_blocks ) count = c->prev_blocks - bid;
-	if( count > 0 ) gc_bits_clear(c->prev,bid,count);
+	if( count <= 0 ) return;
+	gc_bits_clear(c->prev,bid,count);
+	for(int b=bid;b<bid+count;b++) c->taken[b>>3] |= 1<<(b&7);
+}
+
+static uint64 gc_cards_hash_block( gc_pheader *ph, int bid ) {
+	void **words = (void**)gc_allocator_block(ph,bid);
+	int count = gc_allocator_block_bytes(ph,bid) / HL_WSIZE;
+	uint64 h = 0xcbf29ce484222325ULL;
+	for(int i=0;i<count;i++) h = (h ^ (uint64)(int_val)words[i]) * 0x100000001b3ULL;
+	return h;
 }
 
 // The words of an old block that survived, as gc_flush_mark reads them.
@@ -212,6 +237,12 @@ static void gc_cards_check_block( gc_pheader *ph, int bid ) {
 		if( gc_cards_was_marked(target,tid) ) continue;
 		size_t card = (size_t)((unsigned char*)block - ph->base) >> GC_CARD_BITS;
 		if( c->cards[card] ) continue;
+		/* A block neither live at the last collection nor handed out since is garbage that a stale word marked: no
+		 * store since can have put it there, and the word is as stale as the one that marked it. */
+		if( !gc_cards_was_taken(target,tid) ) {
+			gc_cards_stale_words++;
+			continue;
+		}
 		gc_cards_miss_add(ph,type,(int)(block - start),bytes,target,v);
 	}
 }
@@ -233,13 +264,15 @@ static void gc_cards_after_mark( void ) {
 	if( !gc_cards_enabled ) return;
 	if( gc_cards_verify ) {
 		gc_cards_miss_count = 0;
-		gc_cards_miss_total = gc_cards_miss_dropped = gc_cards_checked_words = 0;
+		gc_cards_miss_total = gc_cards_miss_dropped = gc_cards_checked_words = gc_cards_stale_words = 0;
 		GC_EACH_PAGE(ph) {
 			gc_cards_page *c = (gc_cards_page*)ph->cards;
 			if( !c || !c->prev || !MEM_HAS_PTR(ph->page_kind) ) continue;
 			for(int bid=gc_allocator_first_block(ph);bid<ph->block_count && bid<c->prev_blocks;bid++) {
 				if( (c->prev[bid>>3] & (1<<(bid&7))) == 0 || (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) continue;
 				if( !gc_allocator_block_bytes(ph,bid) ) continue;
+				// a block no store has changed since cannot hold one that missed its card
+				if( c->hash && gc_cards_hash_block(ph,bid) == c->hash[bid] ) continue;
 				gc_cards_check_block(ph,bid);
 			}
 		}
@@ -252,8 +285,9 @@ static void gc_cards_after_mark( void ) {
 				gc_stats.mark_count + 1,m->page_kind,m->type ? (int)m->type->kind : -1,name,m->word,m->size,
 				m->target_page_kind,m->target_type ? (int)m->target_type->kind : -1,target,(long long)m->count);
 		}
-		fprintf(gc_cards_out,"GC-CARDS,collection=%d,checked=%lld,missed=%lld,places=%d,places_dropped=%lld\n",
-			gc_stats.mark_count + 1,(long long)gc_cards_checked_words,(long long)gc_cards_miss_total,gc_cards_miss_count,(long long)gc_cards_miss_dropped);
+		fprintf(gc_cards_out,"GC-CARDS,collection=%d,checked=%lld,missed=%lld,places=%d,places_dropped=%lld,stale=%lld\n",
+			gc_stats.mark_count + 1,(long long)gc_cards_checked_words,(long long)gc_cards_miss_total,gc_cards_miss_count,
+			(long long)gc_cards_miss_dropped,(long long)gc_cards_stale_words);
 		fflush(gc_cards_out);
 		if( gc_cards_verify >= 2 && gc_cards_miss_total ) hl_fatal("A pointer store went round the write barrier (GC-CARDS-MISS)");
 	}
@@ -268,10 +302,15 @@ static void gc_cards_after_mark( void ) {
 		}
 		if( c->prev_blocks != blocks ) {
 			free(c->prev);
+			free(c->taken);
+			free(c->hash);
 			c->prev = (unsigned char*)malloc(bytes);
-			if( !c->prev ) out_of_memory("cards");
+			c->taken = gc_cards_verify ? (unsigned char*)malloc(bytes) : NULL;
+			c->hash = gc_cards_verify && MEM_HAS_PTR(ph->page_kind) ? (uint64*)malloc(sizeof(uint64) * blocks) : NULL;
+			if( !c->prev || (gc_cards_verify && (!c->taken || (MEM_HAS_PTR(ph->page_kind) && !c->hash))) ) out_of_memory("cards");
 			c->prev_blocks = blocks;
 		}
+		if( c->taken ) memset(c->taken,0,bytes);
 		if( c->cards_count != count ) {
 			free(c->cards);
 			c->cards = (unsigned char*)malloc(count);
@@ -279,6 +318,9 @@ static void gc_cards_after_mark( void ) {
 			c->cards_count = count;
 		}
 		memcpy(c->prev,ph->bmp,bytes);
+		if( c->hash )
+			for(int bid=gc_allocator_first_block(ph);bid<blocks;bid++)
+				if( (c->prev[bid>>3] & (1<<(bid&7))) && gc_allocator_block_bytes(ph,bid) ) c->hash[bid] = gc_cards_hash_block(ph,bid);
 		memset(c->cards,0,count);
 		ph->cards = c;
 	}
