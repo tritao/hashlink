@@ -170,7 +170,7 @@ static void hl_buffer_addr( hl_buffer *b, void *data, hl_type *t, vlist *stack )
 		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,*(int64*)data));
 		break;
 	case HF32:
-		hl_buffer_str_sub(b,buf,hl_format_float(buf,*(float*)data,1));
+		hl_buffer_str_sub(b,buf,hl_format_float(buf,(double)*(float*)data,0));
 		break;
 	case HF64:
 		hl_buffer_str_sub(b,buf,hl_format_float(buf,*(double*)data,0));
@@ -236,7 +236,7 @@ static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack ) {
 		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,v->v.i64));
 		break;
 	case HF32:
-		hl_buffer_str_sub(b,buf,hl_format_float(buf,v->v.f,1));
+		hl_buffer_str_sub(b,buf,hl_format_float(buf,(double)v->v.f,0));
 		break;
 	case HF64:
 		hl_buffer_str_sub(b,buf,hl_format_float(buf,v->v.d,0));
