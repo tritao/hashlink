@@ -445,6 +445,17 @@ HL_PRIM int hl_ptr_compare( vdynamic *a, vdynamic *b ) {
 	return a > b ? 1 : -1;
 }
 
+static bool number_value( vdynamic *v, double *out ) {
+	switch( v->t->kind ) {
+	case HUI8: *out = v->v.ui8; return true;
+	case HUI16: *out = v->v.ui16; return true;
+	case HI32: *out = v->v.i; return true;
+	case HF32: *out = v->v.f; return true;
+	case HF64: *out = v->v.d; return true;
+	default: return false;
+	}
+}
+
 HL_PRIM int hl_dyn_compare( vdynamic *a, vdynamic *b ) {
 	hl_track_call(HL_TRACK_CAST, on_cast(a?a->t:&hlt_dyn,b?b->t:&hlt_dyn));
 	if( a == b )
@@ -521,6 +532,11 @@ HL_PRIM int hl_dyn_compare( vdynamic *a, vdynamic *b ) {
 			return hl_dyn_compare(((vvirtual*)a)->value,((vvirtual*)b)->value);
 		return hl_invalid_comparison;
 	}
+	// Boxes of two different number kinds, such as a reflected Single or UI8 field against an Int, compare by value:
+	// a double holds every value of these kinds exactly, which it does not for HI64.
+	double da, db;
+	if( number_value(a,&da) && number_value(b,&db) )
+		return dcompare(da,db);
 	return hl_invalid_comparison;
 }
 
