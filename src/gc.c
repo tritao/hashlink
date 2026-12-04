@@ -49,7 +49,7 @@ HL_API double hl_sys_time( void );
 #endif
 
 #if defined(HL_VCC)
-#define DRAM_PREFETCH(addr) _mm_prefetch(p, 1)
+#define DRAM_PREFETCH(addr) _mm_prefetch((const char*)(addr), 1)
 #elif defined(HL_CLANG) || defined (HL_GCC)
 #define DRAM_PREFETCH(addr) __builtin_prefetch(addr)
 #elif
@@ -1663,14 +1663,28 @@ static void gc_wait_mark_threads( void ) {
 }
 
 #define REGULAR_BITS 16
+#define GC_MARK_AHEAD 8
 
 static int gc_flush_mark( gc_mstack *stack ) {
 	GC_STACK_BEGIN(stack);
 	if( !__current_stack ) return 0;
 	int count = 0;
 	int regular_mask = 1 << REGULAR_BITS;
+	/* Blocks taken off the stack ahead of the one scanned, oldest first. Each is prefetched as it is taken, so its words
+	 * have arrived by its turn; the stack alone hands back the child just pushed, before its prefetch lands. */
+	void *ahead[GC_MARK_AHEAD];
+	int ahead_first = 0, ahead_count = 0;
 	while( true ) {
-		void **block = (void**)*--__current_stack;
+		// the stack's bottom entry is NULL
+		while( ahead_count < GC_MARK_AHEAD && __current_stack[-1] ) {
+			void *next = *--__current_stack;
+			DRAM_PREFETCH(next);
+			ahead[(ahead_first + ahead_count++) & (GC_MARK_AHEAD - 1)] = next;
+		}
+		if( !ahead_count ) break;
+		void **block = (void**)ahead[ahead_first];
+		ahead_first = (ahead_first + 1) & (GC_MARK_AHEAD - 1);
+		ahead_count--;
 		gc_pheader *page = GC_GET_PAGE(block);
 		unsigned int *mark_bits = NULL;
 		int pos = 0, nwords;
@@ -1678,10 +1692,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 		vdynamic *ptr = (vdynamic*)block;
 		ptr += 0; // prevent unreferenced warning
 #		endif
-		if( !block ) {
-			__current_stack++;
-			break;
-		}
 		if( (count++ & (1 << REGULAR_BITS)) != regular_mask && GC_MAX_MARK_THREADS > 1 && gc_mark_threads > 1 ) {
 			regular_mask = regular_mask ? 0 : 1 << REGULAR_BITS;
 			GC_STACK_END();
