@@ -19,6 +19,7 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
+#define HL_GC_WRITE_FAMILY "std/bytes"
 #include <hl.h>
 #include "../../include/lz4/lz4.h"
 #include "../../include/lz4/lz4hc.h"

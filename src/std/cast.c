@@ -19,6 +19,7 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
+#define HL_GC_WRITE_FAMILY "std/cast"
 #include <hl.h>
 #include <math.h>
 

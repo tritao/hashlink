@@ -215,6 +215,8 @@ static void gc_young_add_finalizer( void *block );
 static void gc_young_call_finalizers( void );
 static int gc_young_verify;
 static void gc_young_taken( gc_pheader *ph, int bid, int count );
+static void gc_cards_taken( gc_pheader *ph, int bid, int count );
+static bool gc_plausible_type( hl_type *t );
 
 
 static gc_pheader *gc_alloc_page( int size, int kind, int block_count );
@@ -1771,9 +1773,13 @@ static void gc_mark_stack( void *start, void *end ) {
 */
 int hl_gc_write_barrier_active = 0;
 HL_API void hl_gc_write_barrier( void *address, size_t bytes ) {
+	hl_gc_write_barrier_of(address,bytes,NULL);
+}
+
+HL_API void hl_gc_write_barrier_of( void *address, size_t bytes, const char *family ) {
 	if( !bytes ) return;
 	if( gc_young_enabled ) gc_young_record(address,bytes);
-	else if( gc_cards_enabled ) gc_cards_record(address,bytes);
+	else if( gc_cards_enabled ) { if( !hl_gc_write_barrier_dropped(family) ) gc_cards_record(address,bytes); }
 	else if( gc_measure_level >= 2 ) gc_measure_store(address,bytes);
 }
 

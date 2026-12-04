@@ -20,6 +20,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#define HL_GC_WRITE_FAMILY "std/thread"
 #include <hl.h>
 #include "hlsystem.h"
 #include "../hlprof.h"

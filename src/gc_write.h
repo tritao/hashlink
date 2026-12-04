@@ -5,6 +5,15 @@
 
 HL_API int hl_gc_write_barrier_active;
 HL_API void hl_gc_write_barrier(void *address, size_t bytes);
+/* The barrier of one family of stores. A native source names its family by defining HL_GC_WRITE_FAMILY before it
+ * includes hl.h, and the JIT names the opcode when it generates the store. With the card checker,
+ * HL_GC_CARDS_TEST_DROP=<family> leaves that family's barrier out (or every one, with `all`), so a test can show it
+ * reaches the family (gc_cards.c). hl_gc_write_barrier belongs to no family. */
+HL_API void hl_gc_write_barrier_of(void *address, size_t bytes, const char *family);
+HL_API bool hl_gc_write_barrier_dropped(const char *family);
+#ifndef HL_GC_WRITE_FAMILY
+#	define HL_GC_WRITE_FAMILY "native"
+#endif
 /* With young collections (HL_GC_YOUNG), the card table: a byte per 512 bytes of address space, at
  * (address >> HL_GC_CARD_BITS) & HL_GC_CARD_MASK; NULL otherwise. HL_GC_CARD_OLD when an old block lies there, and
  * HL_GC_CARD_DIRTY once a store lands there after: a store changes the entry only from the one to the other, compiled
@@ -31,7 +40,7 @@ static HL_INLINE void hl_gc_record_write(void *address, size_t bytes) {
 #else
 	if( hl_gc_write_barrier_active )
 #endif
-		hl_gc_write_barrier(address,bytes);
+		hl_gc_write_barrier_of(address,bytes,HL_GC_WRITE_FAMILY);
 }
 
 

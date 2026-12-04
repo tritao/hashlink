@@ -436,6 +436,7 @@ static void *gc_allocator_alloc_run( int oc, int part, int kind, int want, int *
 #	endif
 	ph->alloc.allocated = 1;
 	gc_young_taken(ph,bid,taken);
+	gc_cards_taken(ph,bid,taken);
 	gc_free_pages[pid] = ph;
 	return ptr;
 }
@@ -504,6 +505,7 @@ alloc_var:
 	}
 	ph->alloc.allocated = 1;
 	gc_young_taken(ph,bid,nblocks);
+	gc_cards_taken(ph,bid,nblocks);
 	if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 	p->sizes[bid] = (unsigned char)nblocks;
 	gc_free_pages[pid] = ph;

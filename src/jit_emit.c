@@ -953,8 +953,10 @@ static void emit_store_size( emit_ctx *ctx, ereg dst, int dst_offset, ereg src, 
 
 
 /* The guard avoids native calls while no barrier is on (gc.c's hl_gc_write_barrier). This hook does not
- * allocate or introduce a GC safepoint; globals/stack destinations are ignored. */
-static void emit_managed_barrier(emit_ctx *ctx, ereg dst, int offset, int bytes) {
+ * allocate or introduce a GC safepoint; globals/stack destinations are ignored. `family` is the opcode, which
+ * HL_GC_CARDS_TEST_DROP can name to leave its barrier out (gc_write.h). */
+static void emit_managed_barrier(emit_ctx *ctx, ereg dst, int offset, int bytes, const char *family) {
+	if( hl_gc_write_barrier_dropped(family) ) return;
 	if( hl_gc_card_table ) {
 		// Young collections (gc_young.c): the card of the first byte stored becomes dirty if it holds an old block. One
 		// card is enough, as a young collection follows the whole of an old block on a dirty card.
@@ -977,14 +979,14 @@ static void emit_managed_barrier(emit_ctx *ctx, ereg dst, int offset, int bytes)
 	split_block(ctx); // Join both the skipped and called paths before reading variables.
 	patch_jump(ctx,skip);
 }
-static void emit_managed_store(emit_ctx *ctx, ereg dst, int offset, ereg value, hl_type *type) {
+static void emit_managed_store(emit_ctx *ctx, ereg dst, int offset, ereg value, hl_type *type, const char *family) {
 	STORE_MEM(dst,offset,value);
-	if( hl_is_ptr(type) ) emit_managed_barrier(ctx,dst,offset,hl_type_size(type));
+	if( hl_is_ptr(type) ) emit_managed_barrier(ctx,dst,offset,hl_type_size(type),family);
 }
-static void emit_managed_copy(emit_ctx *ctx, ereg dst, int dst_offset, ereg src, int src_offset, int bytes, hl_type *layout, bool packed) {
+static void emit_managed_copy(emit_ctx *ctx, ereg dst, int dst_offset, ereg src, int src_offset, int bytes, hl_type *layout, bool packed, const char *family) {
 	(void)layout; (void)packed;
 	emit_store_size(ctx,dst,dst_offset,src,src_offset,bytes);
-	emit_managed_barrier(ctx,dst,dst_offset,bytes);
+	emit_managed_barrier(ctx,dst,dst_offset,bytes,family);
 }
 
 static ereg emit_conv( emit_ctx *ctx, ereg v, emit_mode from, emit_mode to, bool _unsigned ) {
@@ -1868,7 +1870,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 	case OSetGlobal:
 		{
 			int offs = m->globals_indexes[o->p1];
-			emit_managed_store(ctx,LOAD_CONST_PTR(m->globals_data),offs,LOAD(ra),ra->t);
+			emit_managed_store(ctx,LOAD_CONST_PTR(m->globals_data),offs,LOAD(ra),ra->t,"OSetGlobal");
 		}
 		break;
 	case OCall0:
@@ -2189,11 +2191,11 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 					if( rb->t->kind == HSTRUCT ) {
 						hl_type *ft = hl_obj_field_fetch(dst->t,o->p2)->t;
 						if( ft->kind == HPACKED ) {
-							emit_managed_copy(ctx,obj,field_pos,val,0,hl_get_obj_rt(ft->tparam)->size,ft->tparam,true);
+							emit_managed_copy(ctx,obj,field_pos,val,0,hl_get_obj_rt(ft->tparam)->size,ft->tparam,true,"OSetField");
 							break;
 						}
 					}
-					emit_managed_store(ctx,obj,field_pos,val,hl_obj_field_fetch(dst->t,o->p2)->t);
+					emit_managed_store(ctx,obj,field_pos,val,hl_obj_field_fetch(dst->t,o->p2)->t,"OSetField");
 				}
 				break;
 			case HVIRTUAL:
@@ -2204,7 +2206,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 					ereg field = LOAD_MEM_PTR(obj,sizeof(vvirtual)+HL_WSIZE*o->p2);
 					emit_test(ctx, field, OJNull);
 					int jidx = emit_jump(ctx, true);
-					emit_managed_store(ctx,field,0,val,dst->t->virt->fields[o->p2].t);
+					emit_managed_store(ctx,field,0,val,dst->t->virt->fields[o->p2].t,"OSetField");
 					int jend = emit_jump(ctx, false);
 					patch_jump(ctx, jidx);
 					bool need_type = dyn_need_type(rb->t);
@@ -2253,11 +2255,11 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			if( ra->t->kind == HSTRUCT ) {
 				hl_type *ft = hl_obj_field_fetch(r->t,o->p1)->t;
 				if( ft->kind == HPACKED ) {
-					emit_managed_copy(ctx,obj,field_pos,val,0,hl_get_obj_rt(ft->tparam)->size,ft->tparam,true);
+					emit_managed_copy(ctx,obj,field_pos,val,0,hl_get_obj_rt(ft->tparam)->size,ft->tparam,true,"OSetThis");
 					break;
 				}
 			}
-			emit_managed_store(ctx,obj,field_pos,val,hl_obj_field_fetch(r->t,o->p1)->t);
+			emit_managed_store(ctx,obj,field_pos,val,hl_obj_field_fetch(r->t,o->p1)->t,"OSetThis");
 		}
 		break;
 	case OCallThis:
@@ -2373,7 +2375,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			ereg offs = OFFSET(LOAD(dst), LOAD(ra),1,0);
 			ereg val = LOAD(rb);
 			// A pointer stored by address (a field of a structure value inside an array or a raw block) is a heap store like any other.
-			if( o->op == OSetMem ) emit_managed_store(ctx, offs, 0, val, rb->t);
+			if( o->op == OSetMem ) emit_managed_store(ctx, offs, 0, val, rb->t,"OSetMem");
 			else {
 				STORE_MEM(offs, 0, val);
 				patch_instr_mode(ctx, o->op == OSetI8 ? M_UI8 : M_UI16);
@@ -2438,13 +2440,13 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 					osize = rt->size;
 				}
 				ereg pos = (osize <= 8 && ((osize - 1) & osize) == 0) ? OFFSET(LOAD(dst), LOAD(ra), osize, 0) : OFFSET(LOAD(dst), emit_gen_ext(ctx,BINOP,LOAD(ra),MK_CONST(osize),M_I32,OMul),1,0);
-				emit_managed_copy(ctx,pos,0,LOAD(rb),0,osize,rb->t,!isPtr);
+				emit_managed_copy(ctx,pos,0,LOAD(rb),0,osize,rb->t,!isPtr,"OSetArray");
 			} else  {
 				ereg ensure_args[2] = { LOAD(dst), LOAD(ra) };
 				emit_native_call(ctx, hl_array_ensure, ensure_args, 2, &hlt_void);
 				ereg data = OFFSET(LOAD_MEM_PTR(LOAD(dst), offsetof(varray,data)), UNUSED, 0, HL_WSIZE);
 				ereg pos = OFFSET(data, LOAD(ra), hl_type_size(rb->t), 0);
-				emit_managed_store(ctx,pos,0,LOAD(rb),rb->t);
+				emit_managed_store(ctx,pos,0,LOAD(rb),rb->t,"OSetArray");
 			}
 		}
 		break;
@@ -2463,7 +2465,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 		STORE(dst, LOAD_MEM(LOAD(ra),0,dst->t));
 		break;
 	case OSetref:
-		emit_managed_store(ctx,LOAD(dst),0,LOAD(ra),dst->t->tparam);
+		emit_managed_store(ctx,LOAD(dst),0,LOAD(ra),dst->t->tparam,"OSetRef");
 		break;
 	case ORefData:
 		switch( ra->t->kind ) {
@@ -2518,7 +2520,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 	case OSetEnumField:
 		{
 			hl_enum_construct *c = &dst->t->tenum->constructs[0];
-			emit_managed_store(ctx,LOAD(dst),c->offsets[o->p2],LOAD(rb),c->params[o->p2]);
+			emit_managed_store(ctx,LOAD(dst),c->offsets[o->p2],LOAD(rb),c->params[o->p2],"OSetEnumField");
 		}
 		break;
 	case ONullCheck:

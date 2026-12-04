@@ -19,6 +19,7 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
+#define HL_GC_WRITE_FAMILY "std/maps"
 #include <hl.h>
 #ifdef HL_VCC
 #	pragma warning(disable:4034) // sizeof(void) == 0

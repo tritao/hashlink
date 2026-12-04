@@ -34,14 +34,17 @@ typedef struct {
 	int word;
 	// the block's size: a raw block has no type to tell it by
 	int size;
+	// what the word points to: its page's kind, and its type when the page holds typed blocks
+	int target_page_kind;
+	hl_type *target_type;
 	int64 count;
 } gc_cards_miss;
 
 #define GC_CARDS_MISSES 256
 
 static int gc_cards_verify;
-// HL_GC_CARDS_TEST_DROP=1 records nothing, to show that the checker reports a barrier that is missing.
-static bool gc_cards_test_drop;
+// HL_GC_CARDS_TEST_DROP: the family of stores whose barrier records nothing, or `all` (gc_write.h)
+static const char *gc_cards_test_drop;
 static FILE *gc_cards_out;
 static gc_cards_miss gc_cards_misses[GC_CARDS_MISSES];
 static int gc_cards_miss_count;
@@ -88,8 +91,8 @@ static void gc_cards_init( void ) {
 		gc_stress_every = gc_stress_left = atoll(stress);
 		gc_flags |= GC_STRESS;
 	}
-	gc_cards_test_drop = getenv("HL_GC_CARDS_TEST_DROP") != NULL;
 	if( !gc_cards_enabled ) return;
+	gc_cards_test_drop = getenv("HL_GC_CARDS_TEST_DROP");
 	if( gc_measure_level >= 2 )
 		hl_fatal("HL_GC_CARDS uses the write barrier, which HL_GC_MEASURE=2 also owns");
 	if( gc_cards_verify ) {
@@ -118,7 +121,7 @@ static void gc_cards_record( void *address, size_t bytes ) {
 #	else
 	gc_pheader *ph = GC_GET_PAGE(address);
 #	endif
-	if( gc_cards_test_drop || !ph || !INPAGE(address,ph) ) return;
+	if( !ph || !INPAGE(address,ph) ) return;
 	gc_cards_page *c = (gc_cards_page*)ph->cards;
 	if( !c ) return;
 	size_t offset = (size_t)((unsigned char*)address - ph->base);
@@ -129,12 +132,15 @@ static void gc_cards_record( void *address, size_t bytes ) {
 		if( !cards[card] ) cards[card] = 1;
 }
 
-static void gc_cards_miss_add( gc_pheader *ph, hl_type *type, int word, int size ) {
+static void gc_cards_miss_add( gc_pheader *ph, hl_type *type, int word, int size, gc_pheader *target, void *value ) {
 	gc_cards_miss_total++;
 	if( word > 64 ) word = 64; // the elements of an array are one place
+	hl_type *target_type = target->page_kind == MEM_KIND_DYNAMIC ? *(hl_type**)value : NULL;
+	if( !gc_plausible_type(target_type) ) target_type = NULL;
 	for(int i=0;i<gc_cards_miss_count;i++) {
 		gc_cards_miss *m = &gc_cards_misses[i];
-		if( m->type == type && m->word == word && m->page_kind == ph->page_kind && m->size == size ) {
+		if( m->type == type && m->word == word && m->page_kind == ph->page_kind && m->size == size
+			&& m->target_page_kind == target->page_kind && m->target_type == target_type ) {
 			m->count++;
 			return;
 		}
@@ -148,12 +154,25 @@ static void gc_cards_miss_add( gc_pheader *ph, hl_type *type, int word, int size
 	m->page_kind = ph->page_kind;
 	m->word = word;
 	m->size = size;
+	m->target_page_kind = target->page_kind;
+	m->target_type = target_type;
 	m->count = 1;
 }
 
 static bool gc_cards_was_marked( gc_pheader *ph, int bid ) {
 	gc_cards_page *c = (gc_cards_page*)ph->cards;
 	return c && c->prev && bid < c->prev_blocks && (c->prev[bid>>3] & (1<<(bid&7))) != 0;
+}
+
+/* Called by the allocator, under its lock, for each run of blocks it hands out: a block handed out since the last
+ * collection is new, whatever that collection's marks say of the free block it was. A conservative word can mark a free
+ * block, and hl_gc_free_block frees a marked one; the stores that fill the new block need no card. */
+static void gc_cards_taken( gc_pheader *ph, int bid, int count ) {
+	if( !gc_cards_verify ) return;
+	gc_cards_page *c = (gc_cards_page*)ph->cards;
+	if( !c || !c->prev ) return;
+	if( bid + count > c->prev_blocks ) count = c->prev_blocks - bid;
+	if( count > 0 ) gc_bits_clear(c->prev,bid,count);
 }
 
 // The words of an old block that survived, as gc_flush_mark reads them.
@@ -193,7 +212,7 @@ static void gc_cards_check_block( gc_pheader *ph, int bid ) {
 		if( gc_cards_was_marked(target,tid) ) continue;
 		size_t card = (size_t)((unsigned char*)block - ph->base) >> GC_CARD_BITS;
 		if( c->cards[card] ) continue;
-		gc_cards_miss_add(ph,type,(int)(block - start),bytes);
+		gc_cards_miss_add(ph,type,(int)(block - start),bytes,target,v);
 	}
 }
 
@@ -226,10 +245,12 @@ static void gc_cards_after_mark( void ) {
 		}
 		for(int i=0;i<gc_cards_miss_count;i++) {
 			gc_cards_miss *m = &gc_cards_misses[i];
-			char name[128];
+			char name[128], target[128];
 			gc_cards_type_name(m->type,name,sizeof(name));
-			fprintf(gc_cards_out,"GC-CARDS-MISS,collection=%d,page_kind=%d,kind=%d,type=%s,word=%d,size=%d,count=%lld\n",
-				gc_stats.mark_count + 1,m->page_kind,m->type ? (int)m->type->kind : -1,name,m->word,m->size,(long long)m->count);
+			gc_cards_type_name(m->target_type,target,sizeof(target));
+			fprintf(gc_cards_out,"GC-CARDS-MISS,collection=%d,page_kind=%d,kind=%d,type=%s,word=%d,size=%d,target_page_kind=%d,target_kind=%d,target_type=%s,count=%lld\n",
+				gc_stats.mark_count + 1,m->page_kind,m->type ? (int)m->type->kind : -1,name,m->word,m->size,
+				m->target_page_kind,m->target_type ? (int)m->target_type->kind : -1,target,(long long)m->count);
 		}
 		fprintf(gc_cards_out,"GC-CARDS,collection=%d,checked=%lld,missed=%lld,places=%d,places_dropped=%lld\n",
 			gc_stats.mark_count + 1,(long long)gc_cards_checked_words,(long long)gc_cards_miss_total,gc_cards_miss_count,(long long)gc_cards_miss_dropped);
@@ -261,6 +282,10 @@ static void gc_cards_after_mark( void ) {
 		memset(c->cards,0,count);
 		ph->cards = c;
 	}
+}
+
+HL_API bool hl_gc_write_barrier_dropped( const char *family ) {
+	return gc_cards_test_drop && (strcmp(gc_cards_test_drop,"all") == 0 || (family && strcmp(gc_cards_test_drop,family) == 0));
 }
 
 // Called where an allocation takes the collector's lock.
