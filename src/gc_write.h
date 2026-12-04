@@ -11,6 +11,16 @@ HL_API void hl_gc_write_barrier(void *address, size_t bytes);
  * reaches the family (gc_cards.c). hl_gc_write_barrier belongs to no family. */
 HL_API void hl_gc_write_barrier_of(void *address, size_t bytes, const char *family);
 HL_API bool hl_gc_write_barrier_dropped(const char *family);
+/* A native library (.hdll) whose stores of collector pointers into collector blocks all go through the barrier, by
+ * these helpers or hl_gc_write_barrier, says so with HL_GC_BARRIER_STORES at file scope in one of its sources. The
+ * loader tells the collector (hl_gc_native_library) of each library it loads: with young collections on, one that does
+ * not say so turns them off for the rest of the process (gc_young.c). */
+#ifdef __cplusplus
+#	define HL_GC_BARRIER_STORES extern "C" HL_EXPORT int hl_gc_barrier_stores = 1;
+#else
+#	define HL_GC_BARRIER_STORES HL_EXPORT int hl_gc_barrier_stores = 1;
+#endif
+HL_API void hl_gc_native_library(const char *name, bool barrier_stores);
 #ifndef HL_GC_WRITE_FAMILY
 #	define HL_GC_WRITE_FAMILY "native"
 #endif

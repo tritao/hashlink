@@ -465,8 +465,25 @@ static void gc_young_collect( void ) {
 	gc_young_log_line(false,ended - started - (checked - drained));
 }
 
+/* The native library that turned young collections off for the rest of the process: one that does not declare, with
+ * HL_GC_BARRIER_STORES (gc_write.h), that its stores into collector blocks go through the barrier. A store that skipped
+ * it would free a live block at the next young collection; full collections need no barrier. */
+static char *gc_young_off_by;
+
+HL_API void hl_gc_native_library( const char *name, bool barrier_stores ) {
+	if( !gc_young_enabled || barrier_stores ) return;
+	gc_global_lock(true);
+	if( !gc_young_off_by ) {
+		gc_young_off_by = strdup(name);
+		gc_young_trigger = 0; // collect at the default collector's points, as it would
+		fprintf(stderr,"HL: young collections are off: the native library %s does not declare that its stores go through the write barrier (HL_GC_BARRIER_STORES)\n",name);
+	}
+	gc_global_lock(false);
+}
+
 // Whether the old blocks kept since the last full collection call for one now.
 static bool gc_young_full_due( void ) {
+	if( gc_young_off_by ) return true;
 	double ratio = gc_live_ratio > 0 ? gc_live_ratio : 0.5;
 	int64 limit = (int64)(gc_young_live_after_full * ratio);
 	if( limit < gc_min_trigger_bytes ) limit = gc_min_trigger_bytes;

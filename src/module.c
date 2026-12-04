@@ -911,6 +911,12 @@ static void append_fields( char **p, hl_type *t ) {
 
 #define DISABLED_LIB_PTR ((void*)(int_val)2)
 
+// A native library loaded: the collector learns whether its stores take the write barrier (gc_write.h).
+static void *library_loaded( const char *name, void *h ) {
+	if( h != NULL ) hl_gc_native_library(name,dlsym(h,"hl_gc_barrier_stores") != NULL);
+	return h;
+}
+
 static void *resolve_library( const char *lib, bool is_opt ) {
 	char tmp[256];
 	void *h;
@@ -970,14 +976,14 @@ static void *resolve_library( const char *lib, bool is_opt ) {
 #	ifdef HL_64
 	strcpy(tmp+strlen(lib),"64.hdll");
 	h = dlopen(tmp,RTLD_LAZY);
-	if( h != NULL ) return h;
+	if( h != NULL ) return library_loaded(tmp,h);
 #	endif
 
 	strcpy(tmp+strlen(lib),".hdll");
 	h = dlopen(tmp,RTLD_LAZY);
 	if( h == NULL && !is_opt )
 		hl_fatal2("Failed to load library %s (%s)",tmp,dlerror());
-	return h;
+	return library_loaded(tmp,h);
 }
 
 /*
