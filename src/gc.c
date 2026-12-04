@@ -1595,6 +1595,9 @@ static bool atomic_bit_set( unsigned char *addr, unsigned char bitmask ) {
 		if( b ) *addr = v | bitmask;
 		return b;
 	}
+	/* During a mark, bits only go from 0 to 1: a block already marked, as most shared ones are by the time they are
+	 * reached again, is seen by a plain read, which skips the locked instruction. A stale 0 only falls through to it. */
+	if( (*(volatile unsigned char*)addr & bitmask) != 0 ) return false;
 #	if defined(HL_VCC)
 	return ((unsigned)InterlockedOr8((char*)addr,(char)bitmask) & bitmask) == 0;
 #	elif defined(HL_CLANG) || defined(HL_GCC)
