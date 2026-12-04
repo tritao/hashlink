@@ -38,6 +38,11 @@ foreach(_source IN ITEMS gc.c prof.c ryu/d2s.c ryu/f2s.c
     list(APPEND HL_LIBHL_SOURCES "${_hl_root}/src/${_source}")
 endforeach()
 list(APPEND HL_LIBHL_SOURCES "${_hl_root}/include/lz4/lz4.c" "${_hl_root}/include/lz4/lz4hc.c")
+# Medium blocks on line pages (src/allocator_lines.c) instead of the variable-size pages, until line pages replace them.
+option(HL_GC_LINES "Allocate the kinds src/allocator_lines.c routes on line pages" OFF)
+if(HL_GC_LINES)
+    set_property(SOURCE "${_hl_root}/src/gc.c" APPEND PROPERTY COMPILE_DEFINITIONS HL_GC_LINES)
+endif()
 if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
     list(APPEND HL_LIBHL_SOURCES
         "${_hl_root}/include/mdbg/mdbg.c"

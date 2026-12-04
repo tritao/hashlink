@@ -36,5 +36,8 @@ typedef struct {
 	gc_freelist free;
 	unsigned char *sizes;
 	char sizes_ref[SIZES_PADDING];
+	// A line page's block extents (allocator_lines.c); NULL on other pages.
+	unsigned char *starts;
+	unsigned char *ends;
 } gc_allocator_page_data;
 #endif
