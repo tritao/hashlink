@@ -22,57 +22,9 @@
 #define HL_GC_WRITE_FAMILY "std/buffer"
 #include <hl.h>
 #include <math.h>
-#include "ryu/ryu.h"
 
-static int hl_format_float(uchar *output, double value, int single) {
-	char scientific[32], digits[32], text[32];
-	int count = 0, point = 0, exponent = 0, length = 0, index;
-	const char *cursor;
-	if( isnan(value) ) return usprintf(output,32,USTR("NaN"));
-	if( isinf(value) ) return usprintf(output,32,value < 0 ? USTR("-Infinity") : USTR("Infinity"));
-	if( value == 0 ) return usprintf(output,32,USTR("0"));
-	length = single ? f2s_buffered_n((float)value,scientific) : d2s_buffered_n(value,scientific);
-	scientific[length] = 0;
-	cursor = scientific;
-	if( *cursor == '-' ) cursor++;
-	while( *cursor && *cursor != 'E' && *cursor != 'e' ) {
-		if( *cursor == '.' ) point = count;
-		else digits[count++] = *cursor;
-		cursor++;
-	}
-	if( strchr(scientific,'.') == NULL ) point = count;
-	if( *cursor ) exponent = (int)strtol(cursor + 1,NULL,10);
-	point += exponent;
-	while( count > 1 && digits[count - 1] == '0' ) count--;
-	length = 0;
-	if( scientific[0] == '-' ) text[length++] = '-';
-	if( point > 21 || point <= -6 ) {
-		text[length++] = digits[0];
-		if( count > 1 ) {
-			text[length++] = '.';
-			memcpy(text + length,digits + 1,count - 1);
-			length += count - 1;
-		}
-		length += snprintf(text + length,sizeof(text) - length,"e%+d",point - 1);
-	} else if( point <= 0 ) {
-		text[length++] = '0'; text[length++] = '.';
-		while( point++ < 0 ) text[length++] = '0';
-		memcpy(text + length,digits,count); length += count;
-	} else {
-		for( index = 0; index < count || index < point; index++ ) {
-			if( index == point ) text[length++] = '.';
-			text[length++] = index < count ? digits[index] : '0';
-		}
-	}
-	for( index = 0; index < length; index++ ) output[index] = (uchar)text[index];
-	output[length] = 0;
-	return length;
-}
-
-/* Formats a double the way Std.string does, without going through a buffer object. `output` needs 32 characters. */
-HL_PRIM int hl_format_double( uchar *output, double value ) {
-	return hl_format_float(output,value,0);
-}
+/* Std.string's float text (float_text.c). */
+int hl_format_float( uchar *output, double value, int single );
 
 #ifdef PRId64
 #	define PR_I64 USTR("%" PRId64)

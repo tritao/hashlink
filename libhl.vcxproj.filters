@@ -30,6 +30,9 @@
     <ClCompile Include="src\std\file.c">
       <Filter>std</Filter>
     </ClCompile>
+    <ClCompile Include="src\std\float_text.c">
+      <Filter>std</Filter>
+    </ClCompile>
     <ClCompile Include="src\std\fun.c">
       <Filter>std</Filter>
     </ClCompile>

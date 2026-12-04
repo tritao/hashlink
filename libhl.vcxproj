@@ -213,6 +213,7 @@
     <ClCompile Include="src\std\debug.c" />
     <ClCompile Include="src\std\error.c" />
     <ClCompile Include="src\std\file.c" />
+    <ClCompile Include="src\std\float_text.c" />
     <ClCompile Include="src\std\fun.c" />
     <ClCompile Include="src\std\maps.c" />
     <ClCompile Include="src\std\math.c" />

@@ -31,8 +31,8 @@ foreach(_name IN ITEMS auto_possess chartables compile config context convert df
 endforeach()
 
 set(HL_LIBHL_SOURCES)
-foreach(_source IN ITEMS gc.c prof.c ryu/d2s.c ryu/f2s.c
-        std/array.c std/buffer.c std/bytes.c std/cast.c std/date.c std/debug.c std/error.c std/file.c std/fun.c
+foreach(_source IN ITEMS gc.c prof.c
+        std/array.c std/buffer.c std/bytes.c std/cast.c std/date.c std/debug.c std/error.c std/file.c std/float_text.c std/fun.c
         std/maps.c std/math.c std/obj.c std/random.c std/regexp.c std/socket.c std/string.c std/sys.c std/track.c
         std/types.c std/ucs2.c std/thread.c std/process.c)
     list(APPEND HL_LIBHL_SOURCES "${_hl_root}/src/${_source}")
