@@ -229,7 +229,14 @@ HL_PRIM vbyte *hl_file_contents( vbyte *name, int *size ) {
 		return NULL;
 	hl_blocking(true);
 	fseek(f,0,SEEK_END);
-	len = ftell(f);
+	long end = ftell(f);
+	// a directory opens on Linux and has no length; a file past 2 GB does not fit the result
+	if( end < 0 || end > 0x7FFFFFFE ) {
+		fclose(f);
+		hl_blocking(false);
+		return NULL;
+	}
+	len = (int)end;
 	if( size ) *size = len;
 	fseek(f,0,SEEK_SET);
 	hl_blocking(false);
