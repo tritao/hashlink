@@ -656,6 +656,7 @@ typedef char pchar;
 
 #include <setjmp.h>
 
+struct hl_buffer;
 typedef struct {
 	pchar* file_path;
 	pchar** sys_args;
@@ -685,6 +686,8 @@ typedef struct {
 	void (*thread_unregistered)();
 	/* True while a profiler records events, so callers can skip building event payloads otherwise. */
 	bool (*profile_recording)();
+	/* Writes the embedder's text for an enum or abstract value and answers true, or answers false to let the VM print it. */
+	bool (*value_text)( struct hl_buffer *b, vdynamic *v );
 } hl_setup_t;
 
 HL_API hl_setup_t hl_setup;

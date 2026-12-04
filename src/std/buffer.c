@@ -431,6 +431,7 @@ static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack ) {
 		}
 		break;
 	case HABSTRACT:
+		if( hl_setup.value_text != NULL && hl_setup.value_text(b, v) ) break;
 		hl_buffer_char(b, '~');
 		hl_buffer_str(b, v->t->abs_name);
 		hl_buffer_char(b, ':');
@@ -442,6 +443,7 @@ static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack ) {
 			vlist l;
 			vlist *vtmp = stack;
 			hl_enum_construct *c = v->t->tenum->constructs + ((venum*)v)->index;
+			if( hl_setup.value_text != NULL && hl_setup.value_text(b, v) ) break;
 			if( !c->nparams ) {
 				hl_buffer_str(b, c->name);
 				break;
