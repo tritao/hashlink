@@ -614,6 +614,8 @@ HL_API void hl_register_thread( void *stack_top ) {
 	t->thread_id = hl_thread_id();
 	#ifdef HL_MAC
 	t->mach_thread_id = mach_thread_self();
+	#endif
+	#if defined(HL_THREADS) && !defined(HL_WIN)
 	t->pthread_id = (pthread_t)hl_thread_current();
 	#endif
 	t->stack_top = stack_top;

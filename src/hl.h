@@ -1139,6 +1139,9 @@ HL_API void hl_prof_unwind( int depth );
 #include <mach/mach.h>
 #include <signal.h>
 #endif
+#if defined(HL_THREADS) && !defined(HL_WIN)
+#include <pthread.h>
+#endif
 
 typedef struct {
 	int thread_id;
@@ -1165,6 +1168,9 @@ typedef struct {
 	void *gc_tlab;
 	#ifdef HL_MAC
 	thread_t mach_thread_id;
+	#endif
+	#if defined(HL_THREADS) && !defined(HL_WIN)
+	// the thread as hl_thread_current() gives it: Linux gives no kernel id of another thread to find it by
 	pthread_t pthread_id;
 	#endif
 	hl_cleanup_trap_ctx *cleanup_trap;

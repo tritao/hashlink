@@ -1108,6 +1108,18 @@ HL_PRIM int hl_get_thread_id( hl_thread *t ) {
 #endif
 }
 
+#ifdef HL_THREADS
+// Whether `tinf` is the information of thread `t`: POSIX threads are found by their handle, as Linux gives no kernel id of
+// a thread other than the current one.
+static bool is_thread_info( hl_thread_info *tinf, hl_thread *t ) {
+#	ifdef HL_WIN
+	return tinf->thread_id == hl_get_thread_id(t);
+#	else
+	return pthread_equal(tinf->pthread_id, (pthread_t)t) != 0;
+#	endif
+}
+#endif
+
 HL_PRIM void hl_thread_set_name( hl_thread *t, const char *name ) {
 #if !defined(HL_THREADS)
 	// nothing
@@ -1133,7 +1145,6 @@ HL_PRIM void hl_thread_set_name( hl_thread *t, const char *name ) {
 #ifdef HL_THREADS
 	hl_threads_info *threads = hl_gc_threads_info();
 	hl_thread_info *tinf;
-	int tid = hl_get_thread_id(t);
 	int len = (int)strlen(name);
 	if( len >= 127 ) len = 126;
 	// The list is read under its lock, which only a registered thread can take; others name only the system thread.
@@ -1141,7 +1152,7 @@ HL_PRIM void hl_thread_set_name( hl_thread *t, const char *name ) {
 		hl_gc_threads_lock(true);
 		for(int i=0;i<threads->count;i++) {
 			tinf = threads->threads[i];
-			if( tinf->thread_id == tid ) {
+			if( is_thread_info(tinf, t) ) {
 				memcpy(tinf->thread_name, name, len);
 				tinf->thread_name[len] = 0;
 			}
@@ -1158,14 +1169,13 @@ HL_PRIM vbyte *hl_thread_get_name( hl_thread *t ) {
 #ifdef HL_THREADS
 	hl_threads_info *threads = hl_gc_threads_info();
 	hl_thread_info *tinf;
-	int tid = hl_get_thread_id(t);
 	vbyte *name = NULL;
 	// Read under the list's lock, as hl_thread_set_name writes it; only a registered thread can take it.
 	if( !hl_get_thread() ) return NULL;
 	hl_gc_threads_lock(true);
 	for(int i=0;i<threads->count;i++) {
 		tinf = threads->threads[i];
-		if( tinf->thread_id == tid ) {
+		if( is_thread_info(tinf, t) ) {
 			name = *tinf->thread_name ? (vbyte*)tinf->thread_name : NULL;
 			break;
 		}
