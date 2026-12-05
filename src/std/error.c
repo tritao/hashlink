@@ -347,25 +347,19 @@ HL_PRIM bool hl_detect_debugger() {
 #	if defined(HL_WIN)
 	return (bool)IsDebuggerPresent();
 #	elif defined(HL_LINUX)
-	static int debugger_present = -1;
-	if(debugger_present < 0) {
-		char buf[2048];
-		char *tracer_pid;
-		ssize_t num_read;
-		debugger_present = 0;
-		int status_fd = open("/proc/self/status", O_RDONLY);
-		if (status_fd == -1)
-			return 0;
-		num_read = read(status_fd, buf, sizeof(buf));
-		close(status_fd);
-		if (num_read > 0) {
-			buf[num_read] = 0;
-			tracer_pid = strstr(buf, "TracerPid:");
-			if (tracer_pid && atoi(tracer_pid + sizeof("TracerPid:") - 1) > 0)
-				debugger_present = 1;
-		}
-	}
-	return debugger_present == 1;
+	// Looked up each time: a debugger can attach after a first call (the JIT asks while compiling, before --debug-wait
+	// lets one in) or detach, and every caller is on a rare path.
+	char buf[2048];
+	int status_fd = open("/proc/self/status", O_RDONLY);
+	if (status_fd == -1)
+		return false;
+	ssize_t num_read = read(status_fd, buf, sizeof(buf) - 1);
+	close(status_fd);
+	if (num_read <= 0)
+		return false;
+	buf[num_read] = 0;
+	char *tracer_pid = strstr(buf, "TracerPid:");
+	return tracer_pid && atoi(tracer_pid + sizeof("TracerPid:") - 1) > 0;
 #	elif defined(MAC_DEBUG)
 	return is_debugger_attached();
 #	else

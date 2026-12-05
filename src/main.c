@@ -608,7 +608,9 @@ int main(int argc, pchar *argv[]) {
 	hl_profile_end();
 	if( isExc ) {
 		hl_print_uncaught_exception(ctx.ret);
-		hl_debug_break();
+		// The HL debugger already stopped where it was thrown (break_on_trap): a native debugger has had no stop yet.
+		if( !hl_setup.is_debugger_attached )
+			hl_debug_break();
 #ifdef HL_THREADS
 		hl_gc_major();
 #else

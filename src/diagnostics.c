@@ -1,6 +1,6 @@
 /*
  * HLDI v2: a small, explicitly encoded diagnostics envelope.
- * The debugger remains on HLD2/HLD3; this endpoint starts with profiling and
+ * The debugger remains on HLD3; this endpoint starts with profiling and
  * leaves room for independent debugger, trace, and runtime-metrics services.
  */
 #include "diagnostics.h"

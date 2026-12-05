@@ -46,7 +46,6 @@ static hl_socket *debug_socket = NULL;
 static hl_socket *client_socket = NULL;
 static bool debugger_connected = false;
 static bool debugger_stopped = false;
-static bool debug_protocol3 = false;
 static volatile int debug_pending_sequence = 0;
 static volatile int debug_ack_sequence = 0;
 static hl_mutex *debug_notify_lock = NULL;
@@ -173,7 +172,7 @@ static void send_patch_refresh() {
    breakpoint mappings have been rebound and the adapter has acknowledged. */
 void hl_debug_notify_revision( hl_module *m ) {
 	int sequence;
-	if( !debug_protocol3 || debug_notify_lock == NULL || m == NULL ) return;
+	if( debug_notify_lock == NULL || m == NULL ) return;
 	hl_mutex_acquire(debug_notify_lock);
 	if( client_socket == NULL ) { hl_mutex_release(debug_notify_lock); return; }
 	sequence = ++debug_pending_sequence;
@@ -192,7 +191,7 @@ void hl_debug_notify_revision( hl_module *m ) {
 static void hl_debug_notify_remove( void *module ) {
 	hl_module *m = (hl_module*)module;
 	int sequence;
-	if( !debug_protocol3 || debug_notify_lock == NULL || m == NULL ) return;
+	if( debug_notify_lock == NULL || m == NULL ) return;
 	hl_mutex_acquire(debug_notify_lock);
 	if( client_socket == NULL ) { hl_mutex_release(debug_notify_lock); return; }
 	sequence = ++debug_pending_sequence;
@@ -211,8 +210,6 @@ static void hl_debug_loop() {
 	bool loop = false;
 	int pid = hl_sys_getpid();
 	hl_thread_set_name(hl_thread_current(),"hl.debugger");
-	const char *protocol = getenv("HL_DEBUG_PROTOCOL");
-	if( protocol && protocol[0] == '3' && protocol[1] == 0 ) debug_protocol3 = true;
 #	ifdef HL_64
 	flags |= 1;
 #	endif
@@ -233,7 +230,8 @@ static void hl_debug_loop() {
 		hl_mutex_acquire(debug_notify_lock);
 		client_socket = s;
 		hl_mutex_release(debug_notify_lock);
-		send(debug_protocol3 ? "HLD3" : "HLD2",4);
+		// HLD3 only: the debugger keeps the connection to hear of modules loaded, patched and retired, and acknowledges each.
+		send("HLD3",4);
 		send(&flags,4);
 		send(&hl_ver, 4);
 		send(&pid,4);
@@ -260,7 +258,7 @@ static void hl_debug_loop() {
 			send(&m->code->nfunctions,4);
 			for(int j=0;j<m->code->nfunctions;j++)
 				send_debug_function(m->code->functions+j,m->jit_debug+j,j,false,false,-1);
-			if( debug_protocol3 ) send_patch_regions(m);
+			send_patch_regions(m);
 		}
 		hl_module_registry_snapshot_free(mods,nmodules);
 
@@ -270,8 +268,8 @@ static void hl_debug_loop() {
 		// wait answer
 		// for some reason, this is not working on windows (recv returns 0 ?)
 		hl_socket_recv(s,&cmd,0,1);
-		if( debug_protocol3 ) debugger_connected = true;
-		while( debug_protocol3 && (cmd == 'R' || cmd == 'A' || cmd == 'B') ) {
+		debugger_connected = true;
+		while( cmd == 'R' || cmd == 'A' || cmd == 'B' ) {
 			if( cmd == 'R' )
 				send_patch_refresh();
 			else if( cmd == 'A' ) {
