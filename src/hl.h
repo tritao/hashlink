@@ -467,10 +467,22 @@ typedef struct {
 	void **global_value;
 } hl_type_enum;
 
+/*
+	How a scalar type's value relates to its storage: as stored, or an 8- or 16-bit type whose bits hold a signed value, or a
+	32-bit one whose bits hold an unsigned value. Typed code reads such a field by its width; boxing, conversions and text
+	read the value it holds. The bytecode writes one as HFLAVORED, then the storage kind and the value kind.
+*/
+#define HL_VALUE_AS_STORED	0
+#define HL_VALUE_SIGNED		1
+#define HL_VALUE_UNSIGNED	2
+#define HFLAVORED			0x7F
+#define hl_is_flavored(t)	(((t)->kind == HUI8 || (t)->kind == HUI16 || (t)->kind == HI32) && (t)->value_kind != HL_VALUE_AS_STORED)
+
 struct hl_type {
 	hl_type_kind kind;
 	union {
 		const uchar *abs_name;
+		int value_kind;
 		hl_type_fun *fun;
 		hl_type_obj *obj;
 		hl_type_enum *tenum;
@@ -487,6 +499,7 @@ struct hl_type {
 C_FUNCTION_BEGIN
 
 HL_API int hl_type_size( hl_type *t );
+HL_API bool hl_flavored_value( void *data, hl_type *t, int64 *value );
 #define hl_pad_size(size,t)	((t)->kind == HVOID ? 0 : ((-(size)) & (hl_type_size(t) - 1)))
 HL_API int hl_pad_struct( int size, hl_type *t );
 

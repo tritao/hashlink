@@ -946,6 +946,8 @@ static bool stage_patch_types( hl_module *m, hl_patch *patch, uchar **strings, v
 			(*allocations)[(*allocation_count)++]=fun;fun->nargs=src->data.fun.count;fun->args=(hl_type**)(fun+1);fun->ret=m->code->types+src->data.fun.result;
 			for(int j=0;j<src->data.fun.count;j++)fun->args[j]=m->code->types+src->data.fun.arguments[j];
 			dst->fun=fun;
+		}else if(src->tag==HUI8||src->tag==HUI16||src->tag==HI32){
+			dst->value_kind=src->data.value_kind;
 		}else if(src->tag==HABSTRACT){
 			dst->abs_name=strings[src->data.name];
 		}else if(src->tag==HREF||src->tag==HNULL||src->tag==HPACKED){

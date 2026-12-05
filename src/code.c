@@ -153,6 +153,14 @@ static const uchar *hl_read_ustring( hl_reader *r ) {
 
 static void hl_read_type( hl_reader *r, hl_type *t ) {
 	t->kind = READ();
+	if( (int)t->kind == HFLAVORED ) {
+		t->kind = READ();
+		t->value_kind = READ();
+		if( !((t->kind == HUI8 || t->kind == HUI16) && t->value_kind == HL_VALUE_SIGNED)
+			&& !(t->kind == HI32 && t->value_kind == HL_VALUE_UNSIGNED) )
+			ERROR("Invalid flavored scalar type");
+		return;
+	}
 	switch( (int)t->kind ) {
 	case HFUN:
 	case HMETHOD:
@@ -862,6 +870,8 @@ static int hash_type_first( hl_type *t, bool isrec ) {
 	int hash = -1;
 	int i;
 	H(t->kind);
+	if( hl_is_flavored(t) )
+		H(t->value_kind);
 	switch( t->kind ) {
 	case HFUN:
 	case HMETHOD:

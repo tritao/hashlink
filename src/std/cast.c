@@ -56,8 +56,39 @@ static vdynamic *hl_dyni32( int v ) {
 
 }
 
+/* The value a flavored scalar's bits hold (HL_VALUE_SIGNED, HL_VALUE_UNSIGNED), or false for any other type. */
+HL_PRIM bool hl_flavored_value( void *data, hl_type *t, int64 *value ) {
+	switch( t->kind ) {
+	case HUI8:
+		if( t->value_kind != HL_VALUE_SIGNED ) return false;
+		*value = *(signed char*)data;
+		return true;
+	case HUI16:
+		if( t->value_kind != HL_VALUE_SIGNED ) return false;
+		*value = *(short*)data;
+		return true;
+	case HI32:
+		if( t->value_kind != HL_VALUE_UNSIGNED ) return false;
+		*value = *(unsigned int*)data;
+		return true;
+	default:
+		return false;
+	}
+}
+
 HL_PRIM vdynamic *hl_make_dyn( void *data, hl_type *t ) {
 	vdynamic *v;
+	int64 flavored;
+	// A box holds the value, so a signed byte boxes as an Int and an unsigned 32-bit as the Int64 that holds it.
+	if( hl_flavored_value(data,t,&flavored) ) {
+		if( t->kind == HI32 ) {
+			v = (vdynamic*)hl_gc_alloc_noptr(sizeof(vdynamic));
+			v->t = &hlt_i64;
+			v->v.i64 = flavored;
+			return v;
+		}
+		return hl_dyni32((int)flavored);
+	}
 	switch( t->kind ) {
 	case HVOID:
 		return NULL;
@@ -134,6 +165,8 @@ HL_PRIM int hl_dyn_casti( void *data, hl_type *t, hl_type *to ) {
 		t = v->t;
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
+	int64 flavored;
+	if( hl_flavored_value(data,t,&flavored) ) return (int)flavored;
 	switch( t->kind ) {
 	case HUI8:
 		return *(unsigned char*)data;
@@ -171,6 +204,8 @@ HL_PRIM int64 hl_dyn_casti64( void *data, hl_type *t ) {
 		t = v->t;
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
+	int64 flavored;
+	if( hl_flavored_value(data,t,&flavored) ) return flavored;
 	switch( t->kind ) {
 	case HUI8:
 		return *(unsigned char*)data;
@@ -361,6 +396,8 @@ HL_PRIM double hl_dyn_castd( void *data, hl_type *t ) {
 		t = v->t;
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
+	int64 flavored;
+	if( hl_flavored_value(data,t,&flavored) ) return (double)flavored;
 	switch( t->kind ) {
 	case HF32:
 		return *(float*)data;
@@ -397,6 +434,8 @@ HL_PRIM float hl_dyn_castf( void *data, hl_type *t ) {
 		t = v->t;
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
+	int64 flavored;
+	if( hl_flavored_value(data,t,&flavored) ) return (float)flavored;
 	switch( t->kind ) {
 	case HF32:
 		return *(float*)data;

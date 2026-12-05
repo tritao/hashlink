@@ -230,6 +230,7 @@ typedef struct {
 		} fun;
 		int name;
 		int parameter;
+		int value_kind;
 		hl_patch_object_type obj;
 	} data;
 } hl_patch_type;

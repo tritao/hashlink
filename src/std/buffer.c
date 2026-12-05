@@ -153,6 +153,11 @@ static const uchar *hl_obj_to_ustring( hl_runtime_obj *rt, vdynamic *obj ) {
 
 static void hl_buffer_addr( hl_buffer *b, void *data, hl_type *t, vlist *stack ) {
 	uchar buf[32];
+	int64 flavored;
+	if( hl_flavored_value(data,t,&flavored) ) {
+		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,flavored));
+		return;
+	}
 	switch( t->kind ) {
 	case HUI8:
 		hl_buffer_str_sub(b,buf,usprintf(buf,32,USTR("%d"),(int)*(unsigned char*)data));

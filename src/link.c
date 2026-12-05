@@ -658,6 +658,7 @@ static unsigned int structural_hash( link_ctx *L, hl_type *t ) {
 		}
 		break;
 	default:
+		if( hl_is_flavored(t) ) h = hash_mix(h, (unsigned int)t->value_kind);
 		break;
 	}
 	return h;
@@ -686,6 +687,10 @@ static bool same_structure( hl_type *a, hl_type *b ) {
 	case HVIRTUAL:
 		return a->virt->nominal_identity == b->virt->nominal_identity && a->virt->nfields == b->virt->nfields
 			&& same_fields(a->virt->fields, b->virt->fields, a->virt->nfields);
+	case HUI8:
+	case HUI16:
+	case HI32:
+		return a->value_kind == b->value_kind;
 	default:
 		return true;
 	}
@@ -778,6 +783,14 @@ static void read_fields( link_ctx *L, link_section *s, hl_obj_field *fields, int
 /* Reads one type of the section's table into `t`, as hl_read_type does, through the section's maps. */
 static void read_type( link_ctx *L, link_section *s, hl_type *t, hl_alloc *alloc ) {
 	t->kind = (hl_type_kind)rd_byte(L);
+	t->value_kind = HL_VALUE_AS_STORED;
+	if( (int)t->kind == HFLAVORED ) {
+		t->kind = (hl_type_kind)rd_byte(L);
+		t->value_kind = rd_byte(L);
+		if( !hl_is_flavored(t) || ((t->kind == HUI8 || t->kind == HUI16) ? t->value_kind != HL_VALUE_SIGNED : t->value_kind != HL_VALUE_UNSIGNED) )
+			malformed(L, "invalid flavored scalar type");
+		return;
+	}
 	switch( (int)t->kind ) {
 	case HFUN:
 	case HMETHOD:
@@ -893,6 +906,11 @@ static void read_type( link_ctx *L, link_section *s, hl_type *t, hl_alloc *alloc
 /* Steps over one type of the table, so pass 2 can read the structural types before the definitions that refer to them. */
 static void skip_type( link_ctx *L ) {
 	int kind = rd_byte(L);
+	if( kind == HFLAVORED ) {
+		rd_byte(L);
+		rd_byte(L);
+		return;
+	}
 	switch( kind ) {
 	case HFUN:
 	case HMETHOD:
@@ -980,6 +998,7 @@ static void patch_type_of( link_ctx *L, int k, hl_type *t ) {
 	hl_patch_type *pt = P->ptypes + k;
 	int *trace = P->trace, n = 0;
 	pt->tag = t->kind;
+	pt->data.value_kind = hl_is_flavored(t) ? t->value_kind : HL_VALUE_AS_STORED;
 	switch( t->kind ) {
 	case HFUN:
 	case HMETHOD:
