@@ -86,6 +86,15 @@ static const int GC_SIZES[GC_PARTITIONS] = {4,8,12,16,20,	8,64,1<<13,	4,0};
 
 static gc_pheader *gc_pages[GC_PAGE_SLOTS] = {NULL};
 static gc_pheader *gc_free_pages[GC_PAGE_SLOTS] = {NULL};
+// Where allocation looks for a page's short runs once no page from gc_free_pages[pid] on has a long one.
+static gc_pheader *gc_short_pages[GC_PAGE_SLOTS] = {NULL};
+
+/*
+	A run of fewer blocks than this is short. A refill of a thread's buffer that took one would be back for more after a
+	few allocations, each refill a slow call, so short runs are handed out only when no page has a long one, before a new
+	page is made, or to a request they fill.
+*/
+#define GC_SHORT_RUN 4
 
 #define MAX_FL_CACHED 16
 
@@ -105,6 +114,7 @@ static void alloc_freelist( gc_freelist *fl, int size ) {
 		fl->size_bits = size;
 		fl->count = 0;
 		fl->current = 0;
+		fl->shorts = 0;
 		return;
 	}
 	int bytes = (int)sizeof(gc_fl) * (1<<size);
@@ -113,6 +123,7 @@ static void alloc_freelist( gc_freelist *fl, int size ) {
 	fl->data = (gc_fl*)malloc(bytes);
 	fl->count = 0;
 	fl->current = 0;
+	fl->shorts = 0;
 	fl->size_bits = size;
 }
 
@@ -153,6 +164,8 @@ static void freelist_take( gc_freelist *fl, int k, int taken ) {
 	run->pos += (fl_cursor)taken;
 	run->count -= (fl_cursor)taken;
 	if( run->count ) return;
+	// The long runs are used up before current reaches the short ones, so a short run is never before current.
+	if( k >= fl->count - fl->shorts ) fl->shorts--;
 	if( k == fl->current ) {
 		fl->current++;
 		return;
@@ -251,6 +264,43 @@ static void flush_emit_run( void *context, int pos, int count ) {
 	freelist_append((gc_freelist*)context,pos,count);
 }
 
+// Whether the page's free runs are split into long and short ones: a page of one fixed block size, which buffers refill from.
+static HL_INLINE bool gc_page_splits_runs( gc_allocator_page_data *p ) {
+	return !p->sizes && !p->starts && p->part != GC_LARGE_PART;
+}
+
+// The runs of fl still to hand out, in address order, into `into`, which holds as many as fl.
+static void freelist_sorted( gc_freelist *fl, gc_freelist *into ) {
+	int a = fl->current, a_end = fl->count - fl->shorts, b = a_end, n = 0;
+	while( a < a_end || b < fl->count ) {
+		if( b >= fl->count || (a < a_end && GET_FL(fl,a)->pos < GET_FL(fl,b)->pos) )
+			into->data[n++] = fl->data[a++];
+		else
+			into->data[n++] = fl->data[b++];
+	}
+	into->count = n;
+}
+
+// Moves the short runs of a list in address order after its long ones, each part keeping its order.
+static void freelist_shorts_last( gc_freelist *fl ) {
+	int shorts = 0;
+	for(int k=fl->current;k<fl->count;k++)
+		if( GET_FL(fl,k)->count < GC_SHORT_RUN ) shorts++;
+	if( shorts && shorts < fl->count - fl->current ) {
+		gc_freelist moved;
+		alloc_freelist(&moved,fl->size_bits);
+		int longs = fl->current;
+		for(int k=fl->current;k<fl->count;k++) {
+			gc_fl run = *GET_FL(fl,k);
+			if( run.count < GC_SHORT_RUN ) moved.data[moved.count++] = run;
+			else fl->data[longs++] = run;
+		}
+		memcpy(GET_FL(fl,longs),moved.data,sizeof(gc_fl) * shorts);
+		free_freelist(&moved);
+	}
+	fl->shorts = shorts;
+}
+
 // Clears the bits [from, from + count) of a bitmap, whole bytes at once.
 static void gc_bits_clear( unsigned char *bits, int from, int count ) {
 	int to = from + count;
@@ -278,6 +328,16 @@ static void flush_free_list( gc_pheader *ph ) {
 	gc_freelist new_fl;
 	alloc_freelist(&new_fl,p->free.size_bits);
 	gc_freelist old_fl = p->free;
+	// The old runs in address order, as the scans below read them.
+	gc_fl *old_runs = old_fl.current < old_fl.count ? GET_FL(&old_fl,old_fl.current) : NULL;
+	int old_count = old_fl.count - old_fl.current;
+	gc_freelist old_sorted;
+	old_sorted.data = NULL;
+	if( old_fl.shorts && old_fl.shorts < old_count ) {
+		alloc_freelist(&old_sorted,old_fl.size_bits);
+		freelist_sorted(&old_fl,&old_sorted);
+		old_runs = old_sorted.data;
+	}
 	gc_fl *cur_pos = NULL;
 	int reuse_index = old_fl.current;
 	gc_fl *reuse = reuse_index < old_fl.count ? GET_FL(&old_fl,reuse_index++) : NULL;
@@ -293,10 +353,11 @@ static void flush_free_list( gc_pheader *ph ) {
 		reuse = NULL;
 	} else if( !p->sizes ) {
 		// A fixed-class page: its free runs are the unmarked blocks and the old free runs, found a word at a time.
-		gc_fixed_free_runs(bmp,p->first_block,ph->block_count,old_fl.current < old_fl.count ? GET_FL(&old_fl,old_fl.current) : NULL,old_fl.count - old_fl.current,flush_emit_run,&new_fl);
+		gc_fixed_free_runs(bmp,p->first_block,ph->block_count,old_runs,old_count,flush_emit_run,&new_fl);
 		bid = last;
-		reuse = NULL; // gc_fixed_free_runs walked old_fl itself
-	}
+		reuse = NULL; // gc_fixed_free_runs walked the old runs itself
+	} else if( old_fl.shorts )
+		hl_fatal("Short free runs on a page that does not split them");
 	while( bid < last ) {
 		if( bid == next_bid ) {
 			if( cur_pos && cur_pos->pos + cur_pos->count == bid ) {
@@ -334,14 +395,14 @@ static void flush_free_list( gc_pheader *ph ) {
 		gc_freelist ref;
 		alloc_freelist(&ref,new_fl.size_bits);
 		gc_fl *cur_ref = NULL;
-		int ref_index = old_fl.current, ref_bid = p->first_block;
-		gc_fl *ref_reuse = ref_index < old_fl.count ? GET_FL(&old_fl,ref_index++) : NULL;
+		int ref_index = 0, ref_bid = p->first_block;
+		gc_fl *ref_reuse = ref_index < old_count ? old_runs + ref_index++ : NULL;
 		int ref_next = ref_reuse ? ref_reuse->pos : -1;
 		while( ref_bid < last ) {
 			if( ref_bid == ref_next ) {
 				if( cur_ref && cur_ref->pos + cur_ref->count == ref_bid ) cur_ref->count += ref_reuse->count;
 				else { freelist_append(&ref,ref_reuse->pos,ref_reuse->count); cur_ref = GET_FL(&ref,ref.count - 1); }
-				ref_reuse = ref_index < old_fl.count ? GET_FL(&old_fl,ref_index++) : NULL;
+				ref_reuse = ref_index < old_count ? old_runs + ref_index++ : NULL;
 				ref_bid = cur_ref->count + cur_ref->pos;
 				ref_next = ref_reuse ? ref_reuse->pos : -1;
 				continue;
@@ -359,6 +420,8 @@ static void flush_free_list( gc_pheader *ph ) {
 		if( !same ) hl_fatal("Fast free-run scan differs from the one-block-at-a-time scan");
 	}
 #	endif
+	if( old_sorted.data ) free_freelist(&old_sorted);
+	if( gc_page_splits_runs(p) ) freelist_shorts_last(&new_fl);
 	p->free = new_fl;
 	p->need_flush = false;
 	if( gc_measure_level ) {
@@ -412,36 +475,53 @@ static void flush_free_list( gc_pheader *ph ) {
 // Every block position and run length of a page, including the end of a run that reaches the page's last block.
 typedef char gc_fl_cursor_holds_page_blocks[GC_PAGE_SIZE <= (fl_cursor)~0 ? 1 : -1];
 
+// The run of a page's list to take `want` blocks from, or -1: a short run when one fills the request, else a long run, else
+// with `shorts_too` a short one.
+static int gc_run_to_take( gc_freelist *fl, int want, bool shorts_too ) {
+	if( fl->shorts && want < GC_SHORT_RUN ) return fl->count - 1;
+	if( fl->current < fl->count - fl->shorts ) return fl->current;
+	if( shorts_too && fl->current < fl->count ) return fl->current;
+	return -1;
+}
+
 static void *gc_allocator_alloc_run( int oc, int part, int kind, int want, int *got, bool new_page ) {
 	int pid = GC_PID(oc,part,kind);
-	gc_pheader *ph = gc_free_pages[pid];
+	gc_pheader *ph;
 	gc_allocator_page_data *p = NULL;
-	int bid = -1;
-	int taken = 1;
-	while( ph ) {
+	int k = -1;
+	for(ph=gc_free_pages[pid];ph;ph=ph->next_page) {
 		p = &ph->alloc;
 		if( p->need_flush )
 			flush_free_list(ph);
-		gc_freelist *fl = &p->free;
-		if( fl->current < fl->count ) {
-			gc_fl *c = GET_FL(fl,fl->current);
-			taken = c->count < want ? c->count : want;
-			bid = c->pos;
-			freelist_take(fl,fl->current,taken);
-			break;
+		k = gc_run_to_take(&p->free,want,want < GC_SHORT_RUN);
+		if( k >= 0 ) break;
+	}
+	if( ph ) {
+		gc_free_pages[pid] = ph;
+	} else {
+		// No page from the cursor on has a long run: none will until the next collection or a freed block moves it back.
+		gc_free_pages[pid] = NULL;
+		for(ph=gc_short_pages[pid];ph;ph=ph->next_page) {
+			p = &ph->alloc;
+			if( p->need_flush )
+				flush_free_list(ph);
+			k = gc_run_to_take(&p->free,want,true);
+			if( k >= 0 ) break;
 		}
-		ph = ph->next_page;
+		gc_short_pages[pid] = ph;
+		if( ph && k < p->free.count - p->free.shorts ) gc_free_pages[pid] = ph;
 	}
 	if( ph == NULL ) {
 		if( !new_page )
 			return NULL;
 		ph = gc_allocator_new_page(pid, GC_SIZES[part], GC_PAGE_SIZE, kind, GC_LAYOUT_FIXED);
 		p = &ph->alloc;
-		gc_fl *c = GET_FL(&p->free,p->free.current);
-		bid = c->pos;
-		taken = c->count < want ? c->count : want;
-		freelist_take(&p->free,p->free.current,taken);
+		k = p->free.current;
+		gc_free_pages[pid] = ph;
 	}
+	gc_fl *c = GET_FL(&p->free,k);
+	int bid = c->pos, taken = c->count < want ? c->count : want;
+	freelist_take(&p->free,k,taken);
 	*got = taken;
 	unsigned char *ptr = ph->base + bid * p->block_size;
 #	ifdef GC_DEBUG
@@ -459,7 +539,6 @@ static void *gc_allocator_alloc_run( int oc, int part, int kind, int want, int *
 	ph->alloc.allocated = 1;
 	gc_young_taken(ph,bid,taken);
 	gc_cards_taken(ph,bid,taken);
-	gc_free_pages[pid] = ph;
 	return ptr;
 }
 
@@ -609,6 +688,7 @@ static void gc_allocator_unlink_page( int pid, gc_pheader *ph ) {
 	*link = next;
 	if( next ) next->prev_page = prev;
 	if( gc_free_pages[pid] == ph ) gc_free_pages[pid] = next;
+	if( gc_short_pages[pid] == ph ) gc_short_pages[pid] = next;
 	if( gc_empty_link == &ph->next_page ) gc_empty_link = link;
 }
 static void gc_empty_sweep_begin(void) {
@@ -730,6 +810,7 @@ static void gc_allocator_release_class( int oc ) {
 		}
 		gc_pages[pid] = NULL;
 		gc_free_pages[pid] = NULL;
+		gc_short_pages[pid] = NULL;
 	}
 }
 
@@ -847,6 +928,7 @@ static void gc_allocator_before_mark( void ) {
 	for(pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_pheader *p = gc_pages[pid];
 		gc_free_pages[pid] = p;
+		gc_short_pages[pid] = p;
 		while( p ) {
 			p->bmp = p->mark_bmp;
 			MZERO(p->bmp,(p->block_count + 7) >> 3);
@@ -1033,6 +1115,7 @@ static void gc_allocator_pages_settled( void ) {
 static void gc_allocator_before_young_mark( void ) {
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_free_pages[pid] = gc_pages[pid];
+		gc_short_pages[pid] = gc_pages[pid];
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
 			if( ph->alloc.allocated ) ph->alloc.need_flush = true;
 	}
@@ -1126,17 +1209,28 @@ static int64 gc_allocator_marked_bytes( gc_pheader *ph ) {
 	return units * p->block_size;
 }
 
+// The first of the runs [from, to) of fl, which are in ascending order, that does not start before `pos`.
+static int freelist_search( gc_freelist *fl, int from, int to, int pos ) {
+	while( from < to ) {
+		int mid = (from + to) >> 1;
+		if( (int)GET_FL(fl,mid)->pos < pos ) from = mid + 1; else to = mid;
+	}
+	return from;
+}
+
+// Whether [pos, pos + count) overlaps one of the runs [from, to) of fl, which are in ascending order.
+static bool freelist_overlaps( gc_freelist *fl, int from, int to, int pos, int count ) {
+	int lo = freelist_search(fl,from,to,pos);
+	return (lo > from && (int)(GET_FL(fl,lo - 1)->pos + GET_FL(fl,lo - 1)->count) > pos) || (lo < to && pos + count > (int)GET_FL(fl,lo)->pos);
+}
+
 /*
-	Inserts the run [pos, pos + count) among the free runs still to hand out, which are in ascending order, merging it with
+	Inserts the run [pos, pos + count) among the runs [from, fl->count) of fl, which are in ascending order, merging it with
 	its neighbours. False when it overlaps one of them: those blocks are free already.
 */
-static bool freelist_insert( gc_freelist *fl, int pos, int count ) {
-	int lo = fl->current, hi = fl->count;
-	while( lo < hi ) {
-		int mid = (lo + hi) >> 1;
-		if( (int)GET_FL(fl,mid)->pos < pos ) lo = mid + 1; else hi = mid;
-	}
-	gc_fl *prev = lo > fl->current ? GET_FL(fl,lo - 1) : NULL, *next = lo < fl->count ? GET_FL(fl,lo) : NULL;
+static bool freelist_insert( gc_freelist *fl, int from, int pos, int count ) {
+	int lo = freelist_search(fl,from,fl->count,pos);
+	gc_fl *prev = lo > from ? GET_FL(fl,lo - 1) : NULL, *next = lo < fl->count ? GET_FL(fl,lo) : NULL;
 	if( (prev && (int)(prev->pos + prev->count) > pos) || (next && pos + count > (int)next->pos) ) return false;
 	bool join_prev = prev && (int)(prev->pos + prev->count) == pos, join_next = next && pos + count == (int)next->pos;
 	if( join_prev && join_next ) {
@@ -1189,12 +1283,20 @@ static int gc_allocator_free_block( gc_pheader *ph, int bid ) {
 		if( p->starts ) gc_lines_clear_units(ph,bid,count);
 		return bytes;
 	}
-	if( !freelist_insert(&p->free,bid,count) ) return -1;
+	gc_freelist *fl = &p->free;
+	gc_pheader **cursor = &gc_free_pages[pid];
+	if( gc_page_splits_runs(p) ) {
+		// A single block is a short run: it goes among the short ones, which come last.
+		int long_end = fl->count - fl->shorts, before = fl->count;
+		if( freelist_overlaps(fl,fl->current,long_end,bid,count) || !freelist_insert(fl,long_end,bid,count) ) return -1;
+		fl->shorts += fl->count - before;
+		cursor = &gc_short_pages[pid];
+	} else if( !freelist_insert(fl,fl->current,bid,count) )
+		return -1;
 	if( p->sizes ) p->sizes[bid] = 0;
 	if( p->starts ) gc_lines_clear_units(ph,bid,count);
-	// Allocation looks for room from gc_free_pages[pid] on, and pages are prepended: a page newer than the cursor's lies before
-	// it, where allocation would not look until the next collection.
-	gc_pheader *cursor = gc_free_pages[pid];
-	if( !cursor || p->serial > cursor->alloc.serial ) gc_free_pages[pid] = ph;
+	// Allocation looks for room from its cursor on, and pages are prepended: a page newer than the cursor's lies before it,
+	// where allocation would not look until the next collection.
+	if( !*cursor || p->serial > (*cursor)->alloc.serial ) *cursor = ph;
 	return bytes;
 }

@@ -16,6 +16,9 @@ typedef struct _gc_freelist {
 	int current;
 	int count;
 	int size_bits;
+	// The last `shorts` runs, those of fewer than GC_SHORT_RUN blocks: a flush puts them after the others, in address order
+	// within each part, so a page's long runs are handed out first (allocator.c, flush_free_list).
+	int shorts;
 	gc_fl *data;
 } gc_freelist;
 
