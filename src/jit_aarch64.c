@@ -1162,7 +1162,7 @@ static void emit_store( code_ctx *ctx, einstr *e ) {
 }
 
 static void emit_load_addr( code_ctx *ctx, einstr *e, ereg out_e ) {
-	emit_mode lmode = (emit_mode)e->nargs;
+	emit_mode lmode = LOAD_MEM_MODE(e);
 	Arm64Reg base;
 	int offs = e->size_offs;
 	if( REG_KIND(e->a) == R_REG ) {
@@ -1186,6 +1186,10 @@ static void emit_load_addr( code_ctx *ctx, einstr *e, ereg out_e ) {
 	}
 	Arm64Reg dst = (REG_KIND(out_e) == R_REG) ? gpr_id(out_e) : ARM_TMP2;
 	emit_ld_st(ctx, true, lmode, dst, base, offs);
+	if( LOAD_MEM_SIGNED(e) ) {
+		if( e->mode == M_PTR ) emit_sxt_to_ptr(ctx, lmode, dst, dst);
+		else emit_sxt_to_int(ctx, lmode, dst, dst);
+	}
 	if( REG_KIND(out_e) != R_REG ) {
 		emit_mov(ctx, out_e, R(ARM_TMP2), e->mode);
 	}

@@ -114,6 +114,12 @@ typedef struct {
 	};
 } einstr;
 
+// A LOAD_ADDR reads memory of the mode in the low byte of `nargs`; a narrow read flagged signed sign-extends to the
+// result's mode (a field of a signed byte or short type), any other narrow read zero-extends.
+#define LOAD_SIGNED 0x100
+#define LOAD_MEM_MODE(e) ((emit_mode)((e)->nargs & 0xFF))
+#define LOAD_MEM_SIGNED(e) (((e)->nargs & LOAD_SIGNED) != 0)
+
 typedef enum {
 	R_VALUE			= 0,
 	R_REG			= 0x40000000,

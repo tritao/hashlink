@@ -419,9 +419,9 @@ static void dump_instr( jit_ctx *ctx, einstr *e, int cur_pos ) {
 		printf(" @%X", cur_pos + 1 + e->size_offs);
 		break;
 	case LOAD_ADDR:
-		if( e->nargs != e->mode ) {
+		if( LOAD_MEM_MODE(e) != e->mode ) {
 			if( e->mode == M_PTR ) printf("-ptr");
-			printf("%s", e->nargs == M_PTR ? "-ptr" : emit_mode_str(e->nargs));
+			printf("%s%s", LOAD_MEM_MODE(e) == M_PTR ? "-ptr" : emit_mode_str(LOAD_MEM_MODE(e)), LOAD_MEM_SIGNED(e) ? "-signed" : "");
 		}
 		printf(" %s[%Xh]", val_str(e->a,M_PTR), e->size_offs);
 		break;

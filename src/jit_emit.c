@@ -554,8 +554,16 @@ static ereg emit_load_mem( emit_ctx *ctx, ereg v, int offset, hl_type *size_t, h
 	e->mode = hl_type_mode(to_t);
 	e->a = v;
 	e->nargs = hl_type_mode(size_t);
+	// A signed byte or short read into a wider register reads as its value.
+	if( (size_t->kind == HUI8 || size_t->kind == HUI16) && size_t->value_kind == HL_VALUE_SIGNED && e->nargs != e->mode )
+		e->nargs |= LOAD_SIGNED;
 	e->size_offs = offset;
 	return new_value(ctx);
+}
+
+// A field reads at its own width: a byte or short field widens to its destination's register.
+static ereg emit_load_field( emit_ctx *ctx, ereg obj, int offset, hl_type *field_t, hl_type *to_t ) {
+	return emit_load_mem(ctx, obj, offset, field_t->kind == HUI8 || field_t->kind == HUI16 ? field_t : to_t, to_t);
 }
 
 static ereg emit_load_reg_block( emit_ctx *ctx, emit_block *b, vreg *r );
@@ -2151,7 +2159,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 							break;
 						}
 					}
-					STORE(dst, LOAD_MEM(r,rt->fields_indexes[o->p3],dst->t));
+					STORE(dst, emit_load_field(ctx,r,rt->fields_indexes[o->p3],hl_obj_field_fetch(ra->t,o->p3)->t,dst->t));
 				}
 				break;
 			case HVIRTUAL:
@@ -2245,7 +2253,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 					break;
 				}
 			}
-			STORE(dst, LOAD_MEM(obj, field_pos, dst->t));
+			STORE(dst, emit_load_field(ctx, obj, field_pos, hl_obj_field_fetch(r->t,o->p2)->t, dst->t));
 		}
 		break;
 	case OSetThis:

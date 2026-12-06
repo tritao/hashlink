@@ -1682,9 +1682,13 @@ void hl_codegen_function( jit_ctx *jit ) {
 			if( IS_REG(e->a) && e->nargs == e->mode ) {
 				emit_mov(ctx, out, REG_ADD_OFFSET(REG_PTR(e->a),e->size_offs), e->nargs);
 			} else {
-				ereg tmp = IS_REG(out) || (e->nargs == e->mode) ? out : RTMP;
+				emit_mode lmode = LOAD_MEM_MODE(e);
+				ereg tmp = IS_REG(out) || (lmode == e->mode) ? out : RTMP;
 				emit_mov(ctx, RTMP, e->a, M_PTR);
-				emit_mov(ctx, tmp, MK_ADDR(RTMP,e->size_offs), e->nargs);
+				if( LOAD_MEM_SIGNED(e) )
+					emit_ext(ctx, lmode == M_UI8 ? MOVSX8 : MOVSX16, tmp, MK_ADDR(RTMP,e->size_offs), M_PTR, 0);
+				else
+					emit_mov(ctx, tmp, MK_ADDR(RTMP,e->size_offs), lmode);
 				if( out != tmp )
 					emit_mov(ctx, out, tmp, e->mode);
 			}
