@@ -560,12 +560,14 @@ typedef struct {
 	vbyte *data; // exact backing allocation base; growth never changes the array identity
 } varray;
 
-// The leading fields of a Haxe `runtime.memory.Span`: `length` elements from `base`. A span owns nothing; whatever
-// holds the memory keeps it alive.
+// The leading fields of a Haxe `runtime.memory.Span`: `length` elements from `base`, which may lie inside the block
+// `owner` starts. The collector keeps a block alive only from its start, so `owner` is what holds the memory; it is
+// null for memory the collector does not own.
 typedef struct {
 	hl_type *t;
 	vbyte *base;
 	int length;
+	vbyte *owner;
 } vspan;
 
 /* Optional access for arrays whose elements are not stored as a contiguous native array. */
