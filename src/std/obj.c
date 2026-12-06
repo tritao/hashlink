@@ -1028,17 +1028,11 @@ HL_PRIM int hl_dyn_geti( vdynamic *d, int hfield, hl_type *t ) {
 		d = hl_obj_lookup_extra(d,hfield);
 		return d == NULL ? 0 : hl_dyn_casti(&d,&hlt_dyn,t);
 	}
-	if( t->kind == HENUMTAG || ft->kind == HENUMTAG || hl_is_flavored(ft) )
+	if( t->kind == HENUMTAG || ft->kind == HENUMTAG )
 		return hl_dyn_casti(addr,ft,t);
+	int64 integer;
+	if( hl_integer_value(addr,ft,&integer) ) return (int)integer;
 	switch( ft->kind ) {
-	case HUI8:
-		return *(unsigned char*)addr;
-	case HUI16:
-		return *(unsigned short*)addr;
-	case HI32:
-		return *(int*)addr;
-	case HI64:
-		return (int)*(int64*)addr;
 	case HF32:
 		return (int)*(float*)addr;
 	case HF64:
@@ -1058,16 +1052,9 @@ HL_PRIM int64 hl_dyn_geti64( vdynamic *d, int hfield ) {
 		d = hl_obj_lookup_extra(d,hfield);
 		return d == NULL ? 0 : hl_dyn_casti64(&d,&hlt_dyn);
 	}
-	if( hl_is_flavored(ft) )
-		return hl_dyn_casti64(addr,ft);
+	int64 integer;
+	if( hl_integer_value(addr,ft,&integer) ) return integer;
 	switch( ft->kind ) {
-	case HUI8:
-		return *(unsigned char*)addr;
-	case HUI16:
-		return *(unsigned short*)addr;
-	case HI32:
-		return *(int*)addr;
-	case HI64:
 	case HGUID:
 		return *(int64*)addr;
 	case HF32:

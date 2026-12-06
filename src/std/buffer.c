@@ -153,26 +153,14 @@ static const uchar *hl_obj_to_ustring( hl_runtime_obj *rt, vdynamic *obj ) {
 
 static void hl_buffer_addr( hl_buffer *b, void *data, hl_type *t, vlist *stack ) {
 	uchar buf[32];
-	int64 flavored;
-	if( hl_flavored_value(data,t,&flavored) ) {
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,flavored));
+	int64 integer;
+	if( hl_integer_value(data,t,&integer) ) {
+		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,integer));
 		return;
 	}
 	switch( t->kind ) {
-	case HUI8:
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,USTR("%d"),(int)*(unsigned char*)data));
-		break;
-	case HUI16:
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,USTR("%d"),(int)*(unsigned short*)data));
-		break;
 	case HENUMTAG:
 		hl_buffer_rec(b,(vdynamic*)hl_enum_tag_box(t,*(int*)data),stack);
-		break;
-	case HI32:
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,USTR("%d"),*(int*)data));
-		break;
-	case HI64:
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,*(int64*)data));
 		break;
 	case HF32:
 		hl_buffer_str_sub(b,buf,hl_format_float(buf,(double)*(float*)data,0));
@@ -224,26 +212,14 @@ static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack ) {
 		hl_buffer_str_sub(b,USTR("null"),4);
 		return;
 	}
-	int64 flavored;
-	if( hl_flavored_value(&v->v,v->t,&flavored) ) {
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,flavored));
+	int64 integer;
+	if( hl_integer_value(&v->v,v->t,&integer) ) {
+		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,integer));
 		return;
 	}
 	switch( v->t->kind ) {
 	case HVOID:
 		hl_buffer_str_sub(b,USTR("void"),4);
-		break;
-	case HUI8:
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,USTR("%d"),v->v.ui8));
-		break;
-	case HUI16:
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,USTR("%d"),v->v.ui16));
-		break;
-	case HI32:
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,USTR("%d"),v->v.i));
-		break;
-	case HI64:
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,v->v.i64));
 		break;
 	case HF32:
 		hl_buffer_str_sub(b,buf,hl_format_float(buf,(double)v->v.f,0));

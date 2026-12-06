@@ -147,10 +147,12 @@ HL_PRIM bool hl_same_type( hl_type *a, hl_type *b ) {
 	if( a->kind != b->kind )
 		return false;
 	switch( a->kind ) {
-	case HVOID:
 	case HUI8:
 	case HUI16:
 	case HI32:
+		// A flavored type is a type of its own: a UInt32 is not an Int.
+		return a->value_kind == b->value_kind;
+	case HVOID:
 	case HI64:
 	case HF32:
 	case HF64:

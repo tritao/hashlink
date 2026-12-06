@@ -56,20 +56,22 @@ static vdynamic *hl_dyni32( int v ) {
 
 }
 
-/* The value a flavored scalar's bits hold (HL_VALUE_SIGNED, HL_VALUE_UNSIGNED), or false for any other type. */
-HL_PRIM bool hl_flavored_value( void *data, hl_type *t, int64 *value ) {
+/* The integer the bits at `data` hold as a value of type `t`, or false when `t` is no integer type. A flavored type says
+   how its bits read (HL_VALUE_SIGNED, HL_VALUE_UNSIGNED). Every reader of an integer of any width goes through it, so none
+   can read a flavored value as the kind's default. */
+HL_PRIM bool hl_integer_value( void *data, hl_type *t, int64 *value ) {
 	switch( t->kind ) {
 	case HUI8:
-		if( t->value_kind != HL_VALUE_SIGNED ) return false;
-		*value = *(signed char*)data;
+		*value = t->value_kind == HL_VALUE_SIGNED ? *(signed char*)data : *(unsigned char*)data;
 		return true;
 	case HUI16:
-		if( t->value_kind != HL_VALUE_SIGNED ) return false;
-		*value = *(short*)data;
+		*value = t->value_kind == HL_VALUE_SIGNED ? *(short*)data : *(unsigned short*)data;
 		return true;
 	case HI32:
-		if( t->value_kind != HL_VALUE_UNSIGNED ) return false;
-		*value = *(unsigned int*)data;
+		*value = t->value_kind == HL_VALUE_UNSIGNED ? (int64)*(unsigned int*)data : (int64)*(int*)data;
+		return true;
+	case HI64:
+		*value = *(int64*)data;
 		return true;
 	default:
 		return false;
@@ -81,12 +83,8 @@ HL_PRIM bool hl_flavored_value( void *data, hl_type *t, int64 *value ) {
    converts and prints as its value. */
 HL_PRIM int hl_box_number( vdynamic *v, int64 *integer, double *number ) {
 	if( v == NULL ) return HL_BOX_NONE;
-	if( hl_flavored_value(&v->v,v->t,integer) ) return HL_BOX_INTEGER;
+	if( hl_integer_value(&v->v,v->t,integer) ) return HL_BOX_INTEGER;
 	switch( v->t->kind ) {
-	case HUI8: *integer = v->v.ui8; return HL_BOX_INTEGER;
-	case HUI16: *integer = v->v.ui16; return HL_BOX_INTEGER;
-	case HI32: *integer = v->v.i; return HL_BOX_INTEGER;
-	case HI64: *integer = v->v.i64; return HL_BOX_INTEGER;
 	case HF32: *number = v->v.f; return HL_BOX_FLOAT;
 	case HF64: *number = v->v.d; return HL_BOX_FLOAT;
 	default: return HL_BOX_NONE;
@@ -179,16 +177,9 @@ HL_PRIM int hl_dyn_casti( void *data, hl_type *t, hl_type *to ) {
 		t = v->t;
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
-	int64 flavored;
-	if( hl_flavored_value(data,t,&flavored) ) return (int)flavored;
+	int64 integer;
+	if( hl_integer_value(data,t,&integer) ) return (int)integer;
 	switch( t->kind ) {
-	case HUI8:
-		return *(unsigned char*)data;
-	case HUI16:
-		return *(unsigned short*)data;
-	case HI32:
-		return *(int*)data;
-	case HI64:
 	case HGUID:
 		return (int)*(int64*)data;
 	case HF32:
@@ -218,16 +209,9 @@ HL_PRIM int64 hl_dyn_casti64( void *data, hl_type *t ) {
 		t = v->t;
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
-	int64 flavored;
-	if( hl_flavored_value(data,t,&flavored) ) return flavored;
+	int64 integer;
+	if( hl_integer_value(data,t,&integer) ) return integer;
 	switch( t->kind ) {
-	case HUI8:
-		return *(unsigned char*)data;
-	case HUI16:
-		return *(unsigned short*)data;
-	case HI32:
-		return *(int*)data;
-	case HI64:
 	case HGUID:
 		return *(int64*)data;
 	case HF32:
@@ -412,21 +396,13 @@ HL_PRIM double hl_dyn_castd( void *data, hl_type *t ) {
 		t = v->t;
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
-	int64 flavored;
-	if( hl_flavored_value(data,t,&flavored) ) return (double)flavored;
+	int64 integer;
+	if( hl_integer_value(data,t,&integer) ) return (double)integer;
 	switch( t->kind ) {
 	case HF32:
 		return *(float*)data;
 	case HF64:
 		return *(double*)data;
-	case HUI8:
-		return *(unsigned char*)data;
-	case HUI16:
-		return *(unsigned short*)data;
-	case HI32:
-		return *(int*)data;
-	case HI64:
-		return (double)*(int64*)data;
 	case HBOOL:
 		return *(bool*)data;
 	case HNULL:
@@ -450,21 +426,13 @@ HL_PRIM float hl_dyn_castf( void *data, hl_type *t ) {
 		t = v->t;
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
-	int64 flavored;
-	if( hl_flavored_value(data,t,&flavored) ) return (float)flavored;
+	int64 integer;
+	if( hl_integer_value(data,t,&integer) ) return (float)integer;
 	switch( t->kind ) {
 	case HF32:
 		return *(float*)data;
 	case HF64:
 		return (float)*(double*)data;
-	case HUI8:
-		return *(unsigned char*)data;
-	case HUI16:
-		return *(unsigned short*)data;
-	case HI32:
-		return (float)*(int*)data;
-	case HI64:
-		return (float)*(int64*)data;
 	case HBOOL:
 		return *(bool*)data;
 	case HNULL:
