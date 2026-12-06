@@ -157,7 +157,7 @@ static void hl_read_type( hl_reader *r, hl_type *t ) {
 		t->kind = READ();
 		t->value_kind = READ();
 		if( !((t->kind == HUI8 || t->kind == HUI16) && t->value_kind == HL_VALUE_SIGNED)
-			&& !(t->kind == HI32 && t->value_kind == HL_VALUE_UNSIGNED) )
+			&& !((t->kind == HI32 || t->kind == HI64) && t->value_kind == HL_VALUE_UNSIGNED) )
 			ERROR("Invalid flavored scalar type");
 		return;
 	}

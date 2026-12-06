@@ -690,6 +690,7 @@ static bool same_structure( hl_type *a, hl_type *b ) {
 	case HUI8:
 	case HUI16:
 	case HI32:
+	case HI64:
 		return a->value_kind == b->value_kind;
 	default:
 		return true;

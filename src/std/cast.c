@@ -78,12 +78,13 @@ HL_PRIM bool hl_integer_value( void *data, hl_type *t, int64 *value ) {
 	}
 }
 
-/* The number a box holds, exactly: HL_BOX_INTEGER with `integer` set for every integer width, HL_BOX_FLOAT with `number` for a
-   Float or Single, HL_BOX_NONE for anything else. Every reader of a number box goes through it, so a box of any width compares,
-   converts and prints as its value. */
+/* The number a box holds, exactly: HL_BOX_INTEGER with `integer` set for every integer width, HL_BOX_UNSIGNED with its bits
+   for a UInt64 past an int64's range, HL_BOX_FLOAT with `number` for a Float or Single, HL_BOX_NONE for anything else. Every
+   reader of a number box goes through it, so a box of any width compares, converts and prints as its value. */
 HL_PRIM int hl_box_number( vdynamic *v, int64 *integer, double *number ) {
 	if( v == NULL ) return HL_BOX_NONE;
-	if( hl_integer_value(&v->v,v->t,integer) ) return HL_BOX_INTEGER;
+	if( hl_integer_value(&v->v,v->t,integer) )
+		return hl_is_unsigned64(v->t) && *integer < 0 ? HL_BOX_UNSIGNED : HL_BOX_INTEGER;
 	switch( v->t->kind ) {
 	case HF32: *number = v->v.f; return HL_BOX_FLOAT;
 	case HF64: *number = v->v.d; return HL_BOX_FLOAT;
@@ -397,7 +398,7 @@ HL_PRIM double hl_dyn_castd( void *data, hl_type *t ) {
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
 	int64 integer;
-	if( hl_integer_value(data,t,&integer) ) return (double)integer;
+	if( hl_integer_value(data,t,&integer) ) return hl_is_unsigned64(t) ? (double)(uint64)integer : (double)integer;
 	switch( t->kind ) {
 	case HF32:
 		return *(float*)data;
@@ -427,7 +428,7 @@ HL_PRIM float hl_dyn_castf( void *data, hl_type *t ) {
 		if( !hl_is_dynamic(t) ) data = &v->v;
 	}
 	int64 integer;
-	if( hl_integer_value(data,t,&integer) ) return (float)integer;
+	if( hl_integer_value(data,t,&integer) ) return hl_is_unsigned64(t) ? (float)(uint64)integer : (float)integer;
 	switch( t->kind ) {
 	case HF32:
 		return *(float*)data;
@@ -469,14 +470,19 @@ HL_PRIM int hl_dyn_compare( vdynamic *a, vdynamic *b ) {
 		return -1;
 	if( b == NULL )
 		return 1;
-	// Boxes of numbers compare by value whatever their widths: two integers exactly, otherwise as doubles.
+	// Boxes of numbers compare by value whatever their widths: two integers exactly, otherwise as doubles. A UInt64 past an
+	// int64's range is above every other integer.
 	int64 ia, ib;
 	double da, db;
 	int ka = hl_box_number(a,&ia,&da), kb = hl_box_number(b,&ib,&db);
 	if( ka != HL_BOX_NONE && kb != HL_BOX_NONE ) {
-		if( ka == HL_BOX_INTEGER && kb == HL_BOX_INTEGER )
+		if( ka != HL_BOX_FLOAT && kb != HL_BOX_FLOAT ) {
+			if( ka != kb ) return ka == HL_BOX_UNSIGNED ? 1 : -1;
+			if( ka == HL_BOX_UNSIGNED ) return (uint64)ia == (uint64)ib ? 0 : ((uint64)ia > (uint64)ib ? 1 : -1);
 			return ia == ib ? 0 : (ia > ib ? 1 : -1);
-		return dcompare(ka == HL_BOX_INTEGER ? (double)ia : da,kb == HL_BOX_INTEGER ? (double)ib : db);
+		}
+		return dcompare(ka == HL_BOX_FLOAT ? da : ka == HL_BOX_UNSIGNED ? (double)(uint64)ia : (double)ia,
+			kb == HL_BOX_FLOAT ? db : kb == HL_BOX_UNSIGNED ? (double)(uint64)ib : (double)ib);
 	}
 	switch( TK2(a->t->kind,b->t->kind) ) {
 	case TK2(HBOOL,HBOOL):

@@ -31,6 +31,11 @@ int hl_format_float( uchar *output, double value, int single );
 #else
 #	define PR_I64 USTR("%lld")
 #endif
+#ifdef PRIu64
+#	define PR_U64 USTR("%" PRIu64)
+#else
+#	define PR_U64 USTR("%llu")
+#endif
 
 typedef struct _stringitem {
 	uchar *str;
@@ -155,7 +160,7 @@ static void hl_buffer_addr( hl_buffer *b, void *data, hl_type *t, vlist *stack )
 	uchar buf[32];
 	int64 integer;
 	if( hl_integer_value(data,t,&integer) ) {
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,integer));
+		hl_buffer_str_sub(b,buf,usprintf(buf,32,hl_is_unsigned64(t) ? PR_U64 : PR_I64,integer));
 		return;
 	}
 	switch( t->kind ) {
@@ -214,7 +219,7 @@ static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack ) {
 	}
 	int64 integer;
 	if( hl_integer_value(&v->v,v->t,&integer) ) {
-		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,integer));
+		hl_buffer_str_sub(b,buf,usprintf(buf,32,hl_is_unsigned64(v->t) ? PR_U64 : PR_I64,integer));
 		return;
 	}
 	switch( v->t->kind ) {

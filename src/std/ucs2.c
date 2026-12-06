@@ -212,6 +212,7 @@ sprintf_loop:
 					cfmt[i++] = (char)c;
 					switch( c ) {
 					case 'd':
+					case 'u':
 						cfmt[i++] = 0;
 						if( cfmt[i-3] == 'l' ) {
 							size = sprintf(tmp,cfmt,va_arg(arglist,int64));

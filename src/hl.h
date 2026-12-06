@@ -469,14 +469,16 @@ typedef struct {
 
 /*
 	How a scalar type's value relates to its storage: as stored, or an 8- or 16-bit type whose bits hold a signed value, or a
-	32-bit one whose bits hold an unsigned value. Typed code reads such a field by its width; boxing, conversions and text
-	read the value it holds. The bytecode writes one as HFLAVORED, then the storage kind and the value kind.
+	32- or 64-bit one whose bits hold an unsigned value. Typed code reads such a field by its width; boxing, conversions and
+	text read the value it holds. The bytecode writes one as HFLAVORED, then the storage kind and the value kind.
 */
 #define HL_VALUE_AS_STORED	0
 #define HL_VALUE_SIGNED		1
 #define HL_VALUE_UNSIGNED	2
 #define HFLAVORED			0x7F
-#define hl_is_flavored(t)	(((t)->kind == HUI8 || (t)->kind == HUI16 || (t)->kind == HI32) && (t)->value_kind != HL_VALUE_AS_STORED)
+#define hl_is_flavored(t)	(((t)->kind == HUI8 || (t)->kind == HUI16 || (t)->kind == HI32 || (t)->kind == HI64) && (t)->value_kind != HL_VALUE_AS_STORED)
+/* A UInt64: its value may not fit the int64 its bits are read as. */
+#define hl_is_unsigned64(t)	((t)->kind == HI64 && (t)->value_kind == HL_VALUE_UNSIGNED)
 
 struct hl_type {
 	hl_type_kind kind;
@@ -807,6 +809,7 @@ HL_API vdynamic *hl_make_dyn( void *data, hl_type *t );
 #define HL_BOX_NONE		0
 #define HL_BOX_INTEGER	1
 #define HL_BOX_FLOAT	2
+#define HL_BOX_UNSIGNED	3
 HL_API int hl_box_number( vdynamic *v, int64 *integer, double *number );
 HL_API void hl_write_dyn( void *data, hl_type *t, vdynamic *v, bool is_tmp );
 
