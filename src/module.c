@@ -256,12 +256,14 @@ static uchar *module_resolve_symbol_snapshot( hl_module **modules, int module_co
 	if( !module_resolve_address(m,addr,&fdebug,&fpos) )
 		return NULL;
 	qualified = hl_code_function_name(m->code,fdebug);
+	// `*outSize` counts the terminator, which hl_from_utf8 writes after its `outLen` characters, so it gets one less than
+	// the room left (usprintf stops one short itself): a name longer than the buffer is cut, not written past it.
 	// extract debug info
 	if( !m->code->hasdebug || fdebug->debug == NULL ) {
-		if( !out ) return NULL;
+		if( !out || *outSize <= 0 ) return NULL;
 		int size = *outSize;
 		if( qualified ) {
-			pos += hl_from_utf8(out + pos,size - pos,qualified);
+			pos += hl_from_utf8(out + pos,size - pos - 1,qualified);
 			pos += usprintf(out + pos,size - pos,USTR("(opcode:%d)"),fpos);
 		} else if( fdebug->obj )
 			pos += usprintf(out,size - pos,USTR("%s.%s(opcode:%d)"),fdebug->obj->name,fdebug->field.name,fpos);
@@ -277,11 +279,11 @@ static uchar *module_resolve_symbol_snapshot( hl_module **modules, int module_co
 		*r_debug_addr = debug_addr;
 		if( file < 0 ) return NULL; // already cached
 	}
-	if( !out )
+	if( !out || *outSize <= 0 )
 		return NULL;
 	int size = *outSize;
 	if( qualified ) {
-		pos += hl_from_utf8(out + pos,size - pos,qualified);
+		pos += hl_from_utf8(out + pos,size - pos - 1,qualified);
 		pos += usprintf(out + pos,size - pos,USTR("("));
 	} else if( fdebug->obj )
 		pos += usprintf(out,size - pos,USTR("%s.%s("),fdebug->obj->name,fdebug->field.name);
@@ -289,7 +291,7 @@ static uchar *module_resolve_symbol_snapshot( hl_module **modules, int module_co
 		pos += usprintf(out,size - pos,USTR("%s.~%s.%d("),fdebug->field.ref->obj->name, fdebug->field.ref->field.name, fdebug->ref);
 	else
 		pos += usprintf(out,size - pos,USTR("fun$%d("),fdebug->findex);
-	pos += hl_from_utf8(out + pos,size - pos,m->code->debugfiles[file&0x7FFFFFFF]);
+	pos += hl_from_utf8(out + pos,size - pos - 1,m->code->debugfiles[file&0x7FFFFFFF]);
 	pos += usprintf(out + pos, size - pos, USTR(":%d)"), line);
 	*outSize = pos;
 	return out;
