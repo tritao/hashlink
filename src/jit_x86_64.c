@@ -1102,8 +1102,13 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 		}
 		return;
 	case OJitArrayGet:
+	case OJitSpanGet:
 		{
-			// Unsigned comparison rejects negative indices too; one shared cold stub per function.
+			// Unsigned comparison rejects negative indices too; one shared cold stub per function. An array keeps its data
+			// after a header word; a span's base is its first element.
+			bool span = op == OJitSpanGet;
+			int size_offset = span ? (int)offsetof(vspan,length) : (int)offsetof(varray,size);
+			int data_offset = span ? (int)offsetof(vspan,base) : (int)offsetof(varray,data);
 			ereg array = a, index = b;
 			bool save_index = !IS_REG(index);
 			ereg index_tmp = out == R(RAX) ? R(RCX) : R(RAX);
@@ -1112,17 +1117,21 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 				EMIT(_PUSH,index_tmp,UNUSED,M_PTR);
 				emit_mov(ctx,index_tmp,index,M_I32); index = index_tmp;
 			}
-			EMIT(_CMP,index,MK_ADDR(REG_REG(array),offsetof(varray,size)),M_I32);
+			EMIT(_CMP,index,MK_ADDR(REG_REG(array),size_offset),M_I32);
 			B(0x0F); B(0x83);
 			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,byte_count(ctx->code)); W(0);
-			emit_mov(ctx,RTMP,MK_ADDR(REG_REG(array),offsetof(varray,data)),M_PTR);
+			emit_mov(ctx,RTMP,MK_ADDR(REG_REG(array),data_offset),M_PTR);
 			ereg d = IS_REG(out) ? out : get_tmp(mode);
 			int reg = REG_REG(d) - (mode == M_F64 ? 64 : 0);
 			int idx = REG_REG(index);
 			if( mode == M_F64 ) B(0xF2);
 			B((mode == M_PTR ? 0x49 : 0x41) | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0));
 			if( mode == M_F64 ) { B(0x0F); B(0x10); } else B(0x8B);
-			MOD_RM(1,reg,4); SIB(mode == M_I32 ? 4 : 8,idx,R11); B(HL_WSIZE);
+			if( span ) {
+				MOD_RM(0,reg,4); SIB(mode == M_I32 ? 4 : 8,idx,R11);
+			} else {
+				MOD_RM(1,reg,4); SIB(mode == M_I32 ? 4 : 8,idx,R11); B(HL_WSIZE);
+			}
 			if( save_index ) EMIT(_POP,index_tmp,UNUSED,M_PTR);
 			if( d != out ) emit_mov(ctx,out,d,mode);
 		}

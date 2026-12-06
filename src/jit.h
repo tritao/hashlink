@@ -33,6 +33,8 @@
 
 // A unary double operation the JIT emits itself (x86-64 only), numbered above every hl_op.
 #define OJitArrayGet 0x7E10
+// A span element: OJitArrayGet's check and scaled load, at vspan's offsets.
+#define OJitSpanGet 0x7E11
 #define OJitSqrt	0x7E00
 #define OJitAbs	0x7E01
 #define OJitFloor	0x7E02

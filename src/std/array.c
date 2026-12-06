@@ -81,6 +81,20 @@ HL_PRIM void hl_array_out_of_bounds( varray *a, int index ) {
 	hl_error("Array index out of bounds");
 }
 
+// Element `index` of a span (hl.h vspan), raising as an array read does when it is out of range. The x86-64 JIT reads
+// 32-bit and double elements inline (jit_intrinsics.h); the other widths, and other architectures, call these.
+static void span_check( vspan *s, int index ) {
+	if( (unsigned)index >= (unsigned)s->length ) hl_array_out_of_bounds(NULL, index);
+}
+HL_PRIM int hl_span_get_i8( vspan *s, int index ) { span_check(s, index); return ((signed char*)s->base)[index]; }
+HL_PRIM int hl_span_get_u8( vspan *s, int index ) { span_check(s, index); return ((unsigned char*)s->base)[index]; }
+HL_PRIM int hl_span_get_i16( vspan *s, int index ) { span_check(s, index); return ((short*)s->base)[index]; }
+HL_PRIM int hl_span_get_u16( vspan *s, int index ) { span_check(s, index); return ((unsigned short*)s->base)[index]; }
+HL_PRIM int hl_span_get_i32( vspan *s, int index ) { span_check(s, index); return ((int*)s->base)[index]; }
+HL_PRIM int64 hl_span_get_i64( vspan *s, int index ) { span_check(s, index); return ((int64*)s->base)[index]; }
+HL_PRIM float hl_span_get_f32( vspan *s, int index ) { span_check(s, index); return ((float*)s->base)[index]; }
+HL_PRIM double hl_span_get_f64( vspan *s, int index ) { span_check(s, index); return ((double*)s->base)[index]; }
+
 HL_PRIM void hl_array_ensure( varray *a, int index ) {
 	if( index < 0 ) hl_error("Array index out of bounds");
 	if( index < a->size ) return;
@@ -105,6 +119,14 @@ DEFINE_PRIM(_ARR,alloc_array,_TYPE _I32);
 DEFINE_PRIM(_VOID,array_check,_ARR _I32);
 DEFINE_PRIM(_VOID,array_ensure,_ARR _I32);
 DEFINE_PRIM_NORETURN(_VOID,array_out_of_bounds,_ARR _I32);
+DEFINE_PRIM(_I32,span_get_i8,_BYTES _I32);
+DEFINE_PRIM(_I32,span_get_u8,_BYTES _I32);
+DEFINE_PRIM(_I32,span_get_i16,_BYTES _I32);
+DEFINE_PRIM(_I32,span_get_u16,_BYTES _I32);
+DEFINE_PRIM(_I32,span_get_i32,_BYTES _I32);
+DEFINE_PRIM(_I64,span_get_i64,_BYTES _I32);
+DEFINE_PRIM(_F32,span_get_f32,_BYTES _I32);
+DEFINE_PRIM(_F64,span_get_f64,_BYTES _I32);
 DEFINE_PRIM(_VOID,array_blit,_ARR _I32 _ARR _I32 _I32);
 DEFINE_PRIM(_TYPE,array_type,_ARR);
 DEFINE_PRIM(_BYTES,array_bytes,_ARR);

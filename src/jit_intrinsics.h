@@ -3,6 +3,10 @@
  * emitter, then test native parity and mutate that emitter. Other architectures
  * use the native ABI call. Feature-dependent entries must check the host CPU.
  *
+ * span_get_i32/f64 read a span element as an inline array read does: a compare against
+ * the length whose failing jump goes to the function's shared out-of-range stub, then
+ * one scaled load. The other widths stay native calls.
+ *
  * min/max stay native: MINSD/MAXSD do not implement Haxe's NaN/signed-zero
  * rules. char_code_at stays native: null and out-of-range inputs return -1;
  * addChar also needs bounds/allocation branches. Neither is a plain load/store.
@@ -11,22 +15,24 @@
 #define JIT_INTRINSICS_H
 
 #if defined(__x86_64__) || defined(_M_X64)
-typedef enum { INTR_SQRT, INTR_ABS, INTR_FLOOR, INTR_CEIL } jit_intrinsic;
+typedef enum { INTR_SQRT, INTR_ABS, INTR_FLOOR, INTR_CEIL, INTR_SPAN_GET } jit_intrinsic;
 typedef struct {
 	const char *library;
 	const char *name;
 	jit_intrinsic intrinsic;
 	int nargs;
-	emit_mode argument;
+	emit_mode arguments[2];
 	emit_mode result;
 	bool sse41;
 } jit_intrinsic_entry;
 
 static const jit_intrinsic_entry jit_intrinsics[] = {
-	{ "haxeon_runtime", "__math_sqrt", INTR_SQRT, 1, M_F64, M_F64, false },
-	{ "haxeon_runtime", "__math_abs", INTR_ABS, 1, M_F64, M_F64, false },
-	{ "haxeon_runtime", "__math_floor", INTR_FLOOR, 1, M_F64, M_I32, true },
-	{ "haxeon_runtime", "__math_ceil", INTR_CEIL, 1, M_F64, M_I32, true },
+	{ "haxeon_runtime", "__math_sqrt", INTR_SQRT, 1, { M_F64 }, M_F64, false },
+	{ "haxeon_runtime", "__math_abs", INTR_ABS, 1, { M_F64 }, M_F64, false },
+	{ "haxeon_runtime", "__math_floor", INTR_FLOOR, 1, { M_F64 }, M_I32, true },
+	{ "haxeon_runtime", "__math_ceil", INTR_CEIL, 1, { M_F64 }, M_I32, true },
+	{ "std", "span_get_i32", INTR_SPAN_GET, 2, { M_PTR, M_I32 }, M_I32, false },
+	{ "std", "span_get_f64", INTR_SPAN_GET, 2, { M_PTR, M_I32 }, M_F64, false },
 };
 
 bool hl_jit_has_sse41(void);
@@ -39,7 +45,7 @@ static const jit_intrinsic_entry *jit_intrinsic_lookup(hl_native *native) {
 		hl_type_fun *signature = native->t->fun;
 		if( signature->nargs != entry->nargs || hl_type_mode(signature->ret) != entry->result ) return NULL;
 		for(int a = 0; a < entry->nargs; a++)
-			if( hl_type_mode(signature->args[a]) != entry->argument ) return NULL;
+			if( hl_type_mode(signature->args[a]) != entry->arguments[a] ) return NULL;
 		return entry->sse41 && !hl_jit_has_sse41() ? NULL : entry;
 	}
 	return NULL;

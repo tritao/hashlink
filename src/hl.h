@@ -552,6 +552,14 @@ typedef struct {
 	vbyte *data; // exact backing allocation base; growth never changes the array identity
 } varray;
 
+// The leading fields of a Haxe `runtime.memory.Span`: `length` elements from `base`. A span owns nothing; whatever
+// holds the memory keeps it alive.
+typedef struct {
+	hl_type *t;
+	vbyte *base;
+	int length;
+} vspan;
+
 /* Optional access for arrays whose elements are not stored as a contiguous native array. */
 struct _hl_array_access { vdynamic *(*read)(varray *array, int index); };
 
