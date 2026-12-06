@@ -184,7 +184,6 @@ HL_PRIM vdynamic* hl_call_method( vdynamic *c, varray *args ) {
 	ret = hl_setup.static_call(hl_setup.static_call_ref ? &cl->fun : cl->fun,cl->t,pargs,&out);
 	tret = cl->t->fun->ret;
 	if( !hl_is_ptr(tret) ) {
-		vdynamic *r;
 		switch( tret->kind ) {
 		case HVOID:
 			return NULL;
@@ -193,10 +192,8 @@ HL_PRIM vdynamic* hl_call_method( vdynamic *c, varray *args ) {
 		case HBOOL:
 			return hl_alloc_dynbool(out.v.b);
 		default:
-			r = hl_alloc_dynamic(tret);
-			r->t = tret;
-			r->v.d = out.v.d; // copy
-			return r;
+			// hl_make_dyn boxes a flavored result as the value its bits hold.
+			return hl_make_dyn(&out.v,tret);
 		}
 	}
 	if( ret == NULL || hl_is_dynamic(tret) )
