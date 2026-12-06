@@ -796,6 +796,10 @@ HL_API double hl_dyn_castd( void *data, hl_type *t );
 #define hl_invalid_comparison 0xAABBCCDD
 HL_API int hl_dyn_compare( vdynamic *a, vdynamic *b );
 HL_API vdynamic *hl_make_dyn( void *data, hl_type *t );
+#define HL_BOX_NONE		0
+#define HL_BOX_INTEGER	1
+#define HL_BOX_FLOAT	2
+HL_API int hl_box_number( vdynamic *v, int64 *integer, double *number );
 HL_API void hl_write_dyn( void *data, hl_type *t, vdynamic *v, bool is_tmp );
 
 HL_API void hl_dyn_seti( vdynamic *d, int hfield, hl_type *t, int value );

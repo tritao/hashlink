@@ -1972,7 +1972,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 				ereg addr = OFFSET(LOAD_CONST_PTR(hl_emit_dyn_bools), idx, HL_WSIZE, 0);
 				STORE(dst, LOAD_MEM_PTR(addr, 0));
 			}
-		} else if( ra->t->kind == HI32 ) {
+		} else if( ra->t->kind == HI32 && !hl_is_flavored(ra->t) ) {
 			// A small Int takes its shared box (hl_static_ints, as the runtime's boxing does); a larger one gets a new box.
 			ereg arg = LOAD(ra);
 			uint64 cval;

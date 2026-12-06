@@ -76,18 +76,32 @@ HL_PRIM bool hl_flavored_value( void *data, hl_type *t, int64 *value ) {
 	}
 }
 
+/* The number a box holds, exactly: HL_BOX_INTEGER with `integer` set for every integer width, HL_BOX_FLOAT with `number` for a
+   Float or Single, HL_BOX_NONE for anything else. Every reader of a number box goes through it, so a box of any width compares,
+   converts and prints as its value. */
+HL_PRIM int hl_box_number( vdynamic *v, int64 *integer, double *number ) {
+	if( v == NULL ) return HL_BOX_NONE;
+	if( hl_flavored_value(&v->v,v->t,integer) ) return HL_BOX_INTEGER;
+	switch( v->t->kind ) {
+	case HUI8: *integer = v->v.ui8; return HL_BOX_INTEGER;
+	case HUI16: *integer = v->v.ui16; return HL_BOX_INTEGER;
+	case HI32: *integer = v->v.i; return HL_BOX_INTEGER;
+	case HI64: *integer = v->v.i64; return HL_BOX_INTEGER;
+	case HF32: *number = v->v.f; return HL_BOX_FLOAT;
+	case HF64: *number = v->v.d; return HL_BOX_FLOAT;
+	default: return HL_BOX_NONE;
+	}
+}
+
 HL_PRIM vdynamic *hl_make_dyn( void *data, hl_type *t ) {
 	vdynamic *v;
-	int64 flavored;
-	// A box holds the value, so a signed byte boxes as an Int and an unsigned 32-bit as the Int64 that holds it.
-	if( hl_flavored_value(data,t,&flavored) ) {
-		if( t->kind == HI32 ) {
-			v = (vdynamic*)hl_gc_alloc_noptr(sizeof(vdynamic));
-			v->t = &hlt_i64;
-			v->v.i64 = flavored;
-			return v;
-		}
-		return hl_dyni32((int)flavored);
+	// A flavored value is a box of its own type holding its bits as stored, so the box keeps its width; the shared Int boxes
+	// are for Int alone. The byte and short kinds below keep `t` already.
+	if( t->kind == HI32 && hl_is_flavored(t) ) {
+		v = (vdynamic*)hl_gc_alloc_noptr(sizeof(vdynamic));
+		v->t = t;
+		v->v.i = *(int*)data;
+		return v;
 	}
 	switch( t->kind ) {
 	case HVOID:
@@ -312,7 +326,9 @@ HL_PRIM void *hl_dyn_castp( void *data, hl_type *t, hl_type *to ) {
 	if( to->kind == HDYN )
 		return hl_make_dyn(data,t);
 	if( to->kind == HNULL ) {
-		if( to->tparam->kind == t->kind )
+		// A value of one flavor converts to another as any other value does: a UInt32 to Null<Int> wraps.
+		if( to->tparam->kind == t->kind && hl_is_flavored(t) == hl_is_flavored(to->tparam)
+			&& (!hl_is_flavored(t) || t->value_kind == to->tparam->value_kind) )
 			return hl_make_dyn(data,t);
 		switch( to->tparam->kind ) {
 		case HUI8:
@@ -464,13 +480,6 @@ HL_PRIM float hl_dyn_castf( void *data, hl_type *t ) {
 	return 0;
 }
 
-static int fcompare( float a, float b ) {
-	float d = a - b;
-	if( d != d )
-		return a == b ? 0 : hl_invalid_comparison; // +INF=+INF
- 	return d == 0.f ? 0 : (d > 0.f ? 1 : -1);
-}
-
 static int dcompare( double a, double b ) {
 	double d = a - b;
 	if( d != d )
@@ -484,17 +493,6 @@ HL_PRIM int hl_ptr_compare( vdynamic *a, vdynamic *b ) {
 	return a > b ? 1 : -1;
 }
 
-static bool number_value( vdynamic *v, double *out ) {
-	switch( v->t->kind ) {
-	case HUI8: *out = v->v.ui8; return true;
-	case HUI16: *out = v->v.ui16; return true;
-	case HI32: *out = v->v.i; return true;
-	case HF32: *out = v->v.f; return true;
-	case HF64: *out = v->v.d; return true;
-	default: return false;
-	}
-}
-
 HL_PRIM int hl_dyn_compare( vdynamic *a, vdynamic *b ) {
 	hl_track_call(HL_TRACK_CAST, on_cast(a?a->t:&hlt_dyn,b?b->t:&hlt_dyn));
 	if( a == b )
@@ -503,37 +501,18 @@ HL_PRIM int hl_dyn_compare( vdynamic *a, vdynamic *b ) {
 		return -1;
 	if( b == NULL )
 		return 1;
+	// Boxes of numbers compare by value whatever their widths: two integers exactly, otherwise as doubles.
+	int64 ia, ib;
+	double da, db;
+	int ka = hl_box_number(a,&ia,&da), kb = hl_box_number(b,&ib,&db);
+	if( ka != HL_BOX_NONE && kb != HL_BOX_NONE ) {
+		if( ka == HL_BOX_INTEGER && kb == HL_BOX_INTEGER )
+			return ia == ib ? 0 : (ia > ib ? 1 : -1);
+		return dcompare(ka == HL_BOX_INTEGER ? (double)ia : da,kb == HL_BOX_INTEGER ? (double)ib : db);
+	}
 	switch( TK2(a->t->kind,b->t->kind) ) {
-	case TK2(HUI8,HUI8):
-		return (int)a->v.ui8 - (int)b->v.ui8;
-	case TK2(HUI16,HUI16):
-		return (int)a->v.ui16 - (int)b->v.ui16;
-	case TK2(HI32,HI32):
-		{
-			int ia = a->v.i;
-			int ib = b->v.i;
-			return ia == ib ? 0 : (ia > ib ? 1 : -1);
-		}
-	case TK2(HI64,HI64):
-		{
-			int64 ia = a->v.i64;
-			int64 ib = b->v.i64;
-			return ia == ib ? 0 : (ia > ib ? 1 : -1);
-		}
-	case TK2(HF32,HF32):
-		return fcompare(a->v.f,b->v.f);
-	case TK2(HF64,HF64):
-		return dcompare(a->v.d,b->v.d);
 	case TK2(HBOOL,HBOOL):
 		return (int)a->v.b - (int)b->v.b;
-	case TK2(HF64, HI32):
-		return dcompare(a->v.d,(double)b->v.i);
-	case TK2(HI32, HF64):
-		return dcompare((double)a->v.i,b->v.d);
-	case TK2(HF64, HF32):
-		return dcompare(a->v.d,(double)b->v.f);
-	case TK2(HF32, HF64):
-		return dcompare((double)a->v.f,b->v.d);
 	case TK2(HOBJ,HOBJ):
 		if( hl_is_string_type(a->t) && hl_is_string_type(b->t) ) {
 			vstring *x = (vstring*)a, *y = (vstring*)b;
@@ -571,11 +550,6 @@ HL_PRIM int hl_dyn_compare( vdynamic *a, vdynamic *b ) {
 			return hl_dyn_compare(((vvirtual*)a)->value,((vvirtual*)b)->value);
 		return hl_invalid_comparison;
 	}
-	// Boxes of two different number kinds, such as a reflected Single or UI8 field against an Int, compare by value:
-	// a double holds every value of these kinds exactly, which it does not for HI64.
-	double da, db;
-	if( number_value(a,&da) && number_value(b,&db) )
-		return dcompare(da,db);
 	return hl_invalid_comparison;
 }
 

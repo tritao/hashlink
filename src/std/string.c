@@ -66,6 +66,12 @@ HL_PRIM vbyte *hl_value_to_string( vdynamic *d, int *len ) {
 	}
 	switch( d->t->kind ) {
 	case HI32:
+		// A flavored box (a UInt32) prints the value it holds, as hl_buffer_val does.
+		if( hl_is_flavored(d->t) ) {
+			hl_buffer *b = hl_alloc_buffer();
+			hl_buffer_val(b, d);
+			return (vbyte*)hl_buffer_content(b,len);
+		}
 		return hl_itos(d->v.i,len);
 	case HF64:
 		return hl_ftos(d->v.d,len);

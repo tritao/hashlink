@@ -224,6 +224,11 @@ static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack ) {
 		hl_buffer_str_sub(b,USTR("null"),4);
 		return;
 	}
+	int64 flavored;
+	if( hl_flavored_value(&v->v,v->t,&flavored) ) {
+		hl_buffer_str_sub(b,buf,usprintf(buf,32,PR_I64,flavored));
+		return;
+	}
 	switch( v->t->kind ) {
 	case HVOID:
 		hl_buffer_str_sub(b,USTR("void"),4);
