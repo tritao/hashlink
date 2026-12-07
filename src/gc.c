@@ -1355,6 +1355,34 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 # define GC_ALLOC_NOINLINE
 #endif
 
+#if defined(HL_WIN) && defined(HL_THREADS)
+/*
+	An allocation that needs the global lock starts only with this much stack left. A stack overflow inside the collector
+	or the allocator would leave the lock held (the exception unwinds past gc_global_lock(false)) and its structures half
+	updated: every other thread then blocks at its next allocation. Below the margin the allocation fails first, as an
+	ordinary "Stack overflow" exception, at a point where nothing is held.
+*/
+#define GC_STACK_MARGIN (256 << 10)
+static HL_THREAD_VAR uintptr_t gc_stack_floor = 0;
+static HL_THREAD_VAR bool gc_stack_raising = false;
+static void gc_check_stack() {
+	char here;
+	if( !gc_stack_floor ) {
+		ULONG_PTR low, high;
+		GetCurrentThreadStackLimits(&low,&high);
+		gc_stack_floor = (uintptr_t)low + GC_STACK_MARGIN;
+	}
+	// The exception's own message is allocated below the floor too: only that allocation goes through.
+	if( (uintptr_t)&here >= gc_stack_floor || gc_stack_raising ) return;
+	gc_stack_raising = true;
+	vdynamic *error = hl_alloc_strbytes(USTR("Stack overflow"));
+	gc_stack_raising = false;
+	hl_throw(error);
+}
+#else
+#define gc_check_stack()
+#endif
+
 #ifdef GC_ALLOC_FAST_SUPPORTED
 // Keep special allocation modes and refill bookkeeping out of the small-allocation entry's stack frame.
 static GC_ALLOC_NOINLINE void *gc_alloc_gen_owner_full( hl_type *t, int size, int flags, void *owner ) {
@@ -1369,6 +1397,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 		return NULL;
 	if( size < 0 )
 		hl_error("Invalid allocation size");
+	gc_check_stack();
 	// Owned allocations take the same paths as unowned ones, in their owner's pages. An owner that is not
 	// registered yet (-1) registers under the lock below.
 	int oc = owner == NULL ? 0 : gc_owner_class_lookup(owner);
