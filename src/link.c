@@ -53,7 +53,8 @@
 #define LINK_VERSION 9
 #define LINK_FILE_DEBUG 1
 #define LINK_SECTION_CODE 1
-#define LINK_SECTION_CODE_VERSION 1
+/* Version 2 gives each object and struct type its class id; version 1 sections (an older seed's) still link, without. */
+#define LINK_SECTION_CODE_VERSION 2
 #define LINK_SECTION_LZ4 1
 
 typedef enum { ROLE_STRUCTURAL = 0, ROLE_OWNED = 1, ROLE_SHARED = 2 } link_role;
@@ -81,6 +82,8 @@ typedef struct {
 	const unsigned char *data;
 	int size;
 	unsigned char *decoded;
+	/* The section's code version: 2 carries class ids. */
+	int version;
 	/* Where pass 2 and pass 3 go on reading. */
 	int types_pos;
 	int code_pos;
@@ -714,7 +717,7 @@ static bool same_definition( hl_type *a, hl_type *b ) {
 	case HSTRUCT:
 		{
 			hl_type_obj *x = a->obj, *y = b->obj;
-			if( x->name != y->name || x->super != y->super || x->global_value != y->global_value || x->nfields != y->nfields
+			if( a->class_id != b->class_id || x->name != y->name || x->super != y->super || x->global_value != y->global_value || x->nfields != y->nfields
 				|| x->nproto != y->nproto || x->nbindings != y->nbindings || !same_fields(x->fields, y->fields, x->nfields) )
 				return false;
 			for(int i=0;i<x->nproto;i++)
@@ -784,6 +787,7 @@ static void read_fields( link_ctx *L, link_section *s, hl_obj_field *fields, int
 /* Reads one type of the section's table into `t`, as hl_read_type does, through the section's maps. */
 static void read_type( link_ctx *L, link_section *s, hl_type *t, hl_alloc *alloc ) {
 	t->kind = (hl_type_kind)rd_byte(L);
+	t->class_id = -1;
 	t->value_kind = HL_VALUE_AS_STORED;
 	if( (int)t->kind == HFLAVORED ) {
 		t->kind = (hl_type_kind)rd_byte(L);
@@ -811,6 +815,8 @@ static void read_type( link_ctx *L, link_section *s, hl_type *t, hl_alloc *alloc
 			int super, global;
 			t->obj = o;
 			o->name = map_ustring(L, s);
+			t->class_id = s->version >= 2 ? rd_index(L) : -1;
+			if( t->class_id < -1 ) { malformed(L, "invalid class id"); return; }
 			super = rd_index(L);
 			o->super = NULL;
 			if( super >= 0 ) {
@@ -905,7 +911,7 @@ static void read_type( link_ctx *L, link_section *s, hl_type *t, hl_alloc *alloc
 }
 
 /* Steps over one type of the table, so pass 2 can read the structural types before the definitions that refer to them. */
-static void skip_type( link_ctx *L ) {
+static void skip_type( link_ctx *L, link_section *s ) {
 	int kind = rd_byte(L);
 	if( kind == HFLAVORED ) {
 		rd_byte(L);
@@ -924,6 +930,7 @@ static void skip_type( link_ctx *L ) {
 	case HSTRUCT:
 		{
 			int nfields, nproto, nbindings;
+			if( s->version >= 2 ) rd_index(L);
 			rd_index(L);
 			rd_index(L);
 			rd_index(L);
@@ -1032,6 +1039,7 @@ static void patch_type_of( link_ctx *L, int k, hl_type *t ) {
 			hl_patch_object_type *o = &pt->data.obj;
 			hl_type_obj *obj = t->obj;
 			o->name = trace[n++];
+			o->class_id = t->class_id;
 			o->super = obj->super ? type_ref(L, obj->super) : -1;
 			o->global = (int)(int_val)obj->global_value;
 			o->field_count = obj->nfields;
@@ -1171,10 +1179,11 @@ static void read_interface( link_ctx *L, int si ) {
 	version = rd_uindex(L);
 	flags = rd_uindex(L);
 	if( L->error ) return;
-	if( kind != LINK_SECTION_CODE || version != LINK_SECTION_CODE_VERSION ) {
+	if( kind != LINK_SECTION_CODE || version < 1 || version > LINK_SECTION_CODE_VERSION ) {
 		link_fail(L, "Malformed section `%.*s`: unsupported section kind %d:%d", PATH_ARGS(s), kind, version);
 		return;
 	}
+	s->version = version;
 	if( flags & ~LINK_SECTION_LZ4 ) { malformed(L, "unknown section flags"); return; }
 	if( flags & LINK_SECTION_LZ4 ) {
 		int size = rd_uindex(L);
@@ -1579,7 +1588,7 @@ static void read_types( link_ctx *L, int si ) {
 		hl_type t;
 		positions[i] = L->pos;
 		if( s->type_roles[i] != ROLE_STRUCTURAL ) {
-			skip_type(L);
+			skip_type(L, s);
 			continue;
 		}
 		memset(&t, 0, sizeof(t));

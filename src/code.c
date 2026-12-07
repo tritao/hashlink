@@ -153,6 +153,7 @@ static const uchar *hl_read_ustring( hl_reader *r ) {
 
 static void hl_read_type( hl_reader *r, hl_type *t ) {
 	t->kind = READ();
+	t->class_id = -1;
 	if( (int)t->kind == HFLAVORED ) {
 		t->kind = READ();
 		t->value_kind = READ();
@@ -180,6 +181,7 @@ static void hl_read_type( hl_reader *r, hl_type *t ) {
 		{
 			int i;
 			const uchar *name = hl_read_ustring(r);
+			int class_id = r->code->version >= 10 ? INDEX() : -1;
 			int super = INDEX();
 			int global = UINDEX();
 			int nfields = UINDEX();
@@ -187,6 +189,8 @@ static void hl_read_type( hl_reader *r, hl_type *t ) {
 			int nbindings = UINDEX();
 			t->obj = (hl_type_obj*)hl_malloc(&r->code->alloc,sizeof(hl_type_obj));
 			t->obj->name = name;
+			if( class_id < -1 ) ERROR("Invalid class id");
+			t->class_id = class_id;
 			t->obj->super = super < 0 ? NULL : r->code->types + super;
 			t->obj->global_value = (void**)(int_val)global;
 			t->obj->nfields = nfields;
@@ -618,7 +622,7 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 	hl_alloc alloc;
 	int i;
 	int flags;
-	int max_version = 8;
+	int max_version = 10;
 	// HLB 9 holds per-module sections, which the linker joins into the same tables.
 	if( size >= 4 && data[0] == 'H' && data[1] == 'L' && data[2] == 'B' && data[3] == 9 )
 		return hl_code_link(data, size, error_msg);
@@ -630,7 +634,8 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 		EXIT("Invalid HL bytecode header");
 	r->code = c;
 	c->version = READ();
-	if( c->version <= 1 || c->version > max_version ) {
+	// 9 is the module of sections, linked above; 10 adds each object type's class id.
+	if( c->version <= 1 || c->version == 9 || c->version > max_version ) {
 		printf("Found version %d while HL %d.%d supports up to %d\n",c->version,HL_VERSION>>16,(HL_VERSION>>8)&0xFF,max_version);
 		EXIT("Unsupported bytecode version");
 	}

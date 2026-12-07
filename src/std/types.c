@@ -26,7 +26,7 @@
 /* An array's header is read precisely: of its words, only `data` points to a block of the collector's (`at` is a type,
  * `size` and `capacity` are numbers). Its storage is typed hlt_array_storage, whose words are all read. */
 static unsigned int hl_array_header_mark_bits[1] = { 1u << (offsetof(varray,data) / sizeof(void*)) };
-HL_PRIM hl_type hlt_array = { HARRAY, { NULL }, NULL, hl_array_header_mark_bits };
+HL_PRIM hl_type hlt_array = { .kind = HARRAY, .mark_bits = hl_array_header_mark_bits };
 HL_PRIM hl_type hlt_array_storage = { HARRAY };
 HL_PRIM hl_type hlt_bytes = { HBYTES };
 HL_PRIM hl_type *hl_string_type = NULL;
@@ -65,7 +65,7 @@ HL_PRIM hl_type hlt_f32 = { HF32 };
 HL_PRIM hl_type hlt_f64 = { HF64 };
 HL_PRIM hl_type hlt_void = { HVOID };
 HL_PRIM hl_type hlt_bool = { HBOOL };
-HL_PRIM hl_type hlt_abstract = { HABSTRACT, {USTR("<abstract>")} };
+HL_PRIM hl_type hlt_abstract = { .kind = HABSTRACT, .abs_name = USTR("<abstract>") };
 
 static const uchar *TSTR[] = {
 	USTR("void"), USTR("ui8"), USTR("ui16"), USTR("i32"), USTR("i64"), USTR("f32"), USTR("f64"),

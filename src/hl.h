@@ -482,6 +482,12 @@ typedef struct {
 
 struct hl_type {
 	hl_type_kind kind;
+	/*
+		An object or struct type's dense class id, which its module gives it (HLB 10, HLB 9 sections), or -1: the key of the
+		compiler's interface dispatch tables (`hl_class_id`). Other kinds leave it unspecified. It sits in the padding after
+		`kind` on 64-bit targets, so the struct's size and every later offset stay as they were.
+	*/
+	int class_id;
 	union {
 		const uchar *abs_name;
 		int value_kind;

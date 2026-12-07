@@ -1475,3 +1475,9 @@ DEFINE_PRIM(_DYN, get_virtual_value, _DYN);
 DEFINE_PRIM(_I32, hash, _BYTES);
 DEFINE_PRIM(_BYTES, field_name, _I32);
 
+/* The dense class id of `o`'s type (`hl_type.class_id`), the key of the compiler's interface dispatch tables; `o` is an object, never null. */
+HL_PRIM int hl_class_id( vdynamic *o ) {
+	return o->t->class_id;
+}
+DEFINE_PRIM(_I32, class_id, _DYN);
+

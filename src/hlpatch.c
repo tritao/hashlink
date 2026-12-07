@@ -748,6 +748,7 @@ static bool stage_patch_object_type( hl_module *m, hl_patch_type *src, hl_type *
 		obj->nbindings = o->binding_count;
 		obj->name = strings[o->name];
 		obj->super = o->super < 0 ? NULL : m->code->types + o->super;
+		dst->class_id = o->class_id;
 		obj->fields = fields;
 		obj->proto = (hl_obj_proto*)(fields + o->field_count);
 		obj->bindings = (int*)(obj->proto + o->proto_count);
@@ -939,7 +940,7 @@ static bool stage_patch_types( hl_module *m, hl_patch *patch, uchar **strings, v
 	if(patch->type_count&&!*allocations){*error="Out of memory staging patch types";return false;}
 	for(int i=0;i<patch->type_count;i++){
 		hl_patch_type *src=patch->types+i;hl_type *dst=m->code->types+patch->base_type_count+i;
-		memset(dst,0,sizeof(*dst));dst->kind=(hl_type_kind)src->tag;
+		memset(dst,0,sizeof(*dst));dst->kind=(hl_type_kind)src->tag;dst->class_id=-1;
 		if(src->tag==HFUN){
 			size_t size=sizeof(hl_type_fun)+sizeof(hl_type*)*src->data.fun.count;hl_type_fun *fun=(hl_type_fun*)calloc(1,size);
 			if(!fun){*error="Out of memory staging function type";return false;}

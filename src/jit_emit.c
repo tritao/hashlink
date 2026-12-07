@@ -810,6 +810,14 @@ static bool is_guarded_probe( hl_native *native ) {
 	return native->t->fun->ret->kind == HVOID;
 }
 
+/* `std.class_id(object)`, the compiler's interface dispatch key: two loads, the object's type and its class id, inlined on every
+   architecture since both are plain loads of the generic emitter. Matched by library, name and signature, never by pointer. */
+static bool is_class_id( hl_native *native ) {
+	hl_type_fun *signature = native->t->fun;
+	return native->lib != NULL && !strcmp(native->lib,"std") && !strcmp(native->name,"class_id") && signature->nargs == 1
+		&& signature->args[0]->kind == HDYN && signature->ret->kind == HI32;
+}
+
 static void emit_call_fun( emit_ctx *ctx, vreg *dst, int findex, int count, int *args_regs ) {
 	hl_module *m = ctx->mod;
 	int fid = m->functions_indexes[findex];
@@ -840,6 +848,11 @@ static void emit_call_fun( emit_ctx *ctx, vreg *dst, int findex, int count, int 
 			emit_native_call(ctx,m->functions_ptrs[findex],args,count,&hlt_void);
 			split_block(ctx);
 			patch_jump(ctx,skip);
+			return;
+		}
+		if( count == 1 && is_class_id(m->code->natives + fid - m->code->nfunctions) ) {
+			ereg type = LOAD_MEM_PTR(args[0], (int)offsetof(vdynamic,t));
+			STORE(dst, LOAD_MEM(type, (int)offsetof(hl_type,class_id), &hlt_i32));
 			return;
 		}
 #		if defined(__x86_64__) || defined(_M_X64)

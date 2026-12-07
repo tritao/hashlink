@@ -209,6 +209,8 @@ typedef struct {
 /* An object, struct or virtual type a patch appends, in table indices as an HLB file has them. A virtual has fields only. */
 typedef struct {
 	int name;
+	/* An object or struct type's class id (`hl_type.class_id`), -1 for none; a virtual has none. */
+	int class_id;
 	int super;
 	/* The global holding the type's value, plus one; 0 for none. It must be a global the same patch adds. */
 	int global;
