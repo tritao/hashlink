@@ -452,14 +452,35 @@ DEFINE_PRIM(_DYN HL_CALLB, call_method, _DYN _ARR);
 DEFINE_PRIM(_BOOL, is_prim_loaded, _DYN);
 
 #if defined(HL_VCC) && !defined(HL_XBO)
+#include <malloc.h>
+// Set when this thread's stack overflowed and the overflow became a Haxe exception: the guard page is gone until
+// hl_stack_overflow_recover puts it back, and a second overflow before then ends the process.
+static HL_THREAD_VAR bool stack_overflowed = false;
+
 static LONG CALLBACK global_handler( PEXCEPTION_POINTERS inf ) {
 	if( hl_get_thread() == NULL ) return EXCEPTION_CONTINUE_SEARCH;
 	switch( inf->ExceptionRecord->ExceptionCode ) {
 	case EXCEPTION_ACCESS_VIOLATION: hl_error("Access violation");
-	case EXCEPTION_STACK_OVERFLOW: hl_error("Stack overflow");
+	case EXCEPTION_STACK_OVERFLOW: stack_overflowed = true; hl_error("Stack overflow");
 	default: break;
 	}
 	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+/*
+	Puts back the guard page of the calling thread's stack after a stack overflow that a Haxe catch handled. Windows
+	removes the guard page when the overflow is raised; without it the next overflow on the thread is an access violation
+	outside the stack, which no handler can run on, and the process ends (0xC0000005). Call it where the stack is shallow,
+	such as a worker's loop between tasks. Returns true when it restored a guard page.
+*/
+HL_PRIM bool hl_stack_overflow_recover() {
+	if( !stack_overflowed || !_resetstkoflw() ) return false;
+	stack_overflowed = false;
+	return true;
+}
+#else
+HL_PRIM bool hl_stack_overflow_recover() {
+	return false;
 }
 #endif
 
