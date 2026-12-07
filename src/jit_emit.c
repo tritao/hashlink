@@ -2466,8 +2466,8 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 				ereg pos = (osize <= 8 && ((osize - 1) & osize) == 0) ? OFFSET(LOAD(dst), LOAD(ra), osize, 0) : OFFSET(LOAD(dst), emit_gen_ext(ctx,BINOP,LOAD(ra),MK_CONST(osize),M_I32,OMul),1,0);
 				emit_managed_copy(ctx,pos,0,LOAD(rb),0,osize,rb->t,!isPtr,"OSetArray");
 			} else  {
-				ereg ensure_args[2] = { LOAD(dst), LOAD(ra) };
-				emit_native_call(ctx, hl_array_ensure, ensure_args, 2, &hlt_void);
+				ereg check_args[2] = { LOAD(dst), LOAD(ra) };
+				emit_native_call(ctx, hl_array_check, check_args, 2, &hlt_void);
 				ereg data = OFFSET(LOAD_MEM_PTR(LOAD(dst), offsetof(varray,data)), UNUSED, 0, HL_WSIZE);
 				ereg pos = OFFSET(data, LOAD(ra), hl_type_size(rb->t), 0);
 				emit_managed_store(ctx,pos,0,LOAD(rb),rb->t,"OSetArray");
