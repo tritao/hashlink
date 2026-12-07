@@ -69,6 +69,7 @@ typedef struct {
 	int nentries;	// live entries
 	int nused;		// entries and tombstones, in insertion order
 	int maxentries;
+	hl_map_walk *walk;	// the record loops over the map walk with, from the first loop (maps.c)
 } t_map;
 
 #ifndef _MNO_EXPORTS
@@ -114,6 +115,10 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 	ncells = H_PRIMES[i];
 
 	int ksize = maxentries < _MLIMIT ? 1 : sizeof(int);
+	// A loop may be walking the map: the positions this rebuild drops let it find its place again.
+	hl_map_walk *moved = m->walk && o->nused > o->nentries ? m->walk : NULL;
+	hl_map_walk *successor = moved ? hl_map_walk_moved(moved,o->nused - o->nentries) : NULL;
+	int ndrops = 0;
 	// The storage goes where the map is.
 	void *home = hl_gc_owner_of(m);
 	hl_gc_store_ref(&m->entries,(t_entry*)hl_gc_alloc_gen_owner(&hlt_bytes,maxentries * sizeof(t_entry),MEM_KIND_NOPTR,home),&hlt_bytes);
@@ -125,7 +130,10 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 	memset(m->cells,0xFF,ncells * ksize);
 	memset(m->values,0,maxentries * sizeof(t_value));
 	for(c=0;c<o->nused;c++) {
-		if( !_MLIVE(o,c) ) continue;
+		if( !_MLIVE(o,c) ) {
+			if( moved ) hl_map_walk_drop(moved,ndrops++,c);
+			continue;
+		}
 		unsigned int hash = _MREHASH(o,c);
 		int ckey = hash % ((unsigned)ncells);
 		memcpy((char*)m->entries + n * sizeof(t_entry),(char*)o->entries + c * sizeof(t_entry),sizeof(t_entry));
@@ -137,6 +145,7 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 	hl_gc_record_write(m->values,maxentries * sizeof(t_value));
 	m->nused = n;
 	m->nentries = n;
+	if( successor ) hl_gc_store_ref(&m->walk,successor,&hlt_bytes);
 }
 
 // Called when every slot is used: compacts if enough are tombstones, grows otherwise.
@@ -197,8 +206,6 @@ static bool _MNAME(probe_remove)( t_map *m, t_key key, unsigned int hash, int kl
 			m->nentries--;
 			_MERASE(c);
 			hl_gc_clear_values(&_MVALUE(m,c),sizeof(_MVAL_TYPE),&_MVALUE_LAYOUT);
-			// a tombstone at the end is simply given back
-			while( m->nused > 0 && !_MLIVE(m,m->nused - 1) ) m->nused--;
 			return true;
 		}
 		prev = c;
@@ -292,6 +299,7 @@ HL_PRIM varray* _MNAME(values)( t_map *m, hl_type *t ) {
 #define _MCLEAR_KEEP_ENTRIES 65536
 
 HL_PRIM void _MNAME(clear)( t_map *m ) {
+	if( m->walk ) hl_gc_store_ref(&m->walk,hl_map_walk_cleared(m->walk),&hlt_bytes);
 	if( m->values && m->maxentries <= _MCLEAR_KEEP_ENTRIES ) {
 		int ksize = _MSMALL(m) ? 1 : sizeof(int);
 		memset(m->cells,0xFF,m->ncells * ksize);
@@ -302,13 +310,16 @@ HL_PRIM void _MNAME(clear)( t_map *m ) {
 		m->nused = 0;
 		return;
 	}
+	hl_map_walk *walk = m->walk;
 	hl_gc_clear_values(m,sizeof(t_map),&hlt_bytes);
+	hl_gc_store_ref(&m->walk,walk,&hlt_bytes);
 }
 
-// A structural copy: same entries in the same order, tombstones included, no rehash.
+// A structural copy: same entries in the same order, tombstones included, no rehash. No loop walks the copy yet.
 HL_PRIM t_map *_MNAME(copy)( t_map *m ) {
 	t_map *c = (t_map*)hl_gc_alloc_raw(sizeof(t_map));
 	*c = *m;
+	c->walk = NULL;
 	hl_gc_record_write(c,sizeof(t_map));
 	if( !m->values )
 		return c;
@@ -324,6 +335,37 @@ HL_PRIM t_map *_MNAME(copy)( t_map *m ) {
 	memcpy(c->nexts,m->nexts,m->maxentries * ksize);
 	return c;
 }
+
+/*
+	A loop over the map walks its entries where they are (maps.c): it takes the map's walk record and the end of the
+	entries, then `next` gives each live entry before `end`, read with `key` and `value`. `next` gives -1 when none is
+	left, and -2 when entries moved since `walk` was taken: the loop translates its position and end through the record.
+*/
+HL_PRIM hl_map_walk *_MNAME(walk)( t_map *m ) {
+	if( !m->walk ) hl_gc_store_ref(&m->walk,hl_map_walk_alloc(),&hlt_bytes);
+	return m->walk;
+}
+
+HL_PRIM int _MNAME(end)( t_map *m ) {
+	return m->nused;
+}
+
+HL_PRIM int _MNAME(next)( t_map *m, hl_map_walk *walk, int from, int end ) {
+	if( walk != m->walk ) return -2;
+	for(;from<end;from++)
+		if( _MLIVE(m,from) ) return from;
+	return -1;
+}
+
+HL_PRIM t_key _MNAME(key)( t_map *m, int c ) {
+	return _MKEY(m,c);
+}
+
+#ifndef _MSCALAR
+HL_PRIM vdynamic *_MNAME(value)( t_map *m, int c ) {
+	return _MVALUE(m,c);
+}
+#endif
 
 HL_PRIM int _MNAME(size)( t_map *m ) {
 	return m->nentries;

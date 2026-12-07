@@ -48,6 +48,59 @@ static void hl_map_scalar_read( void *slot, int64 value, hl_type *t ) {
 	}
 }
 
+/*
+	A loop over a map walks its entries where they are (ADR 0029). From the first loop over it, a map keeps a walk record.
+	When the map moves its entries, by a rebuild that drops tombstones or by a clear, it records the move in its current
+	record: the positions dropped, in increasing order, or every position for a clear; and a new record, the successor,
+	which becomes the map's. A loop holding an older record translates its position and end through each record it
+	passes. The Haxeon runtime gives these functions to compiled code and to the standard library's own maps.
+*/
+typedef struct hl_map_walk hl_map_walk;
+struct hl_map_walk {
+	hl_map_walk *next;	// the successor, once the map moved its entries
+	int *drops;			// the positions dropped, or NULL for every position
+	int ndrops;
+};
+
+HL_PRIM hl_map_walk *hl_map_walk_alloc() {
+	hl_map_walk *w = (hl_map_walk*)hl_gc_alloc_raw(sizeof(hl_map_walk));
+	hl_gc_clear_values(w,sizeof(hl_map_walk),&hlt_bytes);
+	return w;
+}
+
+// Records in `w` that the map dropped `ndrops` positions, which `hl_map_walk_drop` fills in, and gives the successor.
+HL_PRIM hl_map_walk *hl_map_walk_moved( hl_map_walk *w, int ndrops ) {
+	int *drops = (int*)hl_gc_alloc_noptr(ndrops * sizeof(int));
+	hl_map_walk *next = hl_map_walk_alloc();
+	hl_gc_store_ref(&w->drops,drops,&hlt_bytes);
+	w->ndrops = ndrops;
+	hl_gc_store_ref(&w->next,next,&hlt_bytes);
+	return next;
+}
+
+HL_PRIM void hl_map_walk_drop( hl_map_walk *w, int index, int position ) {
+	w->drops[index] = position;
+}
+
+// Records in `w` that the map dropped every position, and gives the successor.
+HL_PRIM hl_map_walk *hl_map_walk_cleared( hl_map_walk *w ) {
+	hl_map_walk *next = hl_map_walk_alloc();
+	hl_gc_store_ref(&w->next,next,&hlt_bytes);
+	return next;
+}
+
+// Where a position before the move recorded in `w` is after it.
+HL_PRIM int hl_map_walk_translate( hl_map_walk *w, int position ) {
+	int i = 0;
+	if( !w->drops ) return 0;
+	while( i < w->ndrops && w->drops[i] < position ) i++;
+	return position - i;
+}
+
+HL_PRIM hl_map_walk *hl_map_walk_successor( hl_map_walk *w ) {
+	return w->next;
+}
+
 // ----- INT MAP ---------------------------------
 
 typedef struct {
@@ -388,3 +441,8 @@ DEFINE_PRIM( _ARR, hovalues, _OMAP );
 DEFINE_PRIM( _VOID, hoclear, _OMAP );
 DEFINE_PRIM( _OMAP, hocopy, _OMAP );
 DEFINE_PRIM( _I32, hosize, _OMAP );
+DEFINE_PRIM( _ABSTRACT(map_walk), howalk, _OMAP );
+DEFINE_PRIM( _I32, hoend, _OMAP );
+DEFINE_PRIM( _I32, honext, _OMAP _ABSTRACT(map_walk) _I32 _I32 );
+DEFINE_PRIM( _DYN, hokey, _OMAP _I32 );
+DEFINE_PRIM( _DYN, hovalue, _OMAP _I32 );
