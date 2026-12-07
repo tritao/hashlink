@@ -62,12 +62,16 @@ HL_PRIM void hl_array_reserve( varray *a, int capacity ) {
 		next = grown;
 	}
 	// The storage goes where the array is.
+	vbyte *old = a->data;
 	vbyte *data = hl_array_alloc_storage(a->at, next, hl_gc_owner_of(a));
 	int stride = hl_type_size(a->at);
 	if( a->size > 0 )
 		hl_gc_copy_values(data + HL_WSIZE, a->data + HL_WSIZE, (size_t)a->size * stride,a->at);
 	hl_gc_store_ref(&a->data,data,&hlt_bytes);
 	a->capacity = next;
+	// The old storage is this array's alone (only this function and a retype set an array's data, each to storage of its
+	// own): it goes back now, not at the next collection.
+	hl_gc_free_block(old);
 }
 
 HL_PRIM void hl_array_check( varray *a, int index ) {

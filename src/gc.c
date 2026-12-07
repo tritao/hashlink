@@ -247,7 +247,9 @@ static void gc_page_detach( gc_pheader *ph );
 // One group of slots per owner class: the unowned class and each registered one take part in the fast path. The shared
 // overflow class has none: its owners allocate through the locked path.
 #	define GC_TLAB_ALL_SLOTS	((GC_OWNER_CLASSES + 1) * GC_TLAB_SLOTS)
-#	define GC_TLAB_RUN		2048
+// The bytes a refill reserves. Blocks freed before a collection leave the free lists in shorter runs; a larger buffer
+// keeps the refills that take the lock as rare.
+#	define GC_TLAB_RUN		4096
 // The largest object compiled code allocates inline (five words on 64 bits).
 #	define GC_JIT_INLINE_MAX	(5 * (int)sizeof(void*))
 #if defined(__x86_64__) || defined(_M_X64)
@@ -276,6 +278,23 @@ typedef struct {
 } gc_tlab_stash;
 #	define GC_TLAB_STASHES(th)	((gc_tlab_stash**)((gc_tlab_slot*)(th)->gc_tlab + GC_TLAB_ALL_SLOTS))
 static int gc_tlab_epoch = 0;
+
+/*
+	The blocks a thread frees (hl_gc_free_block) wait in a batch of its own and go back to the free lists together, under
+	one take of the global lock, so a free costs about what an allocation does. The batch goes in when it is full, when
+	the thread takes the lock to allocate (before the trigger is checked), when the world stops (before any mark, census
+	or sweep reads the heap), when the thread asks the heap's size or the bytes since the last collection, and when it
+	leaves. Until then a freed block only stays allocated: nothing reaches it. HL_GC_FREE_VERIFY frees at once. The batch
+	follows the stashes in the thread's buffer allocation.
+*/
+#	define GC_FREE_BATCH	64
+typedef struct {
+	int count;
+	void *blocks[GC_FREE_BATCH];
+} gc_free_batch;
+#	define GC_TLAB_FREES(th)	((gc_free_batch*)(GC_TLAB_STASHES(th) + GC_TLAB_ALL_SLOTS))
+#	define GC_TLAB_BYTES	(GC_TLAB_ALL_SLOTS * (sizeof(gc_tlab_slot) + sizeof(gc_tlab_stash*)) + sizeof(gc_free_batch))
+static void gc_free_batch_flush( hl_thread_info *t );
 
 // The blocks thread `t` has reserved in its buffers and not handed out yet. A refill counts a whole run as allocated, so
 // the totals subtract these to count only what was handed out.
@@ -378,6 +397,16 @@ static hl_threads_info gc_threads;
 HL_THREAD_STATIC_VAR hl_thread_info *current_thread __attribute__((tls_model("initial-exec")));
 #else
 HL_THREAD_STATIC_VAR hl_thread_info *current_thread;
+#endif
+
+#ifdef GC_TLAB
+// Takes the calling thread's batch of freed blocks in; the caller holds the global lock.
+static void gc_free_batch_flush_own( void ) {
+	hl_thread_info *t = current_thread;
+	if( t && t->gc_tlab && GC_TLAB_FREES(t)->count ) gc_free_batch_flush(t);
+}
+#else
+#	define gc_free_batch_flush_own()
 #endif
 
 static struct {
@@ -608,7 +637,7 @@ HL_API void hl_register_thread( void *stack_top ) {
 	hl_thread_info *t = (hl_thread_info*)malloc(sizeof(hl_thread_info));
 	memset(t, 0, sizeof(hl_thread_info));
 #	ifdef GC_TLAB
-	t->gc_tlab = calloc(1,GC_TLAB_ALL_SLOTS * (sizeof(gc_tlab_slot) + sizeof(gc_tlab_stash*)));
+	t->gc_tlab = calloc(1,GC_TLAB_BYTES);
 	if( t->gc_tlab == NULL ) out_of_memory("thread allocation buffers");
 #	endif
 	t->thread_id = hl_thread_id();
@@ -651,6 +680,7 @@ HL_API void hl_unregister_thread() {
 		}
 #	ifdef GC_TLAB
 	if( t->gc_tlab ) {
+		gc_free_batch_flush(t);
 		gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
 		for(i=0;i<GC_TLAB_ALL_SLOTS;i++)
 			free(stashes[i]);
@@ -774,7 +804,10 @@ static void gc_stop_world( bool b ) {
 			gc_tlab_unused(t,&unused_bytes,&unused_count);
 			gc_stats.discarded_bytes += unused_bytes;
 			gc_stats.discarded_count += unused_count;
-			if( t->gc_tlab ) memset(t->gc_tlab,0,GC_TLAB_ALL_SLOTS*sizeof(gc_tlab_slot));
+			if( t->gc_tlab ) {
+				memset(t->gc_tlab,0,GC_TLAB_ALL_SLOTS*sizeof(gc_tlab_slot));
+				gc_free_batch_flush(t);
+			}
 		}
 		gc_tlab_epoch++; // and every stash with them
 #		endif
@@ -1302,6 +1335,7 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 			int want = GC_TLAB_RUN / block, got;
 			unsigned char *run;
 			gc_global_lock(true);
+			if( GC_TLAB_FREES(th)->count ) gc_free_batch_flush(th);
 			gc_check_mark();
 			run = (unsigned char*)gc_allocator_alloc_run(oc,part,kind,want,&got,true);
 			gc_stats.allocation_count += got;
@@ -1406,6 +1440,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 	if( th ) return gc_tlab_alloc(th,size,flags,oc);
 #	endif
 	gc_global_lock(true);
+	gc_free_batch_flush_own();
 	gc_check_mark();
 	if( oc < 0 ) oc = gc_owner_class_register(owner);
 #	ifdef GC_MEMCHK
@@ -1510,9 +1545,20 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 			int rounded = size + ((-size) & (GC_ALIGN - 1));
 			int part = GC_FIXED_PART(rounded);
 			int block = GC_SIZES[part];
-			gc_tlab_slot *slot = (gc_tlab_slot*)th->gc_tlab + (oc * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | kind));
+			int index = oc * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | kind);
+			gc_tlab_slot *slot = (gc_tlab_slot*)th->gc_tlab + index;
 			unsigned char *ptr = slot->cur;
 			if( ptr < slot->end ) {
+				slot->cur = ptr + block;
+				gc_tlab_clear(ptr,size,flags,block);
+				return ptr;
+			}
+			// A used-up buffer moves to its next stashed run without the lock: on a fragmented heap most refills are these.
+			gc_tlab_stash *stash = GC_TLAB_STASHES(th)[index];
+			if( ptr == slot->end && stash && stash->epoch == gc_tlab_epoch && stash->next < stash->count ) {
+				ptr = stash->start[stash->next];
+				slot->end = stash->end[stash->next];
+				stash->next++;
 				slot->cur = ptr + block;
 				gc_tlab_clear(ptr,size,flags,block);
 				return ptr;
@@ -2092,14 +2138,8 @@ HL_API void hl_gc_collect() {
 	gc_global_lock(false);
 }
 
-/*
-	Frees `block` at once, for a caller that holds its only reference and drops it: the block can be handed out again before
-	any collection, and its bytes no longer count towards the next one. NULL does nothing. A block that is not one the
-	collector allocated, or has a finalizer, is a fatal error, as is freeing one twice where that can be told.
-*/
-HL_API void hl_gc_free_block( void *block ) {
-	if( block == NULL ) return;
-	gc_global_lock(true);
+// hl_gc_free_block's work, under the global lock.
+static void gc_free_now( void *block ) {
 	gc_pheader *ph = GC_GET_PAGE(block);
 	int bid = ph && INPAGE(block,ph) ? gc_allocator_get_block_id(ph,block) : -1;
 	if( bid < 0 ) {
@@ -2141,6 +2181,86 @@ HL_API void hl_gc_free_block( void *block ) {
 	int64 since = gc_stats.total_allocated - gc_stats.last_mark;
 	gc_stats.last_mark += bytes < since ? bytes : (since > 0 ? since : 0);
 	if( gc_stats.allocation_count > gc_stats.last_mark_allocs ) gc_stats.last_mark_allocs++;
+}
+
+#ifdef GC_TLAB
+// Frees the blocks of thread `t`'s batch; the caller holds the global lock, and `t` is the caller or is stopped.
+static void gc_free_batch_flush( hl_thread_info *t ) {
+	gc_free_batch *batch = GC_TLAB_FREES(t);
+	int count = batch->count;
+	batch->count = 0;
+	for(int i=0;i<count;i++) gc_free_now(batch->blocks[i]);
+}
+
+/*
+	A small block a thread frees goes back to that thread's own allocation buffer for its size class: onto the front of the
+	buffer's run when it lies just before it, as a just-grown array's old storage often does, else as a run of its own in the
+	buffer's stash. Neither takes the lock or changes a free list: the pages still count the block allocated, as they count the
+	buffer's other blocks, and a collection drops it with them. Its bytes still count towards the next collection, as the
+	run's did when it was taken, and handing it out again does not count them twice. Not with young collections or card
+	verification, which need a freed block's bits cleared under the lock. False for a block it does not take.
+*/
+static bool gc_tlab_take_back( hl_thread_info *t, unsigned char *block ) {
+	if( gc_young_enabled || gc_cards_verify ) return false;
+	gc_pheader *ph = GC_GET_PAGE(block);
+	if( !ph || !INPAGE(block,ph) || ph->owner_class > GC_OWNER_CLASSES || ph->page_kind == MEM_KIND_FINALIZER ) return false;
+	int part = gc_allocator_page_part(ph);
+	if( part >= GC_FIXED_PARTS ) return false;
+	int index = ph->owner_class * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | ph->page_kind);
+	gc_tlab_slot *slot = (gc_tlab_slot*)t->gc_tlab + index;
+	if( block >= slot->cur && block < slot->end ) hl_fatal("hl_gc_free_block: the block is free already");
+	int size = GC_SIZES[part];
+	if( block + size == slot->cur ) {
+		slot->cur = block;
+		return true;
+	}
+	if( gc_allocator_get_block_id(ph,block) < 0 ) return false;
+	gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
+	gc_tlab_stash *stash = stashes[index];
+	if( stash == NULL ) {
+		stash = (gc_tlab_stash*)calloc(1,sizeof(gc_tlab_stash));
+		if( stash == NULL ) return false;
+		stash->epoch = gc_tlab_epoch;
+		stashes[index] = stash;
+	}
+	if( stash->epoch != gc_tlab_epoch || stash->next == stash->count ) {
+		stash->epoch = gc_tlab_epoch;
+		stash->next = stash->count = 0;
+	}
+	if( stash->count == GC_TLAB_STASH ) return false;
+	for(int i=stash->next;i<stash->count;i++)
+		if( block >= stash->start[i] && block < stash->end[i] ) hl_fatal("hl_gc_free_block: the block is free already");
+	stash->start[stash->count] = block;
+	stash->end[stash->count] = block + size;
+	stash->count++;
+	return true;
+}
+#endif
+
+/*
+	Frees `block`, for a caller that holds its only reference and drops it: the block can be handed out again before any
+	collection, and its bytes no longer count towards the next one. NULL does nothing. A block that is not one the
+	collector allocated, or has a finalizer, is a fatal error, as is freeing one twice where that can be told: on a
+	registered thread when its batch goes in, which is before the next collection.
+*/
+HL_API void hl_gc_free_block( void *block ) {
+	if( block == NULL ) return;
+#	ifdef GC_TLAB
+	hl_thread_info *t = current_thread;
+	if( t && t->gc_tlab && !gc_free_verify ) {
+		if( gc_tlab_take_back(t,(unsigned char*)block) ) return;
+		gc_free_batch *batch = GC_TLAB_FREES(t);
+		if( batch->count == GC_FREE_BATCH ) {
+			gc_global_lock(true);
+			gc_free_batch_flush(t);
+			gc_global_lock(false);
+		}
+		batch->blocks[batch->count++] = block;
+		return;
+	}
+#	endif
+	gc_global_lock(true);
+	gc_free_now(block);
 	gc_global_lock(false);
 }
 
@@ -3010,11 +3130,24 @@ HL_PRIM double hl_gc_max_pause_micros() {
 	return gc_stats.max_mark_ms * 1000.0;
 }
 
+// The calling thread's own frees count in these two.
+static void gc_free_batch_take_own( void ) {
+#	ifdef GC_TLAB
+	hl_thread_info *t = current_thread;
+	if( !t || !t->gc_tlab || !GC_TLAB_FREES(t)->count ) return;
+	gc_global_lock(true);
+	gc_free_batch_flush(t);
+	gc_global_lock(false);
+#	endif
+}
+
 HL_PRIM double hl_gc_allocated_since_collection() {
+	gc_free_batch_take_own();
 	return (double)(gc_stats.total_allocated - gc_stats.last_mark);
 }
 
 HL_PRIM double hl_gc_heap_bytes() {
+	gc_free_batch_take_own();
 	return (double)gc_stats.pages_total_memory;
 }
 

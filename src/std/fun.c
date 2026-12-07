@@ -211,6 +211,15 @@ HL_PRIM vdynamic *hl_dyn_call( vclosure *c, vdynamic **args, int nargs ) {
 	vclosure ctmp;
 	int i = 0;
 	if( nargs > HL_MAX_ARGS ) hl_error("Too many arguments");
+	// A closure of variable arguments gets the arguments' array itself, to keep or grow: one of the collector's, not this
+	// frame's.
+	vclosure *target = c->hasValue == 2 ? ((vclosure_wrapper*)c)->wrappedFun : c;
+	if( target->hasValue && target->fun == fun_var_args ) {
+		varray *a = hl_alloc_array(&hlt_dyn,nargs);
+		for(i=0;i<nargs;i++)
+			hl_gc_store_ref(&hl_aptr(a,vdynamic*)[i],args[i],&hlt_dyn);
+		return hl_call_method((vdynamic*)c,a);
+	}
 	tmp.a.t = &hlt_array;
 	tmp.a.at = &hlt_dyn;
 	tmp.a.size = nargs;
