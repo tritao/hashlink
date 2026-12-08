@@ -227,8 +227,11 @@ static void gc_census_walk( const char *label ) {
 	fprintf(stderr,"census %s rss %.1f MB hwm %.1f MB\n",label,rss/1048576.0,hwm/1048576.0);
 	int64 part_pages[GC_PARTITIONS] = {0}, part_bytes[GC_PARTITIONS] = {0}, part_res[GC_PARTITIONS] = {0}, part_live[GC_PARTITIONS] = {0}, part_empty[GC_PARTITIONS] = {0};
 	int64 live_blocks = 0;
+	int64 group_bytes[GC_LIFETIME_CLASSES] = {0}, group_live[GC_LIFETIME_CLASSES] = {0};
 	GC_EACH_PAGE(ph) {
 		int part = gc_allocator_page_part(ph);
+		int group = ph->owner_class - GC_LIFETIME_FIRST;
+		if( group >= 0 && group < GC_LIFETIME_CLASSES ) group_bytes[group] += ph->page_size;
 		part_pages[part]++;
 		part_bytes[part] += ph->page_size;
 		part_res[part] += cs_resident(ph->base,ph->page_size);
@@ -240,6 +243,7 @@ static void gc_census_walk( const char *label ) {
 			live_blocks++;
 		}
 		part_live[part] += live;
+		if( group >= 0 && group < GC_LIFETIME_CLASSES ) group_live[group] += live;
 		if( live == 0 ) part_empty[part] += ph->page_size;
 	}
 	int64 tb = 0, tr = 0, tl = 0, te = 0;
@@ -251,6 +255,9 @@ static void gc_census_walk( const char *label ) {
 	}
 	fprintf(stderr,"census %s total mapped %.1f MB resident %.1f MB live %.1f MB empty-pages %.1f MB, outside the pages %.1f MB, live blocks %lld\n",
 		label,tb/1048576.0,tr/1048576.0,tl/1048576.0,te/1048576.0,rss ? (rss-tr)/1048576.0 : 0.0,(long long)live_blocks);
+	// A lifetime group whose pages hold much more than is live is fragmented: some of its type dies earlier (docs/adr/0037).
+	for(int i=0;i<gc_lifetime_count;i++)
+		fprintf(stderr,"census %s lifetime %s mapped %.1f MB live %.1f MB\n",label,gc_lifetime_names[i],group_bytes[i]/1048576.0,group_live[i]/1048576.0);
 	if( getenv("HL_GC_CENSUS_PAGES_ONLY") ) return;
 	cs_cap = live_blocks + live_blocks / 2 + 1024;
 	cs_tab = (cs_slot*)calloc(cs_cap,sizeof(cs_slot));

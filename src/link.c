@@ -2024,7 +2024,7 @@ static void read_function( link_ctx *L, link_section *s, int i ) {
 	The section's debug sub-sections (opcode source spans, source snapshots), each a kind, a version, flags, a size and a
 	payload as HLB 8's debug sections are. Tools read them from the file; the loader only checks that they are well formed.
 */
-static void skip_debug_sections( link_ctx *L ) {
+static void skip_debug_sections( link_ctx *L, link_section *s ) {
 	int count = rd_count(L);
 	for(int i=0;i<count && !L->error;i++) {
 		int kind = rd_uindex(L), version = rd_uindex(L), flags = rd_uindex(L), size = rd_uindex(L);
@@ -2032,6 +2032,14 @@ static void skip_debug_sections( link_ctx *L ) {
 		if( kind <= 0 || version <= 0 ) { malformed(L, "invalid debug section header"); return; }
 		// The section's own compression covers them.
 		if( flags != 0 ) { malformed(L, "a compressed debug section"); return; }
+		if( size < 0 || size > L->size - L->pos ) { malformed(L, "no more data"); return; }
+		// The lifetime groups of the section's types (docs/adr/0037), by their local indices, are the one sub-section
+		// loading reads.
+		if( kind == HL_SECTION_LIFETIMES && version == 1
+			&& !hl_code_read_lifetimes(L->c, L->b + L->pos, size, s->tmap, s->ntimports + s->ntypes) ) {
+			malformed(L, "invalid lifetime groups");
+			return;
+		}
 		rd_raw(L, size);
 	}
 }
@@ -2132,7 +2140,7 @@ static void read_code( link_ctx *L, int si ) {
 	for(int i=0;i<s->nfunctions && !L->error;i++) read_function(L, s, i);
 	if( !L->error ) {
 		if( L->P ) read_patch_debug_sections(L, s, first);
-		else skip_debug_sections(L);
+		else skip_debug_sections(L, s);
 	}
 	if( !L->error && L->pos != L->size ) malformed(L, "trailing data");
 }

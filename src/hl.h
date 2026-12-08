@@ -951,6 +951,7 @@ HL_API int hl_gc_owner_live_blocks( void *owner, void **blocks, bool *typed, int
 /* Gives an allocation owner pages of its own; allocating for an unregistered owner does it implicitly. Release returns the
    pages and the slot once the owner has no live allocation. Owners beyond the sixteen slots share one set of pages. */
 HL_API void hl_gc_owner_register( void *owner );
+HL_API void *hl_gc_lifetime( const char *name );
 HL_API void hl_gc_owner_release( void *owner );
 HL_API void hl_add_root( void *ptr );
 HL_API void hl_add_root_owner( void *ptr, void *owner );

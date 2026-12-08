@@ -162,6 +162,9 @@ typedef struct {
 	int*        function_names_lens;
 	hl_constant*constants;
 	hl_debug_section*debugsections;
+	/* The owner of each type's lifetime group (docs/adr/0037), from the file's lifetime-groups sections, or NULL when the
+	   file names none; module_init_prepare gives it to the types no module owns. */
+	void		**type_lifetimes;
 	hl_alloc	alloc;
 	hl_alloc	falloc;
 	/* What linking an HLB 9 file left for patches to link against (link.c), when it was read to be patched; the module that
@@ -496,6 +499,10 @@ void hl_code_hash_free( hl_code_hash *h );
 /* Releases temporary decoded function bodies after module initialization.
 	The hl_code object and its persistent metadata remain alive. */
 HL_EXTERN_C HL_EXPORT void hl_code_free_function_data( hl_code *c );
+/* Reads a lifetime-groups section (kind 4 version 1) into c->type_lifetimes; its type indices are local ones mapped
+   through `tmap` (an HLB 9 section's) when it is given. False when the payload is malformed. */
+#define HL_SECTION_LIFETIMES 4
+bool hl_code_read_lifetimes( hl_code *c, const unsigned char *data, int size, const int *tmap, int nlocal );
 /* Legacy name retained for source and ABI compatibility. */
 HL_EXTERN_C HL_EXPORT void hl_code_free( hl_code *c );
 /* Releases both temporary function data and persistent hl_code storage.

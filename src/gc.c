@@ -103,7 +103,11 @@ static int_val gc_hash( void *ptr ) {
 // that owner's retirement and never allows it early.
 #define GC_OWNER_CLASSES	16
 #define GC_OVERFLOW_CLASS	(GC_OWNER_CLASSES + 1)
-#define GC_PAGE_CLASSES		(GC_OWNER_CLASSES + 2)
+// Lifetime groups (docs/adr/0037) take the classes after the overflow class: a program names the group of a type whose
+// instances die together, so their pages empty together. They are never retired and never counted for an owner.
+#define GC_LIFETIME_CLASSES	8
+#define GC_LIFETIME_FIRST	(GC_OWNER_CLASSES + 2)
+#define GC_PAGE_CLASSES		(GC_LIFETIME_FIRST + GC_LIFETIME_CLASSES)
 
 #if defined(HL_DEBUG) && !defined(HL_CONSOLE)
 #	define GC_DEBUG
@@ -246,7 +250,7 @@ static void gc_page_detach( gc_pheader *ph );
 #	define GC_TLAB_SLOTS	(GC_FIXED_PARTS << PAGE_KIND_BITS)
 // One group of slots per owner class: the unowned class and each registered one take part in the fast path. The shared
 // overflow class has none: its owners allocate through the locked path.
-#	define GC_TLAB_ALL_SLOTS	((GC_OWNER_CLASSES + 1) * GC_TLAB_SLOTS)
+#	define GC_TLAB_ALL_SLOTS	(GC_PAGE_CLASSES * GC_TLAB_SLOTS)
 // The bytes a refill reserves. Blocks freed before a collection leave the free lists in shorter runs; a larger buffer
 // keeps the refills that take the lock as rare.
 #	define GC_TLAB_RUN		4096
@@ -338,8 +342,16 @@ static bool gc_overflow_warned = false;
 static char gc_retired_owner_marker;
 #define GC_RETIRED_OWNER	((void*)&gc_retired_owner_marker)
 
-// The class of a registered owner, or -1 when this owner has no class of its own (it must register, or is shared).
+// A lifetime group's owner is its token (hl_gc_lifetime); its class follows from the token's place.
+static char gc_lifetime_tokens[GC_LIFETIME_CLASSES];
+static char *gc_lifetime_names[GC_LIFETIME_CLASSES];
+static int gc_lifetime_count = 0;
+
+// The class of a registered owner or a lifetime group, or -1 when this owner has no class of its own (it must register,
+// or is shared).
 static HL_INLINE int gc_owner_class_lookup( void *owner ) {
+	if( (char*)owner >= gc_lifetime_tokens && (char*)owner < gc_lifetime_tokens + GC_LIFETIME_CLASSES )
+		return GC_LIFETIME_FIRST + (int)((char*)owner - gc_lifetime_tokens);
 	int hint = gc_owner_hint;
 	if( gc_owner_table[hint] == owner ) return hint;
 	for(int i=1;i<=GC_OWNER_CLASSES;i++)
@@ -2272,6 +2284,26 @@ HL_API void hl_gc_major() {
 	gc_global_lock(false);
 	// the pause gave the empty pages back already; malloc's free memory goes back off this thread when there is one
 	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
+}
+
+/*
+	The owner a type of lifetime group `name` allocates as (docs/adr/0037): one per name, its pages apart from every other
+	group's and owner's. NULL past GC_LIFETIME_CLASSES groups, where the type stays in the shared pages.
+*/
+HL_API void *hl_gc_lifetime( const char *name ) {
+	void *token = NULL;
+	gc_global_lock(true);
+	for(int i=0;i<gc_lifetime_count && !token;i++)
+		if( strcmp(gc_lifetime_names[i],name) == 0 ) token = gc_lifetime_tokens + i;
+	if( !token && gc_lifetime_count < GC_LIFETIME_CLASSES ) {
+		char *copy = strdup(name);
+		if( copy ) {
+			gc_lifetime_names[gc_lifetime_count] = copy;
+			token = gc_lifetime_tokens + gc_lifetime_count++;
+		}
+	}
+	gc_global_lock(false);
+	return token;
 }
 
 HL_API void hl_gc_owner_register( void *owner ) {

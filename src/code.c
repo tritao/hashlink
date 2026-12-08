@@ -776,10 +776,46 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 				hl_read_function_identities(r,s->data,s->size);
 				CHK_ERROR();
 			}
+			if( s->kind == HL_SECTION_LIFETIMES && s->version == 1 && !hl_code_read_lifetimes(c,s->data,s->size,NULL,0) )
+				EXIT("Invalid lifetime groups section");
 		}
 	}
 	for(i=0;i<c->nfunctions;i++) if( c->function_stable_ids[i] < 0 ) c->function_stable_ids[i] = c->functions[i].findex;
 	return c;
+}
+
+/*
+	A lifetime-groups section (docs/adr/0037): a group count, then each group's name (a text: its UTF-8 length and bytes),
+	its type count and its types' indices. A type takes its group's owner (hl_gc_lifetime).
+*/
+bool hl_code_read_lifetimes( hl_code *c, const unsigned char *data, int size, const int *tmap, int nlocal ) {
+	hl_reader in = { data, size, 0, NULL, c };
+	hl_reader *r = &in;
+	int ngroups = UINDEX();
+	if( r->error || ngroups < 0 ) return false;
+	if( c->type_lifetimes == NULL ) c->type_lifetimes = (void**)hl_zalloc(&c->alloc,sizeof(void*) * (c->ntypes + 1));
+	for(int g=0;g<ngroups;g++) {
+		char name[256];
+		int len = UINDEX();
+		if( r->error || len <= 0 || len >= (int)sizeof(name) || len > size - r->pos ) return false;
+		memcpy(name,data + r->pos,len);
+		name[len] = 0;
+		r->pos += len;
+		void *owner = hl_gc_lifetime(name);
+		int count = UINDEX();
+		if( r->error || count < 0 ) return false;
+		for(int k=0;k<count;k++) {
+			int t = UINDEX();
+			if( r->error ) return false;
+			if( tmap ) {
+				if( t < 0 || t >= nlocal || tmap[t] < 0 ) return false;
+				t = tmap[t];
+			}
+			if( t < 0 || t >= c->ntypes ) return false;
+			c->type_lifetimes[t] = owner;
+		}
+	}
+	return r->pos == size;
 }
 
 void hl_code_free_function_data( hl_code *c ) {

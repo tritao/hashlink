@@ -1391,7 +1391,10 @@ static bool module_init_prepare( hl_module *m, int flags ) {
 	// Only runtime-owned (patchable) modules are ever retired against their allocations. Their objects live in
 	// pages of their own, so counting what a module still holds costs nothing until the module is retired.
 	void *gc_owner = (flags & HL_MODULE_PATCHABLE) != 0 ? m : NULL;
-	for(i=0;i<m->code->ntypes;i++) m->code->types[i].gc_owner = gc_owner;
+	// A type no module owns allocates as its lifetime group (docs/adr/0037); a module's owner wins, as its retirement counts
+	// the live blocks of its own pages.
+	void **lifetimes = m->code->type_lifetimes;
+	for(i=0;i<m->code->ntypes;i++) m->code->types[i].gc_owner = gc_owner ? gc_owner : lifetimes ? lifetimes[i] : NULL;
 	if( gc_owner != NULL ) hl_gc_owner_register(gc_owner);
 	bool hot_reload = (flags & HL_MODULE_HOT_RELOAD) != 0;
 	// expand globals
