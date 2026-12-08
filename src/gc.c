@@ -1401,29 +1401,38 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 # define GC_ALLOC_NOINLINE
 #endif
 
-#if defined(HL_WIN) && defined(HL_THREADS)
+static vdynamic *gc_stack_overflow_exn = NULL;
+
+HL_NO_RETURN( void hl_throw_stack_overflow( void ) );
+void hl_throw_stack_overflow( void ) {
+	if( gc_stack_overflow_exn != NULL )
+		hl_throw(gc_stack_overflow_exn);
+	hl_error("Stack overflow");
+}
+
+#if defined(HL_WIN_DESKTOP) && defined(HL_THREADS)
 /*
-	An allocation that needs the global lock starts only with this much stack left. A stack overflow inside the collector
-	or the allocator would leave the lock held (the exception unwinds past gc_global_lock(false)) and its structures half
-	updated: every other thread then blocks at its next allocation. Below the margin the allocation fails first, as an
-	ordinary "Stack overflow" exception, at a point where nothing is held.
+	An allocation that needs the global lock starts only with this much stack left (clamped to a quarter of the thread's
+	stack so small-stack threads keep most of their depth). A stack overflow inside the collector or the allocator would
+	leave the lock held (the exception unwinds past gc_global_lock(false)) and its structures half updated: every other
+	thread then blocks at its next allocation. Below the margin the allocation fails first with the pre-allocated
+	immortal "Stack overflow" exception, without allocating or taking any lock.
 */
 #define GC_STACK_MARGIN (256 << 10)
-static HL_THREAD_VAR uintptr_t gc_stack_floor = 0;
-static HL_THREAD_VAR bool gc_stack_raising = false;
-static void gc_check_stack() {
+HL_THREAD_STATIC_VAR uintptr_t gc_stack_floor = 0;
+static void gc_check_stack( void ) {
 	char here;
+	if( !gc_stack_overflow_exn ) return;
 	if( !gc_stack_floor ) {
 		ULONG_PTR low, high;
 		GetCurrentThreadStackLimits(&low,&high);
-		gc_stack_floor = (uintptr_t)low + GC_STACK_MARGIN;
+		size_t stack_size = (uintptr_t)high > (uintptr_t)low ? (size_t)((uintptr_t)high - (uintptr_t)low) : 0;
+		size_t margin = stack_size / 4;
+		if( margin > (size_t)GC_STACK_MARGIN ) margin = (size_t)GC_STACK_MARGIN;
+		gc_stack_floor = (uintptr_t)low + margin;
 	}
-	// The exception's own message is allocated below the floor too: only that allocation goes through.
-	if( (uintptr_t)&here >= gc_stack_floor || gc_stack_raising ) return;
-	gc_stack_raising = true;
-	vdynamic *error = hl_alloc_strbytes(USTR("Stack overflow"));
-	gc_stack_raising = false;
-	hl_throw(error);
+	if( (uintptr_t)&here >= gc_stack_floor ) return;
+	hl_throw(gc_stack_overflow_exn);
 }
 #else
 #define gc_check_stack()
@@ -2744,9 +2753,21 @@ static void hl_gc_init() {
 		hl_thread_start(gc_sweeper_main, NULL, false);
 	}
 #	endif
+	// Pre-allocate and root an immortal "Stack overflow" exception so low-stack throws never allocate or take GC locks.
+	{
+		bool active = gc_is_active;
+		gc_is_active = false;
+		hl_add_root(&gc_stack_overflow_exn);
+		gc_stack_overflow_exn = hl_alloc_strbytes(USTR("Stack overflow"));
+		gc_is_active = active;
+	}
 }
 
 static void hl_gc_free() {
+	if( gc_stack_overflow_exn != NULL ) {
+		hl_remove_root(&gc_stack_overflow_exn);
+		gc_stack_overflow_exn = NULL;
+	}
 #	ifdef HL_THREADS
 	hl_remove_root(&gc_threads.global_lock);
 #	endif

@@ -460,17 +460,20 @@ DEFINE_PRIM(_DYN, make_var_args, _FUN(_DYN,_ARR));
 DEFINE_PRIM(_DYN HL_CALLB, call_method, _DYN _ARR);
 DEFINE_PRIM(_BOOL, is_prim_loaded, _DYN);
 
-#if defined(HL_VCC) && !defined(HL_XBO)
+#if defined(HL_WIN_DESKTOP) || defined(HL_XBS)
 #include <malloc.h>
+
+HL_NO_RETURN( void hl_throw_stack_overflow( void ) );
+
 // Set when this thread's stack overflowed and the overflow became a Haxe exception: the guard page is gone until
 // hl_stack_overflow_recover puts it back, and a second overflow before then ends the process.
-static HL_THREAD_VAR bool stack_overflowed = false;
+HL_THREAD_STATIC_VAR bool stack_overflowed = false;
 
 static LONG CALLBACK global_handler( PEXCEPTION_POINTERS inf ) {
 	if( hl_get_thread() == NULL ) return EXCEPTION_CONTINUE_SEARCH;
 	switch( inf->ExceptionRecord->ExceptionCode ) {
 	case EXCEPTION_ACCESS_VIOLATION: hl_error("Access violation");
-	case EXCEPTION_STACK_OVERFLOW: stack_overflowed = true; hl_error("Stack overflow");
+	case EXCEPTION_STACK_OVERFLOW: stack_overflowed = true; hl_throw_stack_overflow();
 	default: break;
 	}
 	return EXCEPTION_CONTINUE_SEARCH;
@@ -498,7 +501,7 @@ HL_PRIM vdynamic *hl_dyn_call_safe( vclosure *c, vdynamic **args, int nargs, boo
 	vdynamic *ret, *exc;
 	*isException = false;
 	hl_trap(trap, exc, on_exception);
-#	if defined(HL_VCC) && !defined(HL_XBO)
+#	if defined(HL_WIN_DESKTOP) || defined(HL_XBS)
 	ULONG size = 32<<10;
 	SetThreadStackGuarantee(&size);
 	static bool first = true;
