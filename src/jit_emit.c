@@ -2463,6 +2463,41 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 	case OType:
 		STORE(dst, LOAD_CONST_PTR(m->code->types + o->p2));
 		break;
+	case OStructGet:
+	case OStructSet:
+		// code for : if( o && o->t == record ) r = o.field (o.field = v); else r = f(o, name) (f(o, name, v))
+		// A field of a Haxeon structure value: in place when its object is exactly the shape's record, else through the reader
+		// or writer p3, which handles null and any other object. Get: p1 dst, p2 object; set: p1 object, p2 value.
+		{
+			hl_type *record = m->code->types + o->extra[0];
+			hl_runtime_obj *rt = hl_get_obj_rt(record);
+			hl_type *ft = hl_obj_field_fetch(record, o->extra[1])->t;
+			int field_pos = rt->fields_indexes[o->extra[1]];
+			bool set = o->op == OStructSet;
+			ereg obj = LOAD(set ? dst : ra);
+			ereg val = set ? LOAD(ra) : UNUSED;
+			emit_test(ctx, obj, OJNull);
+			int jnull = emit_jump(ctx, true);
+			emit_cmp(ctx, LOAD_MEM_PTR(obj, 0), LOAD_CONST_PTR(record), OJNotEq);
+			int jother = emit_jump(ctx, true);
+			if( set )
+				emit_managed_store(ctx, obj, field_pos, val, ft, "OStructSet");
+			else
+				STORE(dst, emit_load_field(ctx, obj, field_pos, ft, dst->t));
+			int jend = emit_jump(ctx, false);
+			patch_jump(ctx, jnull);
+			patch_jump(ctx, jother);
+			ereg args[3];
+			args[0] = obj;
+			args[1] = LOAD_MEM(LOAD_CONST_PTR(m->globals_data), m->globals_indexes[o->extra[2]], m->code->globals[o->extra[2]]);
+			if( set ) {
+				args[2] = val;
+				emit_call_fid(ctx, o->p3, args, 3, M_VOID);
+			} else
+				STORE(dst, emit_call_fid(ctx, o->p3, args, 2, hl_type_mode(dst->t)));
+			patch_jump(ctx, jend);
+		}
+		break;
 	case OGetType:
 		{
 			ereg r = LOAD(ra);

@@ -1126,6 +1126,15 @@ static int hash_fun( hl_code_hash *h, hl_function *f ) {
 			HSTR(c->strings[o->p2]);
 			H32(o->p3);
 			break;
+		case OStructGet:
+		case OStructSet:
+			H32(o->p1);
+			H32(o->p2);
+			HFUN(o->p3);
+			HTYPE(c->types + o->extra[0]);
+			H32(o->extra[1]);
+			H32(o->extra[2]);
+			break;
 		default:
 			switch( hl_op_nargs[o->op] ) {
 			case 0:
@@ -1379,6 +1388,10 @@ void hl_code_hash_remap_globals( hl_code_hash *hnew, hl_code_hash *hold ) {
 				break;
 			case OSetGlobal:
 				op->p1 = remap[op->p1];
+				break;
+			case OStructGet:
+			case OStructSet:
+				op->extra[2] = remap[op->extra[2]];
 				break;
 			default:
 				break;

@@ -1846,6 +1846,11 @@ static void read_opcode( link_ctx *L, link_section *s, hl_opcode *o, hl_alloc *f
 	case OSetGlobal: case OCatch: o->p1 = map_local(L, s->gmap, s->ngimports + s->nglobals + s->nconstants, o->p1, "invalid global index"); break;
 	case ODynGet: o->p3 = map_local(L, s->smap, s->nstrings, o->p3, "invalid string index"); break;
 	case ODynSet: o->p2 = map_local(L, s->smap, s->nstrings, o->p2, "invalid string index"); break;
+	case OStructGet: case OStructSet:
+		o->p3 = map_function(L, s, o->p3);
+		o->extra[0] = map_local(L, s->tmap, s->ntimports + s->ntypes, o->extra[0], "invalid type index");
+		o->extra[2] = map_local(L, s->gmap, s->ngimports + s->nglobals + s->nconstants, o->extra[2], "invalid global index");
+		break;
 	default: break;
 	}
 }

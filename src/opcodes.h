@@ -161,6 +161,11 @@ OP_BEGIN
 	// until the function returns: a call's results come back through one. The stack is scanned conservatively, so it may hold
 	// references, which OSetMem and OGetMem store and load.
 	OP(OStackArea,R,C,X)
+	// A field of a Haxeon structure value: in place when the object is exactly the record type extra[0], as its field
+	// extra[1]; any other object, null included, through the function p3 called with the object and the field's name,
+	// the global extra[2] (and for a set, the value). Get: p1 dst, p2 object; set: p1 object, p2 value.
+	OP(OStructGet,R,AR,6)
+	OP(OStructSet,R_NW,AR,6)
 	// --
 	OP(OLast,X,X,X)
 OP_END
