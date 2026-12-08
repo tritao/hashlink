@@ -1392,6 +1392,12 @@ static void hl_emit_clean_phis( emit_ctx *ctx ) {
 	}
 	for(int i=0;i<ctx->emit_pos;i++)
 		hl_emit_reg_iter(ctx->jit, ctx->instrs + i, ctx, (void*)remap_phi_reg);
+	// The tracked values and the debug live ends name values too: a phi there must be renamed as in the instructions, or it
+	// indexes past the phis that remain.
+	for(int i=1;i<int_arr_count(ctx->values_track);i+=2)
+		remap_phi_reg(ctx, ctx->values_track.values + i);
+	for(int i=0;i<int_arr_count(ctx->live_ends);i+=2)
+		remap_phi_reg(ctx, ctx->live_ends.values + i);
 }
 
 static void emit_null_checks( emit_ctx *ctx ) {
