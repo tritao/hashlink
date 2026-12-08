@@ -1695,11 +1695,29 @@ static void emit_jump_dyn( emit_ctx *ctx, hl_op op, hl_type *at, ereg a, hl_type
 	} else switch( at->kind ) {
 	case HTYPE:
 		{
+			// A type is mostly compared with itself (an exact type test): equal pointers decide it, and only types at two
+			// addresses take hl_same_type.
 			ereg args[2] = { a, b };
-			ereg ret = emit_native_call(ctx,hl_same_type,args,2,&hlt_bool);
-			emit_test(ctx, emit_gen_ext(ctx,UNOP,ret,UNUSED,M_I32,ONot), op);
+			if( op == OJEq ) {
+				// if( a == b || hl_same_type(a,b) ) goto
+				emit_cmp(ctx,a,b,OJEq);
+				register_block_jump(ctx,offset,true);
+				split_block(ctx);
+				ereg ret = emit_native_call(ctx,hl_same_type,args,2,&hlt_bool);
+				emit_test(ctx, emit_gen_ext(ctx,UNOP,ret,UNUSED,M_I32,ONot), op);
+				register_block_jump(ctx,offset,true);
+			} else if( op == OJNotEq ) {
+				// if( a != b && !hl_same_type(a,b) ) goto
+				emit_cmp(ctx,a,b,OJEq);
+				int jeq = emit_jump(ctx,true);
+				ereg ret = emit_native_call(ctx,hl_same_type,args,2,&hlt_bool);
+				emit_test(ctx, emit_gen_ext(ctx,UNOP,ret,UNUSED,M_I32,ONot), op);
+				register_block_jump(ctx,offset,true);
+				patch_jump(ctx,jeq);
+			} else
+				jit_assert();
 		}
-		break;
+		return;
 	case HNULL:
 		{
 			if( op == OJEq ) {
