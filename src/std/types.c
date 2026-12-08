@@ -635,7 +635,7 @@ HL_PRIM venum *hl_enum_tag_box( hl_type *t, int tag ) {
 HL_PRIM int hl_enum_tag_unbox( hl_type *t, vdynamic *value ) {
 	if( value == NULL ) return 0;
 	if( t->kind != HENUMTAG || value->t->kind != HENUM || !hl_same_type(value->t,t->tenumtag->boxed_type) )
-		hl_error("Invalid enum tag cast");
+		hl_error_kind(HL_ERROR_INVALID_CAST, "Invalid enum tag cast");
 	int index = ((venum*)value)->index;
 	if( index < 0 || index >= t->tenumtag->ncases ) hl_error("Invalid enum tag index");
 	return index+1;

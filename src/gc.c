@@ -1430,7 +1430,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 	if( size == 0 )
 		return NULL;
 	if( size < 0 )
-		hl_error("Invalid allocation size");
+		hl_error_kind(HL_ERROR_INVALID_LENGTH, "Invalid allocation size");
 	gc_check_stack();
 	// Owned allocations take the same paths as unowned ones, in their owner's pages. An owner that is not
 	// registered yet (-1) registers under the lock below.
@@ -1480,7 +1480,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 		if( ptr == NULL ) {
 			if( allocated < 0 ) {
 				gc_global_lock(false);
-				hl_error("Required memory allocation too big");
+				hl_error_kind(HL_ERROR_INVALID_LENGTH, "Required memory allocation too big");
 			}
 			hl_fatal("TODO");
 		}

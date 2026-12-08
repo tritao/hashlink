@@ -37,7 +37,7 @@ static vbyte *hl_array_alloc_storage( hl_type *at, int capacity, void *owner ) {
 HL_PRIM varray *hl_alloc_array( hl_type *at, int size ) {
 	int capacity;
 	varray *a;
-	if( size < 0 ) hl_error("Invalid array size");
+	if( size < 0 ) hl_error_kind(HL_ERROR_INVALID_LENGTH, "Invalid array size");
 	// An array made at a size is often never grown (a copy, a map's result, a table sized up front): it gets that size, and
 	// growth adds the headroom (hl_array_reserve).
 	capacity = size < 4 ? 4 : size;
@@ -76,13 +76,13 @@ HL_PRIM void hl_array_reserve( varray *a, int capacity ) {
 
 HL_PRIM void hl_array_check( varray *a, int index ) {
 	if( index < 0 || index >= a->size )
-		hl_error("Array index out of bounds");
+		hl_error_kind(HL_ERROR_INDEX_OUT_OF_BOUNDS, "Array index out of bounds");
 }
 
 // Always raises. DEFINE_PRIM_NORETURN declares this callee property to the JIT,
 // including calls from external HDLLs; it does not depend on a call-site bounds test.
 HL_PRIM void hl_array_out_of_bounds( varray *a, int index ) {
-	hl_error("Array index out of bounds");
+	hl_error_kind(HL_ERROR_INDEX_OUT_OF_BOUNDS, "Array index out of bounds");
 }
 
 // Element `index` of a span (hl.h vspan), raising as an array read does when it is out of range. The x86-64 JIT reads
@@ -100,7 +100,7 @@ HL_PRIM float hl_span_get_f32( vspan *s, int index ) { span_check(s, index); ret
 HL_PRIM double hl_span_get_f64( vspan *s, int index ) { span_check(s, index); return ((double*)s->base)[index]; }
 
 HL_PRIM void hl_array_ensure( varray *a, int index ) {
-	if( index < 0 ) hl_error("Array index out of bounds");
+	if( index < 0 ) hl_error_kind(HL_ERROR_INDEX_OUT_OF_BOUNDS, "Array index out of bounds");
 	if( index < a->size ) return;
 	hl_array_reserve(a, index + 1);
 	a->size = index + 1;
@@ -139,7 +139,7 @@ HL_PRIM void *hl_alloc_carray( hl_type *at, int size ) {
 	if( at->kind != HOBJ && at->kind != HSTRUCT )
 		hl_error("Invalid array type");
 	if( size < 0 )
-		hl_error("Invalid array size");
+		hl_error_kind(HL_ERROR_INVALID_LENGTH, "Invalid array size");
 
 	hl_runtime_obj *rt = at->obj->rt;
 	if( rt == NULL || rt->methods == NULL ) rt = hl_get_obj_proto(at);
@@ -163,7 +163,7 @@ HL_PRIM void hl_carray_blit( void *dst, hl_type *at, int dpos, void *src, int sp
 	if( at->kind != HOBJ && at->kind != HSTRUCT )
 		hl_error("Invalid array type");
 	if( dpos < 0 || spos < 0 || len < 0 )
-		hl_error("Invalid array pos or length");
+		hl_error_kind(HL_ERROR_INVALID_LENGTH, "Invalid array pos or length");
 	hl_runtime_obj *rt = at->obj->rt;
 	if( rt == NULL || rt->methods == NULL ) rt = hl_get_obj_proto(at);
 	int size = rt->size;

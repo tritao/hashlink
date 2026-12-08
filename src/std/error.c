@@ -148,8 +148,20 @@ HL_PRIM void hl_throw( vdynamic *v ) {
 }
 
 HL_PRIM void hl_null_access() {
-	hl_error("Null access");
+	hl_error_kind(HL_ERROR_NULL_ACCESS, "Null access");
 	HL_UNREACHABLE;
+}
+
+static void (*error_thrower)( int kind, vdynamic *message ) = NULL;
+
+HL_PRIM void hl_set_error_thrower( void (*thrower)( int kind, vdynamic *message ) ) {
+	error_thrower = thrower;
+}
+
+HL_PRIM void hl_throw_error( int kind, vdynamic *message ) {
+	// The thrower throws the program's own error value; it returns only if it cannot make one.
+	if( error_thrower ) error_thrower(kind, message);
+	hl_throw(message);
 }
 
 HL_PRIM void hl_throw_buffer( hl_buffer *b ) {

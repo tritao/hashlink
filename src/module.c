@@ -785,7 +785,7 @@ hl_module *hl_module_alloc( hl_code *c ) {
 }
 
 static void null_function() {
-	hl_error("Null function ptr");
+	hl_error_kind(HL_ERROR_NULL_ACCESS, "Null function ptr");
 }
 
 static bool module_init_patch_entries( hl_module *m ) {
@@ -1503,7 +1503,7 @@ void hl_jit_null_field_access( int fhash ) {
 	vbyte *content = (vbyte*)hl_buffer_content(b,NULL);
 	vdynamic *d = hl_alloc_dynamic(&hlt_bytes);
 	d->v.ptr = content;
-	hl_throw(d);
+	hl_throw_error(HL_ERROR_NULL_ACCESS, d);
 }
 
 /*

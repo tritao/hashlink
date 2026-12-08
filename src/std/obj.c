@@ -799,7 +799,7 @@ vvirtual *hl_to_virtual( hl_type *vt, vdynamic *obj ) {
 		if( hl_safe_cast(obj->t, vt) ) return (vvirtual*)obj;
 		return hl_to_virtual(vt,hl_virtual_make_value((vvirtual*)obj));
 	default:
-		hl_error("Can't cast %s to %s", hl_type_str(obj->t), hl_type_str(vt));
+		hl_error_kind(HL_ERROR_INVALID_CAST, "Can't cast %s to %s", hl_type_str(obj->t), hl_type_str(vt));
 		break;
 	}
 	return v;
@@ -1301,7 +1301,7 @@ HL_PRIM vdynamic *hl_obj_get_field( vdynamic *obj, int hfield ) {
 
 HL_PRIM void hl_obj_set_field( vdynamic *obj, int hfield, vdynamic *v ) {
 	if( obj == NULL )
-		hl_error("Null access");
+		hl_error_kind(HL_ERROR_NULL_ACCESS, "Null access");
 	if( v == NULL ) {
 		hl_dyn_setp(obj,hfield,&hlt_dyn,NULL);
 		return;

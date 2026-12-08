@@ -27,7 +27,7 @@
 
 static HL_NO_RETURN( void invalid_cast( hl_type *from, hl_type *to ) );
 static void invalid_cast( hl_type *from, hl_type *to ) {
-	hl_error("Can't cast %s to %s",hl_type_str(from),hl_type_str(to));
+	hl_error_kind(HL_ERROR_INVALID_CAST, "Can't cast %s to %s",hl_type_str(from),hl_type_str(to));
 }
 
 

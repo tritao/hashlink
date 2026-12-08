@@ -788,13 +788,26 @@ HL_API int hl_hash_utf8( const char *str ); // no cache
 HL_API int hl_hash_gen( const uchar *name, bool cache_name );
 HL_API vbyte *hl_field_name( int hash );
 
-#define hl_error(msg, ...) hl_throw(hl_alloc_strbytes(USTR(msg), ## __VA_ARGS__))
+/* What a failed runtime check found, in the order of Haxeon's std.RuntimeErrorKind. */
+#define HL_ERROR_INDEX_OUT_OF_BOUNDS 0
+#define HL_ERROR_NULL_ACCESS 1
+#define HL_ERROR_INVALID_CAST 2
+#define HL_ERROR_INVALID_LENGTH 3
+#define HL_ERROR_INVALID_STATE 4
+
+/* An error naming what the check found; `hl_error` is one of the runtime's own state. */
+#define hl_error_kind(kind, msg, ...) hl_throw_error(kind, hl_alloc_strbytes(USTR(msg), ## __VA_ARGS__))
+#define hl_error(msg, ...) hl_error_kind(HL_ERROR_INVALID_STATE, msg, ## __VA_ARGS__)
 
 HL_API vdynamic *hl_alloc_strbytes( const uchar *msg, ... );
 HL_API void hl_assert( void );
 HL_API HL_NO_RETURN( void hl_throw( vdynamic *v ) );
 HL_API HL_NO_RETURN( void hl_rethrow( vdynamic *v ) );
 HL_API HL_NO_RETURN( void hl_null_access( void ) );
+/* Throws a runtime error of `kind` whose message is `message` (UCS-2 bytes): as the program's thrower makes it, or as the
+   bytes when none is installed. */
+HL_API HL_NO_RETURN( void hl_throw_error( int kind, vdynamic *message ) );
+HL_API void hl_set_error_thrower( void (*thrower)( int kind, vdynamic *message ) );
 HL_API void hl_dump_stack( void );
 HL_API void hl_print_uncaught_exception( vdynamic *exc );
 HL_API varray *hl_exception_stack( void );
