@@ -371,7 +371,7 @@ void hl_patch_free( hl_patch *patch ) {
 	for(i=0;i<patch->type_count;i++) {
 		hl_patch_type *type = patch->types + i;
 		if(type->tag==HFUN) free(type->data.fun.arguments);
-		else if(patch_type_is_object(type->tag)) { free(type->data.obj.fields); free(type->data.obj.protos); free(type->data.obj.bindings); }
+		else if(patch_type_is_object(type->tag)) { free(type->data.obj.fields); free(type->data.obj.protos); free(type->data.obj.bindings); free(type->data.obj.implements); }
 	}
 	free(patch->types);
 	for(i=0;i<patch->added_function_count;i++) free(patch->added_functions[i].name);
@@ -709,6 +709,8 @@ static bool validate_patch_object_type( hl_module *m, hl_patch *patch, int index
 		if( o->protos[j].name < 0 || o->protos[j].name >= string_count || (o->protos[j].pindex < -1 && !(type->tag == HOBJ && o->protos[j].pindex == HL_PROTO_TYPED_ENTRY)) ) { *error = "Invalid appended object method"; return false; }
 	for(int j=0;j<o->binding_count;j++)
 		if( o->bindings[j].field < 0 ) { *error = "Invalid appended object binding"; return false; }
+	for(int j=0;j<o->implement_count;j++)
+		if( o->implements[j] < 0 || patch_type_kind(m,patch,o->implements[j]) != HVIRTUAL ) { *error = "Invalid appended object interface"; return false; }
 	return true;
 }
 
@@ -739,7 +741,7 @@ static bool stage_patch_object_type( hl_module *m, hl_patch_type *src, hl_type *
 		virt->fields = fields;
 		dst->virt = virt;
 	} else {
-		hl_type_obj *obj = (hl_type_obj*)calloc(1,sizeof(hl_type_obj) + sizeof(hl_obj_field) * o->field_count + sizeof(hl_obj_proto) * o->proto_count + sizeof(int) * 2 * o->binding_count);
+		hl_type_obj *obj = (hl_type_obj*)calloc(1,sizeof(hl_type_obj) + sizeof(hl_obj_field) * o->field_count + sizeof(hl_obj_proto) * o->proto_count + sizeof(hl_type*) * o->implement_count + sizeof(int) * 2 * o->binding_count);
 		if( obj == NULL ) { *error = "Out of memory staging object type"; return false; }
 		*allocation = obj;
 		fields = (hl_obj_field*)(obj + 1);
@@ -751,7 +753,12 @@ static bool stage_patch_object_type( hl_module *m, hl_patch_type *src, hl_type *
 		dst->class_id = o->class_id;
 		obj->fields = fields;
 		obj->proto = (hl_obj_proto*)(fields + o->field_count);
-		obj->bindings = (int*)(obj->proto + o->proto_count);
+		// The pointers before the ints, so each is aligned.
+		obj->implements = (hl_type**)(obj->proto + o->proto_count);
+		obj->nimplements = o->implement_count;
+		for(int j=0;j<o->implement_count;j++)
+			obj->implements[j] = m->code->types + o->implements[j];
+		obj->bindings = (int*)(obj->implements + o->implement_count);
 		for(int j=0;j<o->proto_count;j++) {
 			hl_obj_proto *p = obj->proto + j;
 			p->name = strings[o->protos[j].name];

@@ -53,8 +53,9 @@
 #define LINK_VERSION 9
 #define LINK_FILE_DEBUG 1
 #define LINK_SECTION_CODE 1
-/* Version 2 gives each object and struct type its class id; version 1 sections (an older seed's) still link, without. */
-#define LINK_SECTION_CODE_VERSION 2
+/* Version 2 gives each object and struct type its class id, version 3 the interfaces it implements; version 1 sections (an older
+   seed's) still link, without either. */
+#define LINK_SECTION_CODE_VERSION 3
 #define LINK_SECTION_LZ4 1
 
 typedef enum { ROLE_STRUCTURAL = 0, ROLE_OWNED = 1, ROLE_SHARED = 2 } link_role;
@@ -82,7 +83,7 @@ typedef struct {
 	const unsigned char *data;
 	int size;
 	unsigned char *decoded;
-	/* The section's code version: 2 carries class ids. */
+	/* The section's code version: 2 carries class ids, 3 implemented interfaces. */
 	int version;
 	/* Where pass 2 and pass 3 go on reading. */
 	int types_pos;
@@ -667,6 +668,12 @@ static unsigned int structural_hash( link_ctx *L, hl_type *t ) {
 	return h;
 }
 
+static bool same_types( hl_type **a, hl_type **b, int n ) {
+	for(int i=0;i<n;i++)
+		if( a[i] != b[i] ) return false;
+	return true;
+}
+
 static bool same_fields( hl_obj_field *a, hl_obj_field *b, int n ) {
 	for(int i=0;i<n;i++)
 		if( a[i].name != b[i].name || a[i].t != b[i].t ) return false;
@@ -718,7 +725,8 @@ static bool same_definition( hl_type *a, hl_type *b ) {
 		{
 			hl_type_obj *x = a->obj, *y = b->obj;
 			if( a->class_id != b->class_id || x->name != y->name || x->super != y->super || x->global_value != y->global_value || x->nfields != y->nfields
-				|| x->nproto != y->nproto || x->nbindings != y->nbindings || !same_fields(x->fields, y->fields, x->nfields) )
+				|| x->nproto != y->nproto || x->nbindings != y->nbindings || !same_fields(x->fields, y->fields, x->nfields)
+				|| x->nimplements != y->nimplements || !same_types(x->implements, y->implements, x->nimplements) )
 				return false;
 			for(int i=0;i<x->nproto;i++)
 				if( x->proto[i].name != y->proto[i].name || x->proto[i].findex != y->proto[i].findex || x->proto[i].pindex != y->proto[i].pindex )
@@ -832,6 +840,7 @@ static void read_type( link_ctx *L, link_section *s, hl_type *t, hl_alloc *alloc
 			o->nfields = rd_count(L);
 			o->nproto = rd_count(L);
 			o->nbindings = rd_count(L);
+			o->nimplements = s->version >= 3 ? rd_count(L) : 0;
 			if( L->error ) return;
 			o->fields = (hl_obj_field*)hl_malloc(alloc, sizeof(hl_obj_field) * o->nfields);
 			o->proto = (hl_obj_proto*)hl_malloc(alloc, sizeof(hl_obj_proto) * o->nproto);
@@ -848,6 +857,8 @@ static void read_type( link_ctx *L, link_section *s, hl_type *t, hl_alloc *alloc
 				o->bindings[i<<1] = rd_uindex(L);
 				o->bindings[(i<<1)|1] = map_function(L, s, rd_uindex(L));
 			}
+			o->implements = (hl_type**)hl_malloc(alloc, sizeof(hl_type*) * o->nimplements);
+			for(int i=0;i<o->nimplements;i++) o->implements[i] = map_type(L, s);
 		}
 		break;
 	case HVIRTUAL:
@@ -929,7 +940,7 @@ static void skip_type( link_ctx *L, link_section *s ) {
 	case HOBJ:
 	case HSTRUCT:
 		{
-			int nfields, nproto, nbindings;
+			int nfields, nproto, nbindings, nimplements;
 			if( s->version >= 2 ) rd_index(L);
 			rd_index(L);
 			rd_index(L);
@@ -937,9 +948,11 @@ static void skip_type( link_ctx *L, link_section *s ) {
 			nfields = rd_count(L);
 			nproto = rd_count(L);
 			nbindings = rd_count(L);
+			nimplements = s->version >= 3 ? rd_count(L) : 0;
 			for(int i=0;i<nfields && !L->error;i++) { rd_index(L); rd_index(L); }
 			for(int i=0;i<nproto && !L->error;i++) { rd_index(L); rd_index(L); rd_index(L); }
 			for(int i=0;i<nbindings && !L->error;i++) { rd_index(L); rd_index(L); }
+			for(int i=0;i<nimplements && !L->error;i++) rd_index(L);
 		}
 		break;
 	case HVIRTUAL:
@@ -1055,6 +1068,9 @@ static void patch_type_of( link_ctx *L, int k, hl_type *t ) {
 			o->binding_count = obj->nbindings;
 			o->bindings = (hl_patch_type_binding*)malloc(sizeof(hl_patch_type_binding) * (o->binding_count + 1));
 			for(int i=0;i<obj->nbindings;i++) { o->bindings[i].field = obj->bindings[i<<1]; o->bindings[i].findex = obj->bindings[(i<<1)|1]; }
+			o->implement_count = obj->nimplements;
+			o->implements = (int*)malloc(sizeof(int) * (o->implement_count + 1));
+			for(int i=0;i<obj->nimplements;i++) o->implements[i] = type_ref(L, obj->implements[i]);
 		}
 		break;
 	default:

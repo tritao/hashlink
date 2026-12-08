@@ -220,6 +220,9 @@ typedef struct {
 	hl_patch_type_method *protos;
 	int binding_count;
 	hl_patch_type_binding *bindings;
+	/* The interfaces the type implements (`hl_type_obj.implements`), as type indices. */
+	int implement_count;
+	int *implements;
 } hl_patch_object_type;
 
 typedef struct {

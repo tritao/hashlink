@@ -439,6 +439,12 @@ typedef struct {
 	void **global_value;
 	hl_module_context *m;
 	hl_runtime_obj *rt;
+	/*
+		The interfaces the type itself declares, closed over their bases, as their virtual types (HLB 11, section code version
+		3): what a reflective type test of an interface reads, a base type's list for what it implements; none from older code.
+	*/
+	int nimplements;
+	hl_type **implements;
 } hl_type_obj;
 
 typedef struct {

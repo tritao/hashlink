@@ -187,6 +187,7 @@ static void hl_read_type( hl_reader *r, hl_type *t ) {
 			int nfields = UINDEX();
 			int nproto = UINDEX();
 			int nbindings = UINDEX();
+			int nimplements = r->code->version >= 11 ? UINDEX() : 0;
 			t->obj = (hl_type_obj*)hl_malloc(&r->code->alloc,sizeof(hl_type_obj));
 			t->obj->name = name;
 			if( class_id < -1 ) ERROR("Invalid class id");
@@ -201,6 +202,8 @@ static void hl_read_type( hl_reader *r, hl_type *t ) {
 			t->obj->bindings = (int*)hl_malloc(&r->code->alloc,sizeof(int)*nbindings*2);
 			t->obj->rt = NULL;
 			t->obj->m = NULL;
+			t->obj->nimplements = nimplements;
+			t->obj->implements = (hl_type**)hl_malloc(&r->code->alloc,sizeof(hl_type*)*nimplements);
 			for(i=0;i<nfields;i++) {
 				hl_obj_field *f = t->obj->fields + i;
 				f->name = hl_read_ustring(r);
@@ -218,6 +221,8 @@ static void hl_read_type( hl_reader *r, hl_type *t ) {
 				t->obj->bindings[i<<1] = UINDEX();
 				t->obj->bindings[(i<<1)|1] = UINDEX();
 			}
+			for(i=0;i<nimplements;i++)
+				t->obj->implements[i] = hl_get_type(r);
 		}
 		break;
 	case HVIRTUAL:
@@ -622,7 +627,7 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 	hl_alloc alloc;
 	int i;
 	int flags;
-	int max_version = 10;
+	int max_version = 11;
 	// HLB 9 holds per-module sections, which the linker joins into the same tables.
 	if( size >= 4 && data[0] == 'H' && data[1] == 'L' && data[2] == 'B' && data[3] == 9 )
 		return hl_code_link(data, size, error_msg);
@@ -634,7 +639,7 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 		EXIT("Invalid HL bytecode header");
 	r->code = c;
 	c->version = READ();
-	// 9 is the module of sections, linked above; 10 adds each object type's class id.
+	// 9 is the module of sections, linked above; 10 adds each object type's class id, 11 the interfaces it implements.
 	if( c->version <= 1 || c->version == 9 || c->version > max_version ) {
 		printf("Found version %d while HL %d.%d supports up to %d\n",c->version,HL_VERSION>>16,(HL_VERSION>>8)&0xFF,max_version);
 		EXIT("Unsupported bytecode version");
