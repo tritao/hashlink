@@ -566,6 +566,9 @@ static bool validate_traps( hl_patch_function *f, const char **error ) {
 	return ok;
 }
 
+static int patch_type_kind( hl_module *m, hl_patch *patch, int index );
+static int patch_class_field_total( hl_module *m, hl_patch *patch, int index );
+
 static bool validate_function( hl_module *m, hl_patch *patch, patch_layout *layout, hl_patch_function *f, const char **error ) {
 	hl_function *live=layout_function(layout,f->findex);
 	int type_count=patch->base_type_count+patch->type_count;
@@ -610,7 +613,7 @@ static bool validate_function( hl_module *m, hl_patch *patch, patch_layout *layo
 			break;
 		// The destination or object, the object or value, the reader or writer, the record type, its field, the name's global.
 		case OStructGet:case OStructSet:
-			if(op->operand_count!=6||!valid_reg(f,p[0])||!valid_reg(f,p[1])||!valid_function_target(m,layout,p[2])||p[3]<0||p[3]>=type_count||p[4]<0||p[5]<0||p[5]>=m->code->nglobals+patch->global_count){*error="Invalid structure field access";return false;}
+			if(op->operand_count!=6||!valid_reg(f,p[0])||!valid_reg(f,p[1])||!valid_function_target(m,layout,p[2])||p[3]<0||p[3]>=type_count||patch_type_kind(m,patch,p[3])!=HOBJ||p[4]<0||p[4]>=patch_class_field_total(m,patch,p[3])||p[5]<0||p[5]>=m->code->nglobals+patch->global_count){*error="Invalid structure field access";return false;}
 			break;
 		case OSetField:
 			if(!valid_reg(f,p[0])||p[1]<0||!valid_reg(f,p[2])){*error="Invalid field write";return false;}
@@ -687,6 +690,22 @@ static bool validate_function( hl_module *m, hl_patch *patch, patch_layout *layo
 /* The kind of type `index`: the module's, or one the patch appends, which is not staged yet. */
 static int patch_type_kind( hl_module *m, hl_patch *patch, int index ) {
 	return index < patch->base_type_count ? (int)m->code->types[index].kind : patch->types[index - patch->base_type_count].tag;
+}
+
+/* The number of fields class `index` has, its ancestors' included (an `OField` index counts them all); -1 for a bad chain. */
+static int patch_class_field_total( hl_module *m, hl_patch *patch, int index ) {
+	int total = 0, types = patch->base_type_count + patch->type_count;
+	for(int depth=0;depth<types && index>=0;depth++) {
+		if( index >= types ) return -1;
+		if( index < patch->base_type_count ) {
+			for(hl_type *t=m->code->types+index;t;t=t->obj->super) total += t->obj->nfields;
+			return total;
+		}
+		hl_patch_object_type *o = &patch->types[index - patch->base_type_count].data.obj;
+		total += o->field_count;
+		index = o->super;
+	}
+	return index < 0 ? total : -1;
 }
 
 /* Checks an appended object, struct or virtual type against the tables; its methods are checked with the layout. */

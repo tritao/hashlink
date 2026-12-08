@@ -2470,8 +2470,12 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 		// or writer p3, which handles null and any other object. Get: p1 dst, p2 object; set: p1 object, p2 value.
 		{
 			hl_type *record = m->code->types + o->extra[0];
+			// The test reads the object's type at offset 0, which a class has and a struct does not.
+			if( record->kind != HOBJ ) jit_error("OStructGet/OStructSet on a type that is not a class");
+			hl_obj_field *field = hl_obj_field_fetch(record, o->extra[1]);
+			if( field == NULL ) jit_error("OStructGet/OStructSet field out of range");
 			hl_runtime_obj *rt = hl_get_obj_rt(record);
-			hl_type *ft = hl_obj_field_fetch(record, o->extra[1])->t;
+			hl_type *ft = field->t;
 			int field_pos = rt->fields_indexes[o->extra[1]];
 			bool set = o->op == OStructSet;
 			ereg obj = LOAD(set ? dst : ra);
