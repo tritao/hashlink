@@ -46,6 +46,7 @@ HL_API double hl_sys_time( void );
 #	include <android/log.h>
 #	include <errno.h>
 #	include <pthread.h>
+#	include <stdint.h>
 #	include <unistd.h>
 #endif
 
@@ -2901,6 +2902,7 @@ typedef struct {
 	size_t aligned_size;
 	size_t req_size;
 	bool writable;
+	int write_depth;
 } hl_android_jit_block;
 
 static pthread_once_t hl_android_jit_mutex_once = PTHREAD_ONCE_INIT;
@@ -2961,6 +2963,7 @@ static void *hl_android_alloc_jit_memory( int size ) {
 	hl_android_jit_blocks[hl_android_jit_count].aligned_size = aligned;
 	hl_android_jit_blocks[hl_android_jit_count].req_size = (size_t)size;
 	hl_android_jit_blocks[hl_android_jit_count].writable = true;
+	hl_android_jit_blocks[hl_android_jit_count].write_depth = 0;
 	hl_android_jit_count++;
 	hl_android_jit_unlock();
 	return p;
@@ -2979,6 +2982,66 @@ static void hl_android_free_jit_memory( void *c, int size ) {
 	}
 	hl_android_jit_unlock();
 	if( unmap_size > 0 ) munmap(c, unmap_size);
+}
+
+static bool hl_android_jit_block_overlaps( const hl_android_jit_block *b, const void *code, int size ) {
+	if( !code || size <= 0 ) return false;
+	uintptr_t b_start = (uintptr_t)b->ptr;
+	uintptr_t b_end = b_start + b->aligned_size;
+	uintptr_t r_start = (uintptr_t)code;
+	uintptr_t r_end = r_start + (size_t)size;
+	if( r_end < r_start ) return false;
+	return r_start < b_end && r_end > b_start;
+}
+
+static void hl_android_jit_write_begin_range( void *code, int size ) {
+	hl_android_jit_lock();
+	for(int i = 0; i < hl_android_jit_count; i++) {
+		hl_android_jit_block *b = &hl_android_jit_blocks[i];
+		if( !hl_android_jit_block_overlaps(b, code, size) )
+			continue;
+		if( !b->writable ) {
+			if( mprotect(b->ptr, b->aligned_size, PROT_READ|PROT_WRITE) == 0 ) {
+				b->writable = true;
+			} else {
+				__android_log_print(ANDROID_LOG_ERROR, "HL_JIT",
+					"mprotect(PROT_READ|PROT_WRITE) failed for %p (%zu bytes): errno=%d",
+					b->ptr, b->aligned_size, errno);
+			}
+		}
+		b->write_depth++;
+	}
+}
+
+static void hl_android_jit_write_end_range( void *code, int size ) {
+	bool still_writing = (hl_android_jit_write_depth > 0);
+	for(int i = 0; i < hl_android_jit_count; i++) {
+		hl_android_jit_block *b = &hl_android_jit_blocks[i];
+		if( !hl_android_jit_block_overlaps(b, code, size) )
+			continue;
+		if( b->write_depth > 0 )
+			b->write_depth--;
+		if( b->write_depth == 0 && hl_android_jit_write_depth == 0 ) {
+			if( b->writable ) {
+				if( mprotect(b->ptr, b->aligned_size, PROT_READ|PROT_EXEC) == 0 ) {
+					b->writable = false;
+				} else {
+					__android_log_print(ANDROID_LOG_ERROR, "HL_JIT",
+						"mprotect(PROT_READ|PROT_EXEC) failed for %p (%zu bytes): errno=%d",
+						b->ptr, b->aligned_size, errno);
+				}
+			}
+		} else {
+			still_writing = true;
+		}
+	}
+#	if defined(__aarch64__) || defined(__arm__)
+	if( !still_writing && code && size > 0 )
+		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
+#	else
+	(void)still_writing; (void)code; (void)size;
+#	endif
+	hl_android_jit_unlock();
 }
 
 static void hl_android_jit_write_begin( void ) {
@@ -3007,7 +3070,7 @@ static void hl_android_jit_write_end( void *code, int size ) {
 	if( hl_android_jit_write_depth == 0 ) {
 		for(int i = 0; i < hl_android_jit_count; i++) {
 			hl_android_jit_block *b = &hl_android_jit_blocks[i];
-			if( b->writable ) {
+			if( b->write_depth == 0 && b->writable ) {
 				if( mprotect(b->ptr, b->aligned_size, PROT_READ|PROT_EXEC) == 0 ) {
 					b->writable = false;
 				} else {
@@ -3100,12 +3163,41 @@ HL_PRIM void hl_jit_thread_init( void ) {
 HL_PRIM void hl_jit_write_end( void *code, int size ) {
 #if defined(__APPLE__) && defined(__aarch64__)
 	pthread_jit_write_protect_np(1); // back to executable
-	sys_icache_invalidate(code, (size_t)size);
+	if( code && size > 0 )
+		sys_icache_invalidate(code, (size_t)size);
 #elif defined(HL_ANDROID)
 	hl_android_jit_write_end(code, size);
 #elif defined(__aarch64__) || defined(__arm__)
 	// Linux ARM(64): i-cache must be flushed after emitting instructions.
-	__builtin___clear_cache((char*)code, (char*)code + size);
+	if( code && size > 0 )
+		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
+#else
+	(void)code; (void)size;
+#endif
+}
+
+HL_PRIM void hl_jit_write_begin_range( void *code, int size ) {
+#if defined(__APPLE__) && defined(__aarch64__)
+	(void)code; (void)size;
+	pthread_jit_write_protect_np(0); // pages become writable for this thread
+#elif defined(HL_ANDROID)
+	hl_android_jit_write_begin_range(code, size);
+#else
+	(void)code; (void)size;
+#endif
+}
+
+HL_PRIM void hl_jit_write_end_range( void *code, int size ) {
+#if defined(__APPLE__) && defined(__aarch64__)
+	pthread_jit_write_protect_np(1); // back to executable
+	if( code && size > 0 )
+		sys_icache_invalidate(code, (size_t)size);
+#elif defined(HL_ANDROID)
+	hl_android_jit_write_end_range(code, size);
+#elif defined(__aarch64__) || defined(__arm__)
+	// Linux ARM(64): i-cache must be flushed after emitting instructions.
+	if( code && size > 0 )
+		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
 #else
 	(void)code; (void)size;
 #endif

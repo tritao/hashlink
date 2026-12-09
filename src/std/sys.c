@@ -85,6 +85,9 @@ typedef struct stat pstat;
 #ifdef HL_ANDROID
 #	include <android/log.h>
 #	include <pthread.h>
+#	ifndef HL_ANDROID_LOG_TAG
+#		define HL_ANDROID_LOG_TAG "HashLink"
+#	endif
 #endif
 
 #ifndef CLK_TCK
@@ -174,14 +177,14 @@ HL_PRIM int hl_sys_set_flags( int flags ) {
 
 #ifdef HL_ANDROID
 static pthread_mutex_t android_log_mutex = PTHREAD_MUTEX_INITIALIZER;
-static char android_log_buf[4096];
+static char android_log_buf[3840];
 static size_t android_log_len = 0;
 
 static void android_log_flush_locked(void) {
 	if( android_log_len == 0 ) return;
 	if( android_log_buf[android_log_len - 1] == '\r' ) android_log_len--;
 	android_log_buf[android_log_len] = '\0';
-	__android_log_print(ANDROID_LOG_INFO, "ExosuitHaxe", "%s", android_log_buf);
+	__android_log_print(ANDROID_LOG_INFO, HL_ANDROID_LOG_TAG, "%s", android_log_buf);
 	android_log_len = 0;
 }
 

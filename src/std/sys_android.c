@@ -47,11 +47,14 @@
 #define LOGI(...) do {} while (0)
 #define LOGE(...) do {} while (0)
 
+#ifndef HL_ANDROID_NO_JNI_ONLOAD
 /* Forward declaration for JNI thread management */
 static void hl_android_jni_thread_destructor(void*);
 
 /* pthread key for proper JVM thread handling */
 static pthread_key_t hl_java_thread_key;
+static bool hl_java_thread_key_created = false;
+#endif
 
 /* Java VM reference */
 static JavaVM* hl_java_vm;
@@ -69,18 +72,29 @@ static char *hl_android_internal_files_path = NULL;
 /* Function to retrieve JNI environment, and dealing with threading */
 static JNIEnv* hl_android_jni_get_env(void)
 {
-	/* Always try to attach if calling from a non-attached thread */
-	JNIEnv *env;
+	JNIEnv *env = NULL;
+	jint status;
 	if (!hl_java_vm) {
 		LOGE("JavaVM not initialized");
 		return 0;
 	}
-	if((*hl_java_vm)->AttachCurrentThread(hl_java_vm, &env, NULL) < 0) {
+	status = (*hl_java_vm)->GetEnv(hl_java_vm, (void**)&env, JNI_VERSION_1_4);
+	if (status == JNI_OK) {
+		return env;
+	}
+	if (status != JNI_EDETACHED) {
+		LOGE("failed to get JNIEnv (status=%d)", (int)status);
+		return 0;
+	}
+	if ((*hl_java_vm)->AttachCurrentThread(hl_java_vm, &env, NULL) != JNI_OK || !env) {
 		LOGE("failed to attach current thread");
 		return 0;
 	}
-	pthread_setspecific(hl_java_thread_key, (void*) env);
-
+#ifndef HL_ANDROID_NO_JNI_ONLOAD
+	if (hl_java_thread_key_created) {
+		pthread_setspecific(hl_java_thread_key, (void*)env);
+	}
+#endif
 	return env;
 }
 
@@ -101,6 +115,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved)
 	/* Create pthread "destructor" pthread key to detach properly all threads */
 	if (pthread_key_create(&hl_java_thread_key, hl_android_jni_thread_destructor) != 0) {
 		__android_log_print(ANDROID_LOG_ERROR, HL_JNI_LOG_TAG, "Error initializing pthread key");
+	} else {
+		hl_java_thread_key_created = true;
 	}
 
 	/* Try to retrieve local reference to our Activity class; custom hosts may not define HL_ANDROID_ACTIVITY. */
@@ -135,15 +151,17 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved)
 }
 #endif
 
+#ifndef HL_ANDROID_NO_JNI_ONLOAD
 static void hl_android_jni_thread_destructor(void* value)
 {
 	/* The thread is being destroyed, detach it from the Java VM and set the hl_java_thread_key value to NULL as required */
 	JNIEnv *env = (JNIEnv*) value;
-	if (env != NULL) {
+	if (env != NULL && hl_java_vm != NULL) {
 		(*hl_java_vm)->DetachCurrentThread(hl_java_vm);
 		pthread_setspecific(hl_java_thread_key, NULL);
 	}
 }
+#endif
 
 static int hl_sys_android_get_external_storage_state(void)
 {

@@ -32,6 +32,9 @@
 
 #ifdef HL_ANDROID
 #include <android/log.h>
+#ifndef HL_ANDROID_LOG_TAG
+#	define HL_ANDROID_LOG_TAG "HashLink"
+#endif
 #endif
 
 #ifdef HL_WIN_DESKTOP
@@ -61,7 +64,7 @@ HL_PRIM void *hl_fatal_error( const char *msg, const char *file, int line ) {
 	printf("%s(%d) : FATAL ERROR : %s\n",file,line,msg);
 	fflush(stdout);
 #	ifdef HL_ANDROID
-	__android_log_print(ANDROID_LOG_FATAL, "ExosuitHaxe", "%s(%d) : FATAL ERROR : %s", file ? file : "?", line, msg ? msg : "");
+	__android_log_print(ANDROID_LOG_FATAL, HL_ANDROID_LOG_TAG, "%s(%d) : FATAL ERROR : %s", file ? file : "?", line, msg ? msg : "");
 #	endif
 	hl_blocking(false);
 	hl_debug_break();
@@ -194,7 +197,7 @@ HL_PRIM void hl_dump_stack() {
 			str = sym;
 		}
 #	ifdef HL_ANDROID
-		__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "%s", hl_to_utf8(str));
+		__android_log_print(ANDROID_LOG_ERROR, HL_ANDROID_LOG_TAG, "%s", hl_to_utf8(str));
 #	else
 		uprintf(USTR("%s\n"),str);
 #	endif
@@ -205,7 +208,7 @@ HL_PRIM void hl_dump_stack() {
 static void print_exception_line( const char *prefix, const uchar *value ) {
 	const char *utf8 = value ? hl_to_utf8(value) : "<null>";
 #ifdef HL_ANDROID
-	__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "%s%s", prefix ? prefix : "", utf8 ? utf8 : "<null>");
+	__android_log_print(ANDROID_LOG_ERROR, HL_ANDROID_LOG_TAG, "%s%s", prefix ? prefix : "", utf8 ? utf8 : "<null>");
 #else
 	fputs(prefix,stderr);
 	fputs(utf8,stderr);
@@ -222,7 +225,7 @@ static void print_exception_frame( const uchar *value ) {
 	size_t name_length, location_length;
 	if( location == NULL ) {
 #ifdef HL_ANDROID
-		__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "  at %s", frame);
+		__android_log_print(ANDROID_LOG_ERROR, HL_ANDROID_LOG_TAG, "  at %s", frame);
 #else
 		fprintf(stderr,"  at %s\n",frame);
 #endif
@@ -244,10 +247,10 @@ static void print_exception_frame( const uchar *value ) {
 	if( location_length > 0 && location[0] == '?' ) {
 		location++;
 		location_length--;
-		__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "  at %.*s (<generated>%.*s)",
+		__android_log_print(ANDROID_LOG_ERROR, HL_ANDROID_LOG_TAG, "  at %.*s (<generated>%.*s)",
 			(int)name_length, name, (int)location_length, location);
 	} else {
-		__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "  at %.*s (%.*s)",
+		__android_log_print(ANDROID_LOG_ERROR, HL_ANDROID_LOG_TAG, "  at %.*s (%.*s)",
 			(int)name_length, name, (int)location_length, location);
 	}
 #else

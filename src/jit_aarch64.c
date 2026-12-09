@@ -2241,8 +2241,8 @@ void hl_jit_patch_method( void *old_fun, void **new_fun_table ) {
 		0xF9400210u, /* LDR X16, [X16] */
 		0xD61F0200u, /* BR X16 */
 	};
-	hl_jit_write_begin();
+	hl_jit_write_begin_range(code,20);
 	memcpy(code,ins,sizeof(ins));
 	memcpy(code + sizeof(ins),&new_fun_table,sizeof(new_fun_table));
-	hl_jit_write_end(code,20);
+	hl_jit_write_end_range(code,20);
 }

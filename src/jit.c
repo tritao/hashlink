@@ -476,7 +476,7 @@ static void *hl_jit_code_finalize( jit_ctx *ctx, hl_module *m, int *codesize, hl
 	if( size & mask ) size += page - (size & mask);
 	unsigned char *code = (unsigned char*)hl_alloc_executable_memory(size);
 	if( code == NULL ) return NULL;
-	hl_jit_write_begin();
+	hl_jit_write_begin_range(code,size);
 	memcpy(code,ctx->output,ctx->out_pos);
 	if( size > ctx->out_pos )
 		memset(code + ctx->out_pos, 0, size - ctx->out_pos);
@@ -485,22 +485,22 @@ static void *hl_jit_code_finalize( jit_ctx *ctx, hl_module *m, int *codesize, hl
 	ctx->final_code = code;
 	if( !hl_emit_final(ctx) ) {
 		// Out of memory listing the code's static closures: no code rather than code the patch guard cannot see.
-		hl_jit_write_end(code,size);
+		hl_jit_write_end_range(code,size);
 		hl_free_executable_memory(code,size);
 		ctx->final_code = NULL;
 		return NULL;
 	}
-		hl_codegen_final(ctx);
-	hl_jit_write_end(code,size);
+	hl_codegen_final(ctx);
+	hl_jit_write_end_range(code,size);
 	if( publish_wrappers ) {
 		if( jit_support_code == NULL ) {
 			jit_support_code_size = (ctx->special_code_size + mask) & ~mask;
 			jit_support_code = hl_alloc_executable_memory(jit_support_code_size);
 			if( jit_support_code == NULL ) return NULL;
-			hl_jit_write_begin();
+			hl_jit_write_begin_range(jit_support_code,jit_support_code_size);
 			memcpy(jit_support_code,ctx->final_code,ctx->special_code_size);
 			jit_support_funs = ctx->code_funs;
-			hl_jit_write_end(jit_support_code,jit_support_code_size);
+			hl_jit_write_end_range(jit_support_code,jit_support_code_size);
 #			ifdef WIN64_UNWIND_TABLES
 			// The copied stubs keep their offsets, and the shared unwind info at offset 0 comes with them.
 			int stubs = 0;
@@ -548,9 +548,9 @@ bool hl_jit_patch_entry_jump( void *entry, void *stub ) {
 	// The entry's NOP, or the B an earlier patch wrote; the longer hl_jit_patch_method sequence is not rewritten here.
 	if( *code != 0xD503201Fu && (*code & 0xFC000000u) != 0x14000000u ) return false;
 	/* One aligned store replaces one instruction: a thread runs either the NOP (then the old body) or the B. */
-	hl_jit_write_begin();
+	hl_jit_write_begin_range(code,4);
 	__atomic_store_n(code,0x14000000u | ((uint32_t)(delta >> 2) & 0x03FFFFFFu),__ATOMIC_SEQ_CST);
-	hl_jit_write_end(code,4);
+	hl_jit_write_end_range(code,4);
 	return true;
 }
 #elif defined(HL_JIT_DIRECT_PATCHABLE_CALLS)
@@ -564,13 +564,13 @@ bool hl_jit_patch_entry_jump( void *entry, void *stub ) {
 	/* jmp rel32 then three int3: a thread is either before the store (executing the nop) or after it (the jmp), and
 	   the bytes after the jmp are never reached. */
 	word = 0xE9ull | ((unsigned long long)(unsigned int)(int)delta << 8) | 0xCCCCCC0000000000ull;
-	hl_jit_write_begin();
+	hl_jit_write_begin_range(code,8);
 #	ifdef _MSC_VER
 	_InterlockedExchange64((volatile __int64*)code,(__int64)word);
 #	else
 	__atomic_store_n((unsigned long long*)code,word,__ATOMIC_SEQ_CST);
 #	endif
-	hl_jit_write_end(code,8);
+	hl_jit_write_end_range(code,8);
 	return true;
 }
 #endif
@@ -579,11 +579,16 @@ bool hl_jit_patch_entry_jump( void *entry, void *stub ) {
 void hl_jit_patch_method( void*fun, void**newt ) {
 	unsigned char *code = (unsigned char*)fun;
 	unsigned long long target = (unsigned long long)(int_val)newt;
+#	ifdef HL_64
+	int patch_size = 12;
+#	else
+	int patch_size = 7;
+#	endif
 	/* Keep pointers already stored in object prototypes and closures valid by
 	   turning the superseded entry into an indirect jump through its stable
 	   function slot. JIT function entries are padded sufficiently for this
 	   twelve-byte x86-64 sequence. */
-	hl_jit_write_begin();
+	hl_jit_write_begin_range(fun, patch_size);
 #	ifdef HL_64
 	*code++ = 0x48;
 	*code++ = 0xB8;
@@ -604,6 +609,6 @@ void hl_jit_patch_method( void*fun, void**newt ) {
 #	endif
 	*code++ = 0xFF;
 	*code++ = 0x20;
-	hl_jit_write_end(fun, (int)(code - (unsigned char*)fun));
+	hl_jit_write_end_range(fun, (int)(code - (unsigned char*)fun));
 }
 #endif
