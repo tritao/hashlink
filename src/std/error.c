@@ -30,6 +30,10 @@
 #include <posix/posix.h>
 #endif
 
+#ifdef HL_ANDROID
+#include <android/log.h>
+#endif
+
 #ifdef HL_WIN_DESKTOP
 // A dialog is the only way to report a fatal error that nobody would otherwise see: a GUI launch with no standard
 // output, or a console this process alone owns, which closes when it exits. Output to a pipe, a file or a shared
@@ -56,6 +60,9 @@ HL_PRIM void *hl_fatal_error( const char *msg, const char *file, int line ) {
 #	endif
 	printf("%s(%d) : FATAL ERROR : %s\n",file,line,msg);
 	fflush(stdout);
+#	ifdef HL_ANDROID
+	__android_log_print(ANDROID_LOG_FATAL, "ExosuitHaxe", "%s(%d) : FATAL ERROR : %s", file ? file : "?", line, msg ? msg : "");
+#	endif
 	hl_blocking(false);
 	hl_debug_break();
 	exit(1);
@@ -186,15 +193,24 @@ HL_PRIM void hl_dump_stack() {
 			usprintf(sym,512,USTR("@0x%X"),iaddr);
 			str = sym;
 		}
+#	ifdef HL_ANDROID
+		__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "%s", hl_to_utf8(str));
+#	else
 		uprintf(USTR("%s\n"),str);
+#	endif
 	}
 	fflush(stdout);
 }
 
 static void print_exception_line( const char *prefix, const uchar *value ) {
+	const char *utf8 = value ? hl_to_utf8(value) : "<null>";
+#ifdef HL_ANDROID
+	__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "%s%s", prefix ? prefix : "", utf8 ? utf8 : "<null>");
+#else
 	fputs(prefix,stderr);
-	fputs(hl_to_utf8(value),stderr);
+	fputs(utf8,stderr);
 	fputc('\n',stderr);
+#endif
 }
 
 static bool frame_name_equals( const char *name, size_t length, const char *expected ) {
@@ -202,10 +218,14 @@ static bool frame_name_equals( const char *name, size_t length, const char *expe
 }
 
 static void print_exception_frame( const uchar *value ) {
-	const char *frame = hl_to_utf8(value), *name = frame, *location = strrchr(frame,'(');
+	const char *frame = value ? hl_to_utf8(value) : "<unknown>", *name = frame, *location = strrchr(frame,'(');
 	size_t name_length, location_length;
 	if( location == NULL ) {
+#ifdef HL_ANDROID
+		__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "  at %s", frame);
+#else
 		fprintf(stderr,"  at %s\n",frame);
+#endif
 		return;
 	}
 	name_length = (size_t)(location - name);
@@ -220,6 +240,17 @@ static void print_exception_frame( const uchar *value ) {
 	location++;
 	location_length = strlen(location);
 	if( location_length > 0 && location[location_length - 1] == ')' ) location_length--;
+#ifdef HL_ANDROID
+	if( location_length > 0 && location[0] == '?' ) {
+		location++;
+		location_length--;
+		__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "  at %.*s (<generated>%.*s)",
+			(int)name_length, name, (int)location_length, location);
+	} else {
+		__android_log_print(ANDROID_LOG_ERROR, "ExosuitHaxe", "  at %.*s (%.*s)",
+			(int)name_length, name, (int)location_length, location);
+	}
+#else
 	fputs("  at ",stderr);
 	fwrite(name,1,name_length,stderr);
 	fputs(" (",stderr);
@@ -230,6 +261,7 @@ static void print_exception_frame( const uchar *value ) {
 	}
 	fwrite(location,1,location_length,stderr);
 	fputs(")\n",stderr);
+#endif
 }
 
 static bool maybe_print_custom_stack( vdynamic *exc ) {

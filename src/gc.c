@@ -42,6 +42,11 @@ HL_API double hl_sys_time( void );
 #if defined(__APPLE__) && defined(__aarch64__)
 #	include <pthread.h>
 #	include <libkern/OSCacheControl.h>
+#elif defined(HL_ANDROID)
+#	include <android/log.h>
+#	include <errno.h>
+#	include <pthread.h>
+#	include <unistd.h>
 #endif
 
 #if defined(HL_EMSCRIPTEN)
@@ -2890,6 +2895,140 @@ void hl_free( hl_alloc *a ) {
 		a->cur = NULL;
 }
 
+#ifdef HL_ANDROID
+typedef struct {
+	void *ptr;
+	size_t aligned_size;
+	size_t req_size;
+	bool writable;
+} hl_android_jit_block;
+
+static pthread_once_t hl_android_jit_mutex_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t hl_android_jit_mutex;
+static hl_android_jit_block *hl_android_jit_blocks = NULL;
+static int hl_android_jit_count = 0;
+static int hl_android_jit_cap = 0;
+static int hl_android_jit_write_depth = 0;
+
+static void hl_android_jit_mutex_init( void ) {
+	pthread_mutexattr_t attr;
+	pthread_mutexattr_init(&attr);
+	pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&hl_android_jit_mutex, &attr);
+	pthread_mutexattr_destroy(&attr);
+}
+
+static void hl_android_jit_lock( void ) {
+	pthread_once(&hl_android_jit_mutex_once, hl_android_jit_mutex_init);
+	pthread_mutex_lock(&hl_android_jit_mutex);
+}
+
+static void hl_android_jit_unlock( void ) {
+	pthread_mutex_unlock(&hl_android_jit_mutex);
+}
+
+static size_t hl_android_page_size( void ) {
+	static size_t cached = 0;
+	if( cached == 0 ) {
+		long ps = sysconf(_SC_PAGESIZE);
+		cached = (ps > 0) ? (size_t)ps : 4096;
+	}
+	return cached;
+}
+
+static size_t hl_android_align_page( size_t size ) {
+	size_t page = hl_android_page_size();
+	return (size + page - 1) & ~(page - 1);
+}
+
+static void *hl_android_alloc_jit_memory( int size ) {
+	size_t aligned = hl_android_align_page((size_t)size);
+	void *p = mmap(NULL, aligned, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+	if( p == MAP_FAILED ) return NULL;
+	hl_android_jit_lock();
+	if( hl_android_jit_count == hl_android_jit_cap ) {
+		int ncap = hl_android_jit_cap ? hl_android_jit_cap * 2 : 8;
+		hl_android_jit_block *nb = (hl_android_jit_block*)realloc(hl_android_jit_blocks, sizeof(hl_android_jit_block) * (size_t)ncap);
+		if( !nb ) {
+			hl_android_jit_unlock();
+			munmap(p, aligned);
+			return NULL;
+		}
+		hl_android_jit_blocks = nb;
+		hl_android_jit_cap = ncap;
+	}
+	hl_android_jit_blocks[hl_android_jit_count].ptr = p;
+	hl_android_jit_blocks[hl_android_jit_count].aligned_size = aligned;
+	hl_android_jit_blocks[hl_android_jit_count].req_size = (size_t)size;
+	hl_android_jit_blocks[hl_android_jit_count].writable = true;
+	hl_android_jit_count++;
+	hl_android_jit_unlock();
+	return p;
+}
+
+static void hl_android_free_jit_memory( void *c, int size ) {
+	if( !c ) return;
+	size_t unmap_size = size > 0 ? hl_android_align_page((size_t)size) : 0;
+	hl_android_jit_lock();
+	for(int i = 0; i < hl_android_jit_count; i++) {
+		if( hl_android_jit_blocks[i].ptr == c ) {
+			unmap_size = hl_android_jit_blocks[i].aligned_size;
+			hl_android_jit_blocks[i] = hl_android_jit_blocks[--hl_android_jit_count];
+			break;
+		}
+	}
+	hl_android_jit_unlock();
+	if( unmap_size > 0 ) munmap(c, unmap_size);
+}
+
+static void hl_android_jit_write_begin( void ) {
+	hl_android_jit_lock();
+	if( hl_android_jit_write_depth == 0 ) {
+		for(int i = 0; i < hl_android_jit_count; i++) {
+			hl_android_jit_block *b = &hl_android_jit_blocks[i];
+			if( !b->writable ) {
+				if( mprotect(b->ptr, b->aligned_size, PROT_READ|PROT_WRITE) == 0 ) {
+					b->writable = true;
+				} else {
+					__android_log_print(ANDROID_LOG_ERROR, "HL_JIT",
+						"mprotect(PROT_READ|PROT_WRITE) failed for %p (%zu bytes): errno=%d",
+						b->ptr, b->aligned_size, errno);
+				}
+			}
+		}
+	}
+	hl_android_jit_write_depth++;
+}
+
+static void hl_android_jit_write_end( void *code, int size ) {
+	bool flush = false;
+	if( hl_android_jit_write_depth > 0 )
+		hl_android_jit_write_depth--;
+	if( hl_android_jit_write_depth == 0 ) {
+		for(int i = 0; i < hl_android_jit_count; i++) {
+			hl_android_jit_block *b = &hl_android_jit_blocks[i];
+			if( b->writable ) {
+				if( mprotect(b->ptr, b->aligned_size, PROT_READ|PROT_EXEC) == 0 ) {
+					b->writable = false;
+				} else {
+					__android_log_print(ANDROID_LOG_ERROR, "HL_JIT",
+						"mprotect(PROT_READ|PROT_EXEC) failed for %p (%zu bytes): errno=%d",
+						b->ptr, b->aligned_size, errno);
+				}
+			}
+		}
+		flush = true;
+	}
+#	if defined(__aarch64__) || defined(__arm__)
+	if( flush && code && size > 0 )
+		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
+#	else
+	(void)flush; (void)code; (void)size;
+#	endif
+	hl_android_jit_unlock();
+}
+#endif
+
 HL_PRIM void *hl_alloc_executable_memory( int size ) {
 #ifdef __APPLE__
 #  	ifndef MAP_ANONYMOUS
@@ -2921,6 +3060,10 @@ retry_jit_alloc:
 	void *p = mmap(NULL,size,PROT_READ|PROT_WRITE|PROT_EXEC,
 		MAP_PRIVATE|MAP_ANONYMOUS|MAP_JIT,-1,0);
 	return p == MAP_FAILED ? NULL : p;
+#elif defined(HL_ANDROID)
+	// Android W^X: allocate RW only, never RWX; hl_jit_write_end flips to RX.
+	if( size <= 0 ) return NULL;
+	return hl_android_alloc_jit_memory(size);
 #else
 	void *p;
 	p = mmap(NULL,size,PROT_READ|PROT_WRITE|PROT_EXEC,(MAP_PRIVATE|MAP_ANONYMOUS),-1,0);
@@ -2931,6 +3074,8 @@ retry_jit_alloc:
 HL_PRIM void hl_free_executable_memory( void *c, int size ) {
 #if defined(HL_WIN)
 	VirtualFree(c,0,MEM_RELEASE);
+#elif defined(HL_ANDROID)
+	hl_android_free_jit_memory(c, size);
 #elif !defined(HL_CONSOLE)
 	munmap(c, size);
 #endif
@@ -2939,6 +3084,8 @@ HL_PRIM void hl_free_executable_memory( void *c, int size ) {
 HL_PRIM void hl_jit_write_begin( void ) {
 #if defined(__APPLE__) && defined(__aarch64__)
 	pthread_jit_write_protect_np(0); // pages become writable for this thread
+#elif defined(HL_ANDROID)
+	hl_android_jit_write_begin();
 #endif
 }
 
@@ -2954,8 +3101,10 @@ HL_PRIM void hl_jit_write_end( void *code, int size ) {
 #if defined(__APPLE__) && defined(__aarch64__)
 	pthread_jit_write_protect_np(1); // back to executable
 	sys_icache_invalidate(code, (size_t)size);
+#elif defined(HL_ANDROID)
+	hl_android_jit_write_end(code, size);
 #elif defined(__aarch64__) || defined(__arm__)
-	// Linux/Android ARM(64): no W^X enforcement, but i-cache must still be flushed.
+	// Linux ARM(64): i-cache must be flushed after emitting instructions.
 	__builtin___clear_cache((char*)code, (char*)code + size);
 #else
 	(void)code; (void)size;

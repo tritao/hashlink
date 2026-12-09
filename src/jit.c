@@ -21,6 +21,22 @@
  */
 #include <jit.h>
 #include "data_struct.h"
+#if !defined(HL_WIN) && !defined(HL_CONSOLE)
+#include <unistd.h>
+#endif
+
+static int hl_jit_os_page_size( void ) {
+#if defined(HL_WIN) || defined(HL_CONSOLE)
+	return 4096;
+#else
+	static int cached = 0;
+	if( cached == 0 ) {
+		long ps = sysconf(_SC_PAGESIZE);
+		cached = (ps > 0 && ps <= 0x100000) ? (int)ps : 4096;
+	}
+	return cached;
+#endif
+}
 
 static jit_ctx *current_ctx = NULL;
 
@@ -454,12 +470,16 @@ double hl_jit_wrapper_d( vclosure_wrapper *c, char *stack_args, void **regs ) {
 static void *hl_jit_code_finalize( jit_ctx *ctx, hl_module *m, int *codesize, hl_debug_infos **debug, hl_module *previous, bool publish_wrappers ) {
 	hl_codegen_flush_consts(ctx);
 	jit_code_append(ctx);
+	int page = hl_jit_os_page_size();
+	int mask = page - 1;
 	int size = ctx->out_pos;
-	if( size & 4095 ) size += 4096 - (size&4095);
+	if( size & mask ) size += page - (size & mask);
 	unsigned char *code = (unsigned char*)hl_alloc_executable_memory(size);
 	if( code == NULL ) return NULL;
 	hl_jit_write_begin();
-	memcpy(code,ctx->output,size);
+	memcpy(code,ctx->output,ctx->out_pos);
+	if( size > ctx->out_pos )
+		memset(code + ctx->out_pos, 0, size - ctx->out_pos);
 	*codesize = size;
 	*debug = m->jit_debug;
 	ctx->final_code = code;
@@ -474,7 +494,7 @@ static void *hl_jit_code_finalize( jit_ctx *ctx, hl_module *m, int *codesize, hl
 	hl_jit_write_end(code,size);
 	if( publish_wrappers ) {
 		if( jit_support_code == NULL ) {
-			jit_support_code_size = (ctx->special_code_size + 4095) & ~4095;
+			jit_support_code_size = (ctx->special_code_size + mask) & ~mask;
 			jit_support_code = hl_alloc_executable_memory(jit_support_code_size);
 			if( jit_support_code == NULL ) return NULL;
 			hl_jit_write_begin();
@@ -544,11 +564,13 @@ bool hl_jit_patch_entry_jump( void *entry, void *stub ) {
 	/* jmp rel32 then three int3: a thread is either before the store (executing the nop) or after it (the jmp), and
 	   the bytes after the jmp are never reached. */
 	word = 0xE9ull | ((unsigned long long)(unsigned int)(int)delta << 8) | 0xCCCCCC0000000000ull;
+	hl_jit_write_begin();
 #	ifdef _MSC_VER
 	_InterlockedExchange64((volatile __int64*)code,(__int64)word);
 #	else
 	__atomic_store_n((unsigned long long*)code,word,__ATOMIC_SEQ_CST);
 #	endif
+	hl_jit_write_end(code,8);
 	return true;
 }
 #endif
@@ -561,6 +583,7 @@ void hl_jit_patch_method( void*fun, void**newt ) {
 	   turning the superseded entry into an indirect jump through its stable
 	   function slot. JIT function entries are padded sufficiently for this
 	   twelve-byte x86-64 sequence. */
+	hl_jit_write_begin();
 #	ifdef HL_64
 	*code++ = 0x48;
 	*code++ = 0xB8;
@@ -581,5 +604,6 @@ void hl_jit_patch_method( void*fun, void**newt ) {
 #	endif
 	*code++ = 0xFF;
 	*code++ = 0x20;
+	hl_jit_write_end(fun, (int)(code - (unsigned char*)fun));
 }
 #endif

@@ -798,7 +798,6 @@ static bool module_init_patch_entries( hl_module *m ) {
 	if( m->patch_targets == NULL || m->patch_origin == NULL || m->patch_entry_code == NULL ) return false;
 	hl_jit_write_begin();
 	memset(m->patch_entry_code,0xCC,m->patch_entry_code_size);
-	hl_jit_write_end(m->patch_entry_code,m->patch_entry_code_size);
 	for(int i=0;i<m->code->nfunctions;i++) {
 		int slot = m->code->functions[i].findex;
 		void *target = m->functions_ptrs[slot];
@@ -814,6 +813,7 @@ static bool module_init_patch_entries( hl_module *m ) {
 		hl_jit_patch_method(entry,m->patch_targets + slot);
 		m->functions_ptrs[slot] = entry;
 	}
+	hl_jit_write_end(m->patch_entry_code,m->patch_entry_code_size);
 	return true;
 }
 

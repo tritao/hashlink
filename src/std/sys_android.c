@@ -71,6 +71,10 @@ static JNIEnv* hl_android_jni_get_env(void)
 {
 	/* Always try to attach if calling from a non-attached thread */
 	JNIEnv *env;
+	if (!hl_java_vm) {
+		LOGE("JavaVM not initialized");
+		return 0;
+	}
 	if((*hl_java_vm)->AttachCurrentThread(hl_java_vm, &env, NULL) < 0) {
 		LOGE("failed to attach current thread");
 		return 0;
@@ -80,14 +84,16 @@ static JNIEnv* hl_android_jni_get_env(void)
 	return env;
 }
 
+#ifndef HL_ANDROID_NO_JNI_ONLOAD
 /* JNI_OnLoad is automatically called when loading shared library through System.loadLibrary() Java call */
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved)
 {
+	(void)reserved;
 	JNIEnv *env;
 	jclass cls;
 
 	hl_java_vm = vm;
-	if ((*hl_java_vm)->GetEnv(hl_java_vm, (void**) &env, JNI_VERSION_1_4) != JNI_OK) {
+	if ((*hl_java_vm)->GetEnv(hl_java_vm, (void**) &env, JNI_VERSION_1_4) != JNI_OK || !env) {
 		__android_log_print(ANDROID_LOG_ERROR, HL_JNI_LOG_TAG, "Failed to get the environment using GetEnv()");
 		return -1;
 	}
@@ -97,26 +103,37 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved)
 		__android_log_print(ANDROID_LOG_ERROR, HL_JNI_LOG_TAG, "Error initializing pthread key");
 	}
 
-	/* Make sure we are attached (we should) and setup pthread destructor */
-	env = hl_android_jni_get_env();
-
-	/* Try to retrieve local reference to our Activity class */
+	/* Try to retrieve local reference to our Activity class; custom hosts may not define HL_ANDROID_ACTIVITY. */
 	cls = (*env)->FindClass(env, HL_ANDROID_ACTIVITY);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		cls = NULL;
+	}
 	if (!cls) {
-		__android_log_print(ANDROID_LOG_ERROR, HL_JNI_LOG_TAG, "Error cannot find HashLink Activity class");
+		LOGI("Optional HashLink Activity class %s not present", HL_ANDROID_ACTIVITY);
+		return JNI_VERSION_1_4;
 	}
 
 	/* Create a global reference for our Activity class */
 	hl_java_activity_class = (jclass)((*env)->NewGlobalRef(env, cls));
+	(*env)->DeleteLocalRef(env, cls);
+	if (!hl_java_activity_class) {
+		return JNI_VERSION_1_4;
+	}
 
 	/* Retrieve the getContext() method id */
 	hl_java_method_id_get_context = (*env)->GetStaticMethodID(env, hl_java_activity_class, "getContext","()Landroid/content/Context;");
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		hl_java_method_id_get_context = NULL;
+	}
 	if (!hl_java_method_id_get_context) {
-		__android_log_print(ANDROID_LOG_ERROR, HL_JNI_LOG_TAG, "Error cannot get getContext() method on specified Activity class (not an Activity ?)");
+		LOGI("Optional getContext() method not found on %s", HL_ANDROID_ACTIVITY);
 	}
 
 	return JNI_VERSION_1_4;
 }
+#endif
 
 static void hl_android_jni_thread_destructor(void* value)
 {
@@ -131,8 +148,8 @@ static void hl_android_jni_thread_destructor(void* value)
 static int hl_sys_android_get_external_storage_state(void)
 {
 	jmethodID mid;
-	jclass cls;
-	jstring stateString;
+	jclass cls = NULL;
+	jstring stateString = NULL;
 	const char *state;
 	int status = HL_ANDROID_EXTERNAL_STORAGE_NOT_MOUNTED;
 
@@ -143,65 +160,159 @@ static int hl_sys_android_get_external_storage_state(void)
 	}
 
 	cls = (*env)->FindClass(env, "android/os/Environment");
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
+	if (!cls) {
+		goto cleanup;
+	}
+
 	mid = (*env)->GetStaticMethodID(env, cls, "getExternalStorageState", "()Ljava/lang/String;");
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
+	if (!mid) {
+		goto cleanup;
+	}
+
 	stateString = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
 	if (!stateString) {
 		LOGE("Call to getExternalStorageState failed");
-		return status;
+		goto cleanup;
 	}
 
 	state = (*env)->GetStringUTFChars(env, stateString, NULL);
-	if (strcmp(state, "mounted") == 0) {
-		status = HL_ANDROID_EXTERNAL_STORAGE_MOUNTED_RW;
-	} else if (strcmp(state, "mounted_ro") == 0) {
-		status = HL_ANDROID_EXTERNAL_STORAGE_MOUNTED_RO;
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
 	}
-	(*env)->ReleaseStringUTFChars(env, stateString, state);
+	if (state) {
+		if (strcmp(state, "mounted") == 0) {
+			status = HL_ANDROID_EXTERNAL_STORAGE_MOUNTED_RW;
+		} else if (strcmp(state, "mounted_ro") == 0) {
+			status = HL_ANDROID_EXTERNAL_STORAGE_MOUNTED_RO;
+		}
+		(*env)->ReleaseStringUTFChars(env, stateString, state);
+	}
+
+cleanup:
+	if (stateString) (*env)->DeleteLocalRef(env, stateString);
+	if (cls) (*env)->DeleteLocalRef(env, cls);
 
 	return status;
 }
 
 static char* hl_sys_android_get_absolute_path_from(const char* method, const char* signature)
 {
-		jmethodID mid;
-		jobject context;
-		jobject fileObject;
-		jstring pathString;
-		const char *path;
-		char* retrievedPath = NULL;
+	jmethodID mid;
+	jobject context = NULL;
+	jclass contextClass = NULL;
+	jobject fileObject = NULL;
+	jclass fileClass = NULL;
+	jstring pathString = NULL;
+	const char *path;
+	char* retrievedPath = NULL;
 
-		JNIEnv *env = hl_android_jni_get_env();
-		if (!env) {
-			LOGE("Couldn't get Android JNIEnv !");
-			return NULL;
-		}
+	JNIEnv *env = hl_android_jni_get_env();
+	if (!env || !hl_java_activity_class || !hl_java_method_id_get_context) {
+		LOGE("Couldn't get Android JNIEnv or Activity context method!");
+		return NULL;
+	}
 
-		context = (*env)->CallStaticObjectMethod(env, hl_java_activity_class, hl_java_method_id_get_context);
-		if (!context) {
-			LOGE("Couldn't get Android context!");
-			return NULL;
-		}
+	context = (*env)->CallStaticObjectMethod(env, hl_java_activity_class, hl_java_method_id_get_context);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
+	if (!context) {
+		LOGE("Couldn't get Android context!");
+		goto cleanup;
+	}
 
-		mid = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, context), method, signature);
-		fileObject = (*env)->CallObjectMethod(env, context, mid, NULL);
-		if (!fileObject) {
-			LOGE("Couldn't call %s%s on the specified context", method, signature);
-			return NULL;
-		}
+	contextClass = (*env)->GetObjectClass(env, context);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
+	if (!contextClass) {
+		goto cleanup;
+	}
 
-		mid = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, fileObject), "getAbsolutePath", "()Ljava/lang/String;");
-		pathString = (jstring)(*env)->CallObjectMethod(env, fileObject, mid);
-		if (!pathString) {
-			LOGE("Couldn't retrieve absolute path");
-			return NULL;
-		}
+	mid = (*env)->GetMethodID(env, contextClass, method, signature);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
+	if (!mid) {
+		LOGE("Couldn't find %s%s on the specified context", method, signature);
+		goto cleanup;
+	}
 
-		/* Retrieve as C string */
-		path = (*env)->GetStringUTFChars(env, pathString, NULL);
+	if (signature[0] == '(' && signature[1] == ')') {
+		fileObject = (*env)->CallObjectMethod(env, context, mid);
+	} else {
+		fileObject = (*env)->CallObjectMethod(env, context, mid, (jobject)NULL);
+	}
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
+	if (!fileObject) {
+		LOGE("Couldn't call %s%s on the specified context", method, signature);
+		goto cleanup;
+	}
+
+	fileClass = (*env)->GetObjectClass(env, fileObject);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
+	if (!fileClass) {
+		goto cleanup;
+	}
+
+	mid = (*env)->GetMethodID(env, fileClass, "getAbsolutePath", "()Ljava/lang/String;");
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
+	if (!mid) {
+		goto cleanup;
+	}
+
+	pathString = (jstring)(*env)->CallObjectMethod(env, fileObject, mid);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		goto cleanup;
+	}
+	if (!pathString) {
+		LOGE("Couldn't retrieve absolute path");
+		goto cleanup;
+	}
+
+	/* Retrieve as C string */
+	path = (*env)->GetStringUTFChars(env, pathString, NULL);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+	}
+	if (path) {
 		retrievedPath = strdup(path);
 		(*env)->ReleaseStringUTFChars(env, pathString, path);
+	}
 
-		return retrievedPath;
+cleanup:
+	if (pathString) (*env)->DeleteLocalRef(env, pathString);
+	if (fileClass) (*env)->DeleteLocalRef(env, fileClass);
+	if (fileObject) (*env)->DeleteLocalRef(env, fileObject);
+	if (contextClass) (*env)->DeleteLocalRef(env, contextClass);
+	if (context) (*env)->DeleteLocalRef(env, context);
+
+	return retrievedPath;
 }
 
 static const char* hl_sys_android_get_external_storage_path(void)
@@ -221,7 +332,7 @@ static const char* hl_sys_android_get_internal_storage_path(void)
 {
 	/* Internal storage is always available */
 	if (!hl_android_internal_files_path) {
-		hl_android_internal_files_path = hl_sys_android_get_absolute_path_from("getFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
+		hl_android_internal_files_path = hl_sys_android_get_absolute_path_from("getFilesDir", "()Ljava/io/File;");
 	}
 
 	return hl_android_internal_files_path;

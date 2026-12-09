@@ -82,6 +82,11 @@ typedef struct stat pstat;
 #	include <mach-o/dyld.h>
 #endif
 
+#ifdef HL_ANDROID
+#	include <android/log.h>
+#	include <pthread.h>
+#endif
+
 #ifndef CLK_TCK
 #	define CLK_TCK	100
 #endif
@@ -167,8 +172,46 @@ HL_PRIM int hl_sys_set_flags( int flags ) {
 	return print_flags = flags;
 }
 
+#ifdef HL_ANDROID
+static pthread_mutex_t android_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char android_log_buf[4096];
+static size_t android_log_len = 0;
+
+static void android_log_flush_locked(void) {
+	if( android_log_len == 0 ) return;
+	if( android_log_buf[android_log_len - 1] == '\r' ) android_log_len--;
+	android_log_buf[android_log_len] = '\0';
+	__android_log_print(ANDROID_LOG_INFO, "ExosuitHaxe", "%s", android_log_buf);
+	android_log_len = 0;
+}
+
+static void android_log_write_utf8(const char *s) {
+	if( !s ) return;
+	pthread_mutex_lock(&android_log_mutex);
+	while( *s ) {
+		char c = *s++;
+		if( c == '\n' ) {
+			android_log_flush_locked();
+			continue;
+		}
+		if( android_log_len >= sizeof(android_log_buf) - 1 ) {
+			android_log_flush_locked();
+		}
+		android_log_buf[android_log_len++] = c;
+	}
+	pthread_mutex_unlock(&android_log_mutex);
+}
+#endif
+
 HL_PRIM void hl_sys_print( vbyte *msg ) {
+	if( !msg ) return;
 	init_print_flags();
+#	ifdef HL_ANDROID
+	char *utf8 = hl_to_utf8((const uchar*)msg);
+	hl_blocking(true);
+	android_log_write_utf8(utf8);
+	hl_blocking(false);
+#	else
 	hl_blocking(true);
 #	ifdef HL_WIN_DESKTOP
 	if( print_flags & PR_WIN_UTF8 ) _setmode(_fileno(stdout),_O_U8TEXT);
@@ -179,6 +222,7 @@ HL_PRIM void hl_sys_print( vbyte *msg ) {
 	if( print_flags & PR_WIN_UTF8 ) _setmode(_fileno(stdout),_O_TEXT);
 #	endif
 	hl_blocking(false);
+#	endif
 }
 
 HL_PRIM void hl_sys_profile_event( int code, vbyte *data, int dataLen ) {
