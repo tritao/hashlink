@@ -1469,8 +1469,15 @@ static int gc_allocator_free_block( gc_pheader *ph, int bid ) {
 // Temporary page-list isolation for stop-the-world evacuation (gc_move.c): allocations during
 // evacuation land only on fresh destination pages and never touch or flush source pages.
 static gc_pheader *gc_evac_saved_pages[GC_PAGE_SLOTS];
+typedef struct {
+	gc_pheader *page;
+	int bid;
+	int limit;
+} gc_evac_cursor;
+static gc_evac_cursor gc_evac_cursors[GC_PAGE_CLASSES][4];
 
 static void gc_allocator_evac_begin( void ) {
+	memset(gc_evac_cursors, 0, sizeof(gc_evac_cursors));
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_evac_saved_pages[pid] = gc_pages[pid];
 		gc_pages[pid] = NULL;
@@ -1479,7 +1486,39 @@ static void gc_allocator_evac_begin( void ) {
 	}
 }
 
+static HL_INLINE void *gc_allocator_alloc_evac( int *size, int page_kind, int oc, gc_pheader **out_page, int *out_bid ) {
+#ifdef HL_GC_LINES
+	int sz = *size;
+	sz += (-sz) & (GC_ALIGN - 1);
+	if( sz <= GC_LINES_MAX && GC_LINES_KIND(page_kind) ) {
+		int units = sz >> GC_SBITS[GC_LINES_PART];
+		gc_evac_cursor *c = &gc_evac_cursors[oc][page_kind];
+		if( !c->page || c->bid + units > c->limit ) {
+			int pid = GC_PID(oc, GC_LINES_PART, page_kind);
+			c->page = gc_allocator_new_page(pid, GC_SIZES[GC_LINES_PART], GC_PAGE_SIZE, page_kind, GC_LAYOUT_LINES);
+			c->bid = c->page->alloc.first_block;
+			c->limit = c->page->block_count;
+		}
+		int bid = c->bid;
+		c->bid = bid + units;
+		gc_lines_set_units(c->page, bid, units);
+		*out_page = c->page;
+		*out_bid = bid;
+		*size = sz;
+		return c->page->base + (size_t)bid * GC_SIZES[GC_LINES_PART];
+	}
+#endif
+	void *ptr = gc_allocator_alloc(size, page_kind, oc);
+	if( ptr ) {
+		gc_pheader *dp = GC_GET_PAGE(ptr);
+		*out_page = dp;
+		*out_bid = gc_allocator_get_block_id(dp, ptr);
+	}
+	return ptr;
+}
+
 static void gc_allocator_evac_end( void ) {
+	memset(gc_evac_cursors, 0, sizeof(gc_evac_cursors));
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_pheader *evac = gc_pages[pid];
 		gc_pheader *old = gc_evac_saved_pages[pid];

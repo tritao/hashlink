@@ -1772,6 +1772,28 @@ static unsigned char mark_threads_active = 0;
 static int mark_threads_pending = 0;
 /* Protect the active mask and pending predicate, and wake the collector when no workers remain. */
 static hl_condition *mark_completion;
+static void (* volatile gc_parallel_fn)( int tid, void *ctx ) = NULL;
+static void * volatile gc_parallel_ctx = NULL;
+static void gc_run_parallel( void (*fn)(int tid, void *ctx), void *ctx ) {
+#ifdef HL_THREADS
+	if( gc_mark_threads > 1 && mark_completion ) {
+		gc_parallel_fn = fn;
+		gc_parallel_ctx = ctx;
+		hl_condition_acquire(mark_completion);
+		mark_threads_active = (unsigned char)((1 << gc_mark_threads) - 1);
+		mark_threads_pending = gc_mark_threads;
+		for(int i = 0; i < gc_mark_threads; i++)
+			hl_semaphore_release(mark_threads[i].ready);
+		while( mark_threads_pending > 0 )
+			hl_condition_wait(mark_completion);
+		hl_condition_release(mark_completion);
+		gc_parallel_fn = NULL;
+		gc_parallel_ctx = NULL;
+		return;
+	}
+#endif
+	fn(0, ctx);
+}
 
 #define GC_STACK_BEGIN(st) register void **__current_stack = (st)->cur; gc_mstack *__current_mstack = st;
 #define GC_STACK_END() __current_mstack->cur = __current_stack;
@@ -2823,7 +2845,10 @@ static void mark_thread_main( void *param ) {
 	hl_prof_no_wait(true);
 	while( true ) {
 		hl_semaphore_acquire(inf->ready);
-		inf->mark_count += gc_flush_mark(&inf->stack);
+		if( gc_parallel_fn )
+			gc_parallel_fn(index, gc_parallel_ctx);
+		else
+			inf->mark_count += gc_flush_mark(&inf->stack);
 		hl_condition_acquire(mark_completion);
 		unsigned char bit = 1 << index;
 		if( !(mark_threads_active & bit) || mark_threads_pending <= 0 ) hl_fatal("assert");
