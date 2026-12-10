@@ -988,6 +988,8 @@ HL_API bool hl_is_gc_ptr( void *ptr );
 HL_API int hl_gc_get_memsize( void *ptr );
 /** Address-independent identity hash stable across block moves (gc_move.c). */
 HL_API unsigned int hl_gc_identity_hash( void *ptr );
+/** Fast object identity hash for block-start keys when evacuation is off (gc_move.c). */
+HL_API unsigned int hl_gc_obj_hash( void *ptr );
 /** Updates identity-hash tracking when a block is copied from `old_ptr` to `new_ptr` during evacuation. */
 HL_API void hl_gc_move_record_relocation( void *old_ptr, void *new_ptr );
 /** Refcounted native pin: keeps the block containing `ptr` alive and non-movable until matching `hl_gc_unpin`. */

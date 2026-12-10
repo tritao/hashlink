@@ -227,6 +227,18 @@ HL_API unsigned int hl_gc_identity_hash( void *ptr ) {
 	return h ? h : gc_mix_address(block);
 }
 
+static int gc_move_stress;
+
+// Fast object identity hash for ObjectMap keys (always block starts): skips page/state lookup when blocks cannot move.
+HL_API unsigned int hl_gc_obj_hash( void *ptr ) {
+	if( !ptr ) return 0;
+#ifndef HL_GC_LINES
+	if( !gc_move_stress )
+		return gc_mix_address(ptr);
+#endif
+	return hl_gc_identity_hash(ptr);
+}
+
 // Called by Phase 5a evacuation (and tests) when a block is copied from `old_ptr` to `new_ptr`.
 HL_API void hl_gc_move_record_relocation( void *old_ptr, void *new_ptr ) {
 	if( !old_ptr || !new_ptr || old_ptr == new_ptr ) return;

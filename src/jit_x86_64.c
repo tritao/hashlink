@@ -1103,10 +1103,14 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 		return;
 	case OJitArrayGet:
 	case OJitSpanGet:
+	case OJitSpanGetU8:
+	case OJitSpanGetI8:
+	case OJitSpanGetU16:
+	case OJitSpanGetI16:
 		{
 			// Unsigned comparison rejects negative indices too; one shared cold stub per function. An array keeps its data
 			// after a header word; a span's base is its first element.
-			bool span = op == OJitSpanGet;
+			bool span = op != OJitArrayGet;
 			int size_offset = span ? (int)offsetof(vspan,length) : (int)offsetof(varray,size);
 			int data_offset = span ? (int)offsetof(vspan,base) : (int)offsetof(varray,data);
 			ereg array = a, index = b;
@@ -1124,13 +1128,20 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			ereg d = IS_REG(out) ? out : get_tmp(mode);
 			int reg = REG_REG(d) - (mode == M_F64 ? 64 : 0);
 			int idx = REG_REG(index);
-			if( mode == M_F64 ) B(0xF2);
-			B((mode == M_PTR ? 0x49 : 0x41) | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0));
-			if( mode == M_F64 ) { B(0x0F); B(0x10); } else B(0x8B);
-			if( span ) {
-				MOD_RM(0,reg,4); SIB(mode == M_I32 ? 4 : 8,idx,R11);
+			if( op == OJitSpanGetU8 || op == OJitSpanGetI8 || op == OJitSpanGetU16 || op == OJitSpanGetI16 ) {
+				B(0x41 | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0));
+				B(0x0F);
+				B(op == OJitSpanGetU8 ? 0xB6 : op == OJitSpanGetI8 ? 0xBE : op == OJitSpanGetU16 ? 0xB7 : 0xBF);
+				MOD_RM(0,reg,4); SIB((op == OJitSpanGetU8 || op == OJitSpanGetI8) ? 1 : 2,idx,R11);
 			} else {
-				MOD_RM(1,reg,4); SIB(mode == M_I32 ? 4 : 8,idx,R11); B(HL_WSIZE);
+				if( mode == M_F64 ) B(0xF2);
+				B((mode == M_PTR ? 0x49 : 0x41) | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0));
+				if( mode == M_F64 ) { B(0x0F); B(0x10); } else B(0x8B);
+				if( span ) {
+					MOD_RM(0,reg,4); SIB(mode == M_I32 ? 4 : 8,idx,R11);
+				} else {
+					MOD_RM(1,reg,4); SIB(mode == M_I32 ? 4 : 8,idx,R11); B(HL_WSIZE);
+				}
 			}
 			if( save_index ) EMIT(_POP,index_tmp,UNUSED,M_PTR);
 			if( d != out ) emit_mov(ctx,out,d,mode);

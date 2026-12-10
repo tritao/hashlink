@@ -348,6 +348,10 @@ static void dump_instr( jit_ctx *ctx, einstr *e, int cur_pos ) {
 		switch( e->size_offs ) {
 		case OJitArrayGet: printf("-ArrayGet"); break;
 		case OJitSpanGet: printf("-SpanGet"); break;
+		case OJitSpanGetU8: printf("-SpanGetU8"); break;
+		case OJitSpanGetI8: printf("-SpanGetI8"); break;
+		case OJitSpanGetU16: printf("-SpanGetU16"); break;
+		case OJitSpanGetI16: printf("-SpanGetI16"); break;
 		case OJitSqrt: printf("-Sqrt"); break;
 		case OJitAbs: printf("-Abs"); break;
 		case OJitFloor: printf("-Floor"); break;

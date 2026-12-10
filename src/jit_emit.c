@@ -869,6 +869,18 @@ static void emit_call_fun( emit_ctx *ctx, vreg *dst, int findex, int count, int 
 			case INTR_SPAN_GET:
 				value = emit_gen_ext(ctx, BINOP, args[0], args[1], intrinsic->result, OJitSpanGet);
 				break;
+			case INTR_SPAN_GET_U8:
+				value = emit_gen_ext(ctx, BINOP, args[0], args[1], M_I32, OJitSpanGetU8);
+				break;
+			case INTR_SPAN_GET_I8:
+				value = emit_gen_ext(ctx, BINOP, args[0], args[1], M_I32, OJitSpanGetI8);
+				break;
+			case INTR_SPAN_GET_U16:
+				value = emit_gen_ext(ctx, BINOP, args[0], args[1], M_I32, OJitSpanGetU16);
+				break;
+			case INTR_SPAN_GET_I16:
+				value = emit_gen_ext(ctx, BINOP, args[0], args[1], M_I32, OJitSpanGetI16);
+				break;
 			case INTR_FLOOR: case INTR_CEIL:
 				value = emit_gen_ext(ctx, UNOP, args[0], UNUSED, M_F64, intrinsic->intrinsic == INTR_FLOOR ? OJitFloor : OJitCeil);
 				value = emit_gen_ext(ctx, CONV, value, UNUSED, M_I32, M_F64);
