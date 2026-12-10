@@ -3698,6 +3698,43 @@ HL_PRIM double hl_gc_get_live_ratio() {
 	return gc_live_ratio;
 }
 
+// Whether sparse line pages are evacuated during full collections (HL_GC_EVAC at startup).
+HL_PRIM void hl_gc_set_evacuation( bool enabled ) {
+#ifdef HL_GC_LINES
+	gc_evac_mode = enabled ? 1 : 0;
+#else
+	(void)enabled;
+#endif
+}
+
+HL_PRIM bool hl_gc_get_evacuation() {
+	return gc_evac_mode != 0;
+}
+
+// Maximum fraction of live bytes copied per evacuating collection (0.01..1.0; HL_GC_EVAC_BUDGET_PCT at startup).
+HL_PRIM void hl_gc_set_evacuation_budget( double fraction ) {
+	int pct = (int)(fraction * 100.0 + 0.5);
+	if( pct < 1 ) pct = 1;
+	if( pct > 100 ) pct = 100;
+	gc_evac_budget_pct = pct;
+}
+
+HL_PRIM double hl_gc_get_evacuation_budget() {
+	return (double)gc_evac_budget_pct / 100.0;
+}
+
+// Minimum reclaimable sparse-page fraction of mapped line heap required to trigger evacuation (0.0..1.0; HL_GC_EVAC_SPARSITY_PCT at startup).
+HL_PRIM void hl_gc_set_evacuation_sparsity( double fraction ) {
+	int pct = (int)(fraction * 100.0 + 0.5);
+	if( pct < 0 ) pct = 0;
+	if( pct > 100 ) pct = 100;
+	gc_evac_sparsity_pct = pct;
+}
+
+HL_PRIM double hl_gc_get_evacuation_sparsity() {
+	return (double)gc_evac_sparsity_pct / 100.0;
+}
+
 HL_PRIM double hl_gc_mark_micros() {
 	return gc_stats.mark_duration_ms * 1000.0;
 }
@@ -4235,6 +4272,12 @@ DEFINE_PRIM(_F64, gc_get_min_trigger, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_set_live_ratio, _F64);
 DEFINE_PRIM(_F64, gc_get_live_ratio, _NO_ARG);
 DEFINE_PRIM(_F64, gc_get_mark_threshold, _NO_ARG);
+DEFINE_PRIM(_VOID, gc_set_evacuation, _BOOL);
+DEFINE_PRIM(_BOOL, gc_get_evacuation, _NO_ARG);
+DEFINE_PRIM(_VOID, gc_set_evacuation_budget, _F64);
+DEFINE_PRIM(_F64, gc_get_evacuation_budget, _NO_ARG);
+DEFINE_PRIM(_VOID, gc_set_evacuation_sparsity, _F64);
+DEFINE_PRIM(_F64, gc_get_evacuation_sparsity, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_detailed_stats, _REF(_F64) _REF(_F64) _REF(_F64) _REF(_F64));
 DEFINE_PRIM(_VOID, gc_dump_memory, _BYTES);
 DEFINE_PRIM(_VOID, gc_census_start, _I32);
