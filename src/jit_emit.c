@@ -884,6 +884,9 @@ static void emit_call_fun( emit_ctx *ctx, vreg *dst, int findex, int count, int 
 			case INTR_STRING_CHAR_CODE_AT:
 				value = emit_gen_ext(ctx, BINOP, args[0], args[1], M_I32, OJitStringCharCodeAt);
 				break;
+			case INTR_STRING_LENGTH:
+				value = emit_gen_ext(ctx, UNOP, args[0], UNUSED, M_I32, OJitStringLength);
+				break;
 			case INTR_FLOOR: case INTR_CEIL:
 				value = emit_gen_ext(ctx, UNOP, args[0], UNUSED, M_F64, intrinsic->intrinsic == INTR_FLOOR ? OJitFloor : OJitCeil);
 				value = emit_gen_ext(ctx, CONV, value, UNUSED, M_I32, M_F64);

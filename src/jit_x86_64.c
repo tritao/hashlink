@@ -1152,6 +1152,9 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 		{
 			// Matches haxeon_runtime@__string_char_code_at: returns -1 if value == NULL
 			// or (uint32)index >= (uint32)value->length, else (int)(uint16)value->bytes[index].
+			// Compile-time guard: if vstring switches to UTF-8 (sizeof(uchar) == 1), update or remove this intrinsic.
+			typedef char hl_jit_char_code_at_utf16_guard[sizeof(uchar) == 2 ? 1 : -1];
+			(void)sizeof(hl_jit_char_code_at_utf16_guard);
 			ereg str = a, index = b;
 			bool save_index = !IS_REG(index);
 			ereg index_tmp = out == R(RAX) ? R(RCX) : R(RAX);
@@ -1177,6 +1180,22 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			emit_mov(ctx,d,MK_CONST(-1),M_I32);
 			patch_jump_near(ctx,jdone);
 			if( save_index ) EMIT(_POP,index_tmp,UNUSED,M_PTR);
+			if( d != out ) emit_mov(ctx,out,d,M_I32);
+		}
+		return;
+	case OJitStringLength:
+		{
+			// Matches haxeon_runtime@__string_length: returns 0 if value == NULL, else value->length.
+			ereg str = a;
+			if( !IS_REG(str) ) { emit_mov(ctx,RTMP,str,M_PTR); str = RTMP; }
+			ereg d = IS_REG(out) ? out : get_tmp(M_I32);
+			EMIT(_TEST,str,str,M_PTR);
+			int jnull = jump_near(ctx,JEq);
+			emit_mov(ctx,d,MK_ADDR(REG_REG(str),(int)offsetof(vstring,length)),M_I32);
+			int jdone = jump_near(ctx,JAlways);
+			patch_jump_near(ctx,jnull);
+			emit_mov(ctx,d,MK_CONST(0),M_I32);
+			patch_jump_near(ctx,jdone);
 			if( d != out ) emit_mov(ctx,out,d,M_I32);
 		}
 		return;
