@@ -3582,8 +3582,13 @@ HL_API vdynamic *hl_jit_alloc_slow(hl_type *type) {
 vdynamic *hl_alloc_obj( hl_type *t ) {
 	vobj *o;
 	int i;
-	hl_runtime_obj *rt = t->obj->rt;
-	if( rt == NULL || rt->methods == NULL ) rt = hl_get_obj_proto(t);
+#if defined(__GNUC__)
+	hl_runtime_obj *rt = (hl_runtime_obj*)__atomic_load_n(&t->obj->rt, __ATOMIC_ACQUIRE);
+	if( rt == NULL || !__atomic_load_n(&rt->allocation_ready, __ATOMIC_ACQUIRE) ) rt = hl_get_obj_proto(t);
+#else
+	hl_runtime_obj *rt = (hl_runtime_obj*)hl_atomic_load_ptr(&t->obj->rt);
+	if( rt == NULL || !hl_atomic_load_ptr(&t->vobj_proto) ) rt = hl_get_obj_proto(t);
+#endif
 	if( t->kind == HSTRUCT ) {
 		o = (vobj*)hl_gc_alloc_gen(t, rt->size, (rt->hasPtr ? MEM_KIND_RAW : MEM_KIND_NOPTR) | MEM_ZERO);
 	} else {
