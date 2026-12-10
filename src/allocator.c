@@ -1091,6 +1091,7 @@ static void gc_allocator_before_mark( void ) {
 			if( !p->released )
 				MZERO(p->bmp,(p->block_count + 7) >> 3);
 			p->alloc.need_flush = true;
+			p->has_evac_pins = 0;
 			p = p->next_page;
 		}
 	}
@@ -1143,11 +1144,12 @@ static HL_INLINE int gc_allocator_mark_bid( gc_pheader *page, void *block, bool 
 #ifdef HL_GC_LINES
 	if( page->alloc.starts ) {
 		int offset = (int)((unsigned char*)block - page->base);
-		if( offset & (GC_ALIGN - 1) ) return -1;
+		if( offset & (GC_ALIGN - 1) ) return page->page_kind == MEM_KIND_NOPTR ? -2 : -1;
 		int bid = offset >> GC_ALIGN_BITS;
 		if( bid < page->alloc.first_block || bid >= page->block_count ) return -1;
 		if( (*(volatile unsigned char*)&page->bmp[bid >> 3] & (1u << (bid & 7))) != 0 ) return -1;
-		if( (!precise || page->page_kind != MEM_KIND_DYNAMIC) && !gc_lines_has_start(page,bid) ) return -1;
+		if( (!precise || page->page_kind != MEM_KIND_DYNAMIC) && !gc_lines_has_start(page,bid) )
+			return page->page_kind == MEM_KIND_NOPTR ? -2 : -1;
 		return bid;
 	}
 #endif

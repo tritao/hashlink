@@ -1299,6 +1299,7 @@ static void gc_evacuate( bool stress_all ) {
 	if( !p1_pages ) out_of_memory("gc evac p1 pages");
 	GC_EACH_PAGE(ph) {
 		if( !ph->bmp || ph->page_kind == MEM_KIND_NOPTR ) continue;
+		if( !stress_all && ph->page_kind == MEM_KIND_DYNAMIC && !ph->has_evac_pins ) continue;
 		if( p1_count == p1_cap ) {
 			p1_cap *= 2;
 			p1_pages = (gc_pheader**)realloc(p1_pages, sizeof(gc_pheader*) * (size_t)p1_cap);

@@ -167,6 +167,8 @@ struct _gc_pheader {
 	unsigned char released;
 	// Marked as an evacuation source page during Phase 5a / HL_GC_MOVE_STRESS (gc_move.c).
 	unsigned char evac_cand;
+	// Set during full mark when a MEM_KIND_DYNAMIC page holds a block needing Pass 1 pin scanning (HVIRTUAL, mode-2, or interior NOPTR ptr).
+	unsigned char has_evac_pins;
 	gc_allocator_page_data alloc;
 	gc_pheader *next_page;
 	// The allocator's page lists are doubly linked; a free page header uses next_page only.
@@ -1956,7 +1958,8 @@ static int gc_flush_mark( gc_mstack *stack ) {
 		void **block = (void**)ahead[ahead_first];
 		ahead_first = (ahead_first + 1) & (GC_MARK_AHEAD - 1);
 		ahead_count--;
-		gc_pheader *page = GC_GET_PAGE(block);
+		gc_pheader *src_page = GC_GET_PAGE(block);
+		gc_pheader *page = src_page;
 		unsigned int *mark_bits = NULL;
 		int pos = 0, nwords;
 #		ifdef GC_DEBUG
@@ -1986,6 +1989,7 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			if( t->mark_bits && t->kind != HFUN ) {
 				mark_bits = t->mark_bits;
 				precise_slots = true;
+				if( t->kind == HVIRTUAL ) src_page->has_evac_pins = 1;
 				if( t->kind == HOBJ || t->kind == HSTRUCT ) {
 					size = t->obj->rt ? t->obj->rt->size : gc_allocator_fast_block_size(page, block);
 					if( hl_gc_card_table ) gc_young_note_old(block,size);
@@ -2038,6 +2042,7 @@ static int gc_flush_mark( gc_mstack *stack ) {
 				block++;
 				pos++;
 			} else {
+				src_page->has_evac_pins = 1;
 				size = gc_allocator_fast_block_size(page, block);
 				if( hl_gc_card_table ) gc_young_note_old(block,size);
 				nwords = size / HL_WSIZE;
@@ -2065,9 +2070,13 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			page = GC_GET_PAGE(p);
 			if( !page || !INPAGE(p,page) ) continue;
 			int bid = gc_allocator_mark_bid(page,p,precise_slots);
-			if( bid >= 0 && atomic_bit_set(&page->bmp[bid>>3],1<<(bid&7)) ) {
-				if( MEM_HAS_PTR(page->page_kind) ) DRAM_PREFETCH(p);
-				GC_PUSH_GEN(p,page);
+			if( bid >= 0 ) {
+				if( atomic_bit_set(&page->bmp[bid>>3],1<<(bid&7)) ) {
+					if( MEM_HAS_PTR(page->page_kind) ) DRAM_PREFETCH(p);
+					GC_PUSH_GEN(p,page);
+				}
+			} else if( bid == -2 ) {
+				src_page->has_evac_pins = 1;
 			}
 		}
 	}
