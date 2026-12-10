@@ -1014,7 +1014,7 @@ static void gc_evac_scan_page_pins( gc_pheader *ph, gc_evac_pin_buf *pbuf ) {
 					pos++;
 					if( !p ) continue;
 					gc_pheader *tp = GC_GET_PAGE(p);
-					if( tp && tp->evac_cand && INPAGE(p, tp) && !gc_allocator_is_block_start(tp, p) ) {
+					if( tp && tp->evac_cand && tp->page_kind == MEM_KIND_NOPTR && INPAGE(p, tp) && !gc_allocator_is_block_start(tp, p) ) {
 						int tbid = gc_allocator_block_holding(tp, (size_t)((unsigned char*)p - tp->base));
 						if( tbid >= 0 )
 							gc_evac_pin_buf_push(pbuf, gc_allocator_block(tp, tbid));
@@ -1191,18 +1191,34 @@ static int64 gc_evac_fixup_page( gc_pheader *ph ) {
 	return rewritten;
 }
 
-static void gc_evac_pass4_release_worker( int tid, void *raw_ctx ) {
-	(void)tid;
-	gc_evac_par_ctx *ctx = (gc_evac_par_ctx*)raw_ctx;
-	const int batch = 32;
-	while( true ) {
-		int start = gc_evac_claim_batch(&ctx->next_idx, batch);
-		if( start >= ctx->count ) break;
-		int end = start + batch;
-		if( end > ctx->count ) end = ctx->count;
-		for(int i = start; i < end; i++)
-			gc_release_page_memory(ctx->pages[i]);
+typedef struct {
+	gc_evac_cleanup_buf *bufs;
+	bool stress_all;
+} gc_evac_pass4_ctx;
+
+static void gc_evac_pass4_cleanup_worker( int tid, void *raw_ctx ) {
+	gc_evac_pass4_ctx *ctx = (gc_evac_pass4_ctx*)raw_ctx;
+	gc_evac_cleanup_item *items = ctx->bufs[tid].items;
+	size_t n = ctx->bufs[tid].count;
+	if( !items ) return;
+	if( ctx->stress_all ) {
+		for(size_t i = 0; i < n; i++) {
+			void *op = items[i].old_ptr;
+			int sz = items[i].size;
+			if( items[i].is_dyn ) {
+				*(void**)op = NULL;
+				if( sz > (int)sizeof(void*) )
+					memset((unsigned char*)op + sizeof(void*), 0xDF, (size_t)(sz - (int)sizeof(void*)));
+			} else {
+				memset(op, 0xDF, (size_t)sz);
+			}
+		}
+	} else {
+		for(size_t i = 0; i < n; i++)
+			*(void**)items[i].old_ptr = NULL;
 	}
+	free(items);
+	ctx->bufs[tid].items = NULL;
 }
 
 static void gc_evac_pass3_worker( int tid, void *raw_ctx ) {
@@ -1372,41 +1388,15 @@ static void gc_evacuate( bool stress_all ) {
 	}
 	double t4 = log_stats ? hl_sys_time() : 0.0;
 
-	// ---- Pass 4: clear forwarding pointers, drain unused evac pool, and release emptied pages ----
-	for(int t = 0; t < GC_MAX_MARK_THREADS; t++) {
-		gc_evac_cleanup_item *items = cleanup_bufs[t].items;
-		size_t n = cleanup_bufs[t].count;
-		if( stress_all ) {
-			for(size_t i = 0; i < n; i++) {
-				void *op = items[i].old_ptr;
-				int sz = items[i].size;
-				if( items[i].is_dyn ) {
-					*(void**)op = NULL;
-					if( sz > (int)sizeof(void*) )
-						memset((unsigned char*)op + sizeof(void*), 0xDF, (size_t)(sz - (int)sizeof(void*)));
-				} else {
-					memset(op, 0xDF, (size_t)sz);
-				}
-			}
-		} else {
-			for(size_t i = 0; i < n; i++)
-				*(void**)items[i].old_ptr = NULL;
-		}
-		free(items);
-	}
+	// ---- Pass 4: clear forwarding pointers in parallel and drain unused evac pool ----
+	// Emptied candidate pages are swept/released by gc_allocator_after_mark() immediately after gc_evacuate().
+	gc_evac_pass4_ctx p4;
+	p4.bufs = cleanup_bufs;
+	p4.stress_all = stress_all;
+	gc_run_parallel(gc_evac_pass4_cleanup_worker, &p4);
 
-	if( !stress_all ) {
+	if( !stress_all )
 		gc_allocator_evac_drain_pool();
-		gc_pheader **rel_pages = NULL;
-		int rel_count = gc_allocator_collect_empty_evac(&rel_pages);
-		if( rel_count > 0 ) {
-			memset(&par, 0, sizeof(par));
-			par.pages = rel_pages;
-			par.count = rel_count;
-			gc_run_parallel(gc_evac_pass4_release_worker, &par);
-		}
-		free(rel_pages);
-	}
 
 	GC_EACH_PAGE(ph) {
 		if( ph->evac_cand ) ph->evac_cand = 0;

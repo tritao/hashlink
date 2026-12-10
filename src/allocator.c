@@ -1671,28 +1671,3 @@ static HL_INLINE bool gc_allocator_is_block_start( gc_pheader *ph, void *ptr ) {
 
 // Collects emptied candidate line pages whose physical RAM should be dropped immediately via
 // parallel madvise(MADV_DONTNEED) before mutators resume; the async sweeper unmaps excess VA.
-static int gc_allocator_collect_empty_evac( gc_pheader ***out_pages ) {
-#ifndef HL_GC_LINES
-	*out_pages = NULL;
-	return 0;
-#else
-	int cap = 256, count = 0;
-	gc_pheader **list = (gc_pheader**)malloc(sizeof(gc_pheader*) * (size_t)cap);
-	if( !list ) out_of_memory("gc evac release list");
-	for(int pid = 0; pid < GC_PAGE_SLOTS; pid++) {
-		if( GC_PID_PART(pid) != GC_LINES_PART ) continue;
-		for(gc_pheader *ph = gc_pages[pid]; ph; ph = ph->next_page) {
-			if( ph->evac_cand && !ph->released && gc_page_is_empty(ph) ) {
-				if( count == cap ) {
-					cap *= 2;
-					list = (gc_pheader**)realloc(list, sizeof(gc_pheader*) * (size_t)cap);
-					if( !list ) out_of_memory("gc evac release list");
-				}
-				list[count++] = ph;
-			}
-		}
-	}
-	*out_pages = list;
-	return count;
-#endif
-}
