@@ -486,6 +486,7 @@ static int gc_move_stress = 0;
 static int gc_evac_mode = 0;
 static int gc_evac_heap_pct = 78;     // trigger evacuation when line-heap live % < this
 static int gc_evac_page_max_pct = 45; // candidate line pages with live % <= this
+static int gc_evac_sparsity_pct = 25; // require reclaimable sparse-page bytes >= this % of mapped line heap
 static int gc_evac_budget_pct = 20;   // max % of total live bytes to copy per full GC
 static int64 gc_move_stress_total_moved = 0;
 static int gc_move_stress_collections = 0;
@@ -508,6 +509,8 @@ static void gc_move_init( void ) {
 	if( hp && atoi(hp) > 0 && atoi(hp) <= 100 ) gc_evac_heap_pct = atoi(hp);
 	const char *pp = getenv("HL_GC_EVAC_MAX_PCT");
 	if( pp && atoi(pp) > 0 && atoi(pp) <= 100 ) gc_evac_page_max_pct = atoi(pp);
+	const char *sp = getenv("HL_GC_EVAC_SPARSITY_PCT");
+	if( sp && atoi(sp) >= 0 && atoi(sp) <= 100 ) gc_evac_sparsity_pct = atoi(sp);
 	const char *bp = getenv("HL_GC_EVAC_BUDGET_PCT");
 	if( bp && atoi(bp) > 0 && atoi(bp) <= 100 ) gc_evac_budget_pct = atoi(bp);
 }
@@ -791,6 +794,7 @@ static int gc_evac_select_candidates( void ) {
 	int line_pages = 0;
 	int64 total_live = 0;
 	int64 total_usable = 0;
+	int64 sparse_waste_bytes = 0;
 	int bucket_counts[16] = {0};
 	int cand_cap = 256, ncand_all = 0;
 	gc_evac_cand_info *all = (gc_evac_cand_info*)malloc(sizeof(gc_evac_cand_info) * (size_t)cand_cap);
@@ -806,6 +810,7 @@ static int gc_evac_select_candidates( void ) {
 		total_usable += usable;
 		int pct = (int)((int64)live * 100 / (usable > 0 ? usable : 1));
 		if( pct <= gc_evac_page_max_pct ) {
+			sparse_waste_bytes += (usable - live);
 			int b = (live * 16) / (usable > 0 ? usable : 1);
 			if( b > 15 ) b = 15;
 			bucket_counts[b]++;
@@ -822,7 +827,9 @@ static int gc_evac_select_candidates( void ) {
 	free(live_arr);
 	free(all_pages);
 
-	if( line_pages < 32 || ncand_all == 0 || total_live * 100 >= total_usable * gc_evac_heap_pct ) {
+	if( line_pages < 32 || ncand_all == 0 ||
+		total_live * 100 >= total_usable * gc_evac_heap_pct ||
+		sparse_waste_bytes * 100 < total_usable * gc_evac_sparsity_pct ) {
 		free(all);
 		return 0;
 	}
