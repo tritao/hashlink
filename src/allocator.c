@@ -1673,3 +1673,21 @@ static HL_INLINE bool gc_allocator_is_block_start( gc_pheader *ph, void *ptr ) {
 
 // Collects emptied candidate line pages whose physical RAM should be dropped immediately via
 // parallel madvise(MADV_DONTNEED) before mutators resume; the async sweeper unmaps excess VA.
+
+// Fast Pass 3 check: true iff `p` is a valid block start on candidate page `tp` whose mark bit was cleared (moved).
+static HL_INLINE bool gc_allocator_evac_is_moved( gc_pheader *tp, void *p, bool precise ) {
+#ifdef HL_GC_LINES
+	if( tp->alloc.starts ) {
+		int offset = (int)((unsigned char*)p - tp->base);
+		if( offset & (GC_ALIGN - 1) ) return false;
+		int tbid = offset >> GC_ALIGN_BITS;
+		if( tbid < tp->alloc.first_block || tbid >= tp->block_count ) return false;
+		if( (tp->bmp[tbid >> 3] & (1 << (tbid & 7))) != 0 ) return false;
+		if( (!precise || tp->page_kind != MEM_KIND_DYNAMIC) && !gc_lines_has_start(tp, tbid) ) return false;
+		return true;
+	}
+#endif
+	(void)precise;
+	int tbid = gc_allocator_get_block_id(tp, p);
+	return tbid >= 0 && (tp->bmp[tbid >> 3] & (1 << (tbid & 7))) == 0;
+}

@@ -600,14 +600,17 @@ static HL_INLINE bool gc_move_set_has( const gc_move_ptr_set *s, void *ptr ) {
 
 // O(1) in-place forwarding lookup: a moved block on a candidate page has its bmp bit cleared
 // and its new address stored directly in word 0 (`*(void**)old_ptr`).
-static HL_INLINE void *gc_evac_lookup_fwd( void *p ) {
+static HL_INLINE void *gc_evac_lookup_fwd_ex( void *p, bool precise ) {
 	if( !p ) return NULL;
 	gc_pheader *tp = GC_GET_PAGE(p);
 	if( !tp || !tp->evac_cand || !INPAGE(p, tp) ) return NULL;
-	int tbid = gc_allocator_get_block_id(tp, p);
-	if( tbid >= 0 && (tp->bmp[tbid >> 3] & (1 << (tbid & 7))) == 0 )
+	if( gc_allocator_evac_is_moved(tp, p, precise) )
 		return *(void**)p;
 	return NULL;
+}
+
+static HL_INLINE void *gc_evac_lookup_fwd( void *p ) {
+	return gc_evac_lookup_fwd_ex(p, false);
 }
 
 static HL_INLINE int gc_ctz64( uint64_t bits ) {
@@ -1120,6 +1123,77 @@ static void gc_evac_pass2_worker( int tid, void *raw_ctx ) {
 	ctx->local_pinned[tid] = skipped_pinned;
 }
 
+// Fast layout decoder for Pass 3 on MEM_KIND_DYNAMIC pages: avoids calling gc_allocator_block_bytes
+// when the object's type already gives its exact word count (HOBJ, HSTRUCT, HENUM, HDYNOBJ, HFUN, boxes).
+static HL_INLINE int gc_move_decode_dyn_layout( gc_pheader *ph, int bid, void *raw_block,
+	void ***out_words, int *out_pos, int *out_nwords, unsigned int **out_mark_bits ) {
+	hl_type *t = *(hl_type**)raw_block;
+#ifdef GC_DEBUG
+#	ifdef HL_64
+	if( (int_val)t == 0xDDDDDDDDDDDDDDDD ) return 0;
+#	else
+	if( (int_val)t == 0xDDDDDDDD ) return 0;
+#	endif
+#endif
+	if( !t ) return 0;
+	void **words = (void**)raw_block;
+	if( t->mark_bits && t->kind != HFUN ) {
+		unsigned int *mb = t->mark_bits;
+		int pos = 0, size;
+		if( t->kind == HOBJ || t->kind == HSTRUCT ) {
+			size = t->obj->rt ? t->obj->rt->size : gc_allocator_block_bytes(ph, bid);
+			*out_nwords = (size + HL_WSIZE - 1) / HL_WSIZE;
+			words++;
+			pos++;
+		} else if( t->kind == HENUM ) {
+			int idx = ((venum*)raw_block)->index;
+			size = t->tenum->constructs[idx].size;
+			mb += idx;
+			*out_nwords = (size + HL_WSIZE - 1) / HL_WSIZE - 2;
+			words += 2;
+		} else if( t->kind == HDYNOBJ ) {
+			*out_nwords = (int)(sizeof(vdynobj) / HL_WSIZE);
+			words++;
+			pos++;
+		} else {
+			size = gc_allocator_block_bytes(ph, bid);
+			*out_nwords = size / HL_WSIZE;
+			words++;
+			pos++;
+		}
+		*out_words = words;
+		*out_pos = pos;
+		*out_mark_bits = mb;
+		return 1;
+	}
+	if( t == &hlt_array_storage ) {
+		int size = gc_allocator_block_bytes(ph, bid);
+		*out_words = words + 1;
+		*out_pos = 1;
+		*out_nwords = size / HL_WSIZE;
+		*out_mark_bits = NULL;
+		return 1;
+	}
+	if( t->kind == HFUN ) {
+		vclosure *cl = (vclosure*)raw_block;
+		if( !cl->hasValue ) return 0;
+		*out_mark_bits = cl->hasValue == 2 ? gc_closure_wrap_mark_bits : gc_closure_val_mark_bits;
+		*out_nwords = cl->hasValue == 2 ? (int)(sizeof(vclosure_wrapper) / HL_WSIZE) : (int)(sizeof(vclosure) / HL_WSIZE);
+		*out_words = words + 1;
+		*out_pos = 1;
+		return 1;
+	}
+	if( t->kind == HBYTES || t->kind == HDYN || t->kind == HTYPE || t->kind == HREF ||
+		t->kind == HABSTRACT || t->kind == HNULL || t->kind == HMETHOD ) {
+		*out_words = words + 1;
+		*out_pos = 1;
+		*out_nwords = (int)(sizeof(vdynamic) / HL_WSIZE);
+		*out_mark_bits = gc_box_mark_bits;
+		return 1;
+	}
+	return 2;
+}
+
 static int64 gc_evac_fixup_page( gc_pheader *ph ) {
 	int first = gc_allocator_first_block(ph);
 	int nbits = ph->block_count;
@@ -1144,14 +1218,12 @@ static int64 gc_evac_fixup_page( gc_pheader *ph ) {
 		while( bits ) {
 			int bid = base + gc_ctz64(bits);
 			bits &= bits - 1;
-			int size = gc_allocator_block_bytes(ph, bid);
-			if( !size ) continue;
 			void *block = gc_allocator_block(ph, bid);
 			hl_type *t = *(hl_type**)block;
 			if( t == &hlt_map ) {
 				void **mw = (void**)block;
 				void *old_cells = mw[1];
-				void *new_cells = gc_evac_lookup_fwd(old_cells);
+				void *new_cells = gc_evac_lookup_fwd_ex(old_cells, false);
 				if( new_cells ) {
 					ptrdiff_t delta = (char*)new_cells - (char*)old_cells;
 					if( mw[2] ) {
@@ -1167,7 +1239,7 @@ static int64 gc_evac_fixup_page( gc_pheader *ph ) {
 			void **words;
 			int pos, nwords;
 			unsigned int *mark_bits;
-			int mode = gc_move_decode_layout(ph, block, size, &words, &pos, &nwords, &mark_bits);
+			int mode = gc_move_decode_dyn_layout(ph, bid, block, &words, &pos, &nwords, &mark_bits);
 			if( mode != 1 ) continue;
 			while( pos < nwords ) {
 				if( mark_bits && (mark_bits[pos >> 5] & (1u << (pos & 31))) == 0 ) {
@@ -1177,7 +1249,7 @@ static int64 gc_evac_fixup_page( gc_pheader *ph ) {
 				}
 				void *p = *words;
 				if( p ) {
-					void *np = gc_evac_lookup_fwd(p);
+					void *np = gc_evac_lookup_fwd_ex(p, true);
 					if( np ) {
 						*words = np;
 						rewritten++;
