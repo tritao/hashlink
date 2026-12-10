@@ -722,7 +722,7 @@ static bool is_zero( void *ptr, int size ) {
 // lock here and has invalidated TLABs, so the budget needs no atomic bookkeeping.
 static bool gc_page_is_empty( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
-	return ph->bmp && is_zero(ph->bmp+(p->first_block>>3),((ph->block_count+7)>>3) - (p->first_block>>3));
+	return ph->released || (ph->bmp && is_zero(ph->bmp+(p->first_block>>3),((ph->block_count+7)>>3) - (p->first_block>>3)));
 }
 
 // A cursor points to a live list link, not a remembered head: allocations can
@@ -953,20 +953,40 @@ static void gc_call_finalizers(){
 	for(i=MEM_KIND_FINALIZER;i<GC_PAGE_SLOTS;i+=1<<PAGE_KIND_BITS) {
 		gc_pheader *ph = gc_pages[i];
 		while( ph ) {
-			int bid;
 			gc_allocator_page_data *p = &ph->alloc;
-			for(bid=p->first_block;bid<ph->block_count;bid++) {
-				int size = p->sizes[bid];
-				if( !size ) continue;
-				if( (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
-					unsigned char *ptr = ph->base + bid * p->block_size;
-					void *finalizer = *(void**)ptr;
-					p->sizes[bid] = 0;
-					if( finalizer )
-						((void(*)(void *))finalizer)(ptr);
-#					ifdef GC_DEBUG
-					memset(ptr,0xDD,size*p->block_size);
-#					endif
+			if( p->starts ) {
+				int count = ph->block_count;
+				int bid = gc_bits_next(p->starts,p->first_block,count);
+				while( bid < count ) {
+					int units = gc_lines_units_fast(ph,bid);
+					int next = gc_bits_next(p->starts,bid + units,count);
+					if( (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
+						unsigned char *ptr = ph->base + (size_t)bid * p->block_size;
+						void *finalizer = *(void**)ptr;
+						gc_lines_clear_units(ph,bid,units);
+						if( finalizer )
+							((void(*)(void *))finalizer)(ptr);
+#						ifdef GC_DEBUG
+						memset(ptr,0xDD,units * p->block_size);
+#						endif
+					}
+					bid = next;
+				}
+			} else {
+				int bid;
+				for(bid=p->first_block;bid<ph->block_count;bid++) {
+					int size = p->sizes[bid];
+					if( !size ) continue;
+					if( (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
+						unsigned char *ptr = ph->base + bid * p->block_size;
+						void *finalizer = *(void**)ptr;
+						p->sizes[bid] = 0;
+						if( finalizer )
+							((void(*)(void *))finalizer)(ptr);
+#						ifdef GC_DEBUG
+						memset(ptr,0xDD,size*p->block_size);
+#						endif
+					}
 				}
 			}
 			ph = ph->next_page;
@@ -982,7 +1002,8 @@ static void gc_allocator_before_mark( void ) {
 		gc_short_pages[pid] = p;
 		while( p ) {
 			p->bmp = p->mark_bmp;
-			MZERO(p->bmp,(p->block_count + 7) >> 3);
+			if( !p->released )
+				MZERO(p->bmp,(p->block_count + 7) >> 3);
 			p->alloc.need_flush = true;
 			p = p->next_page;
 		}
@@ -1028,6 +1049,23 @@ static int gc_allocator_get_block_id( gc_pheader *page, void *block ) {
 			return -1;
 	}
 	return bid;
+}
+
+// Mark-loop fast path: on a line page, checks `bmp` before `starts` so already-marked pointers (~80%)
+// never touch the `starts` bitmap. Returns the block id to claim (>= 0), or -1 if invalid or already marked.
+static HL_INLINE int gc_allocator_mark_bid( gc_pheader *page, void *block ) {
+#ifdef HL_GC_LINES
+	if( page->alloc.starts ) {
+		int offset = (int)((unsigned char*)block - page->base);
+		if( offset & (GC_ALIGN - 1) ) return -1;
+		int bid = offset >> GC_ALIGN_BITS;
+		if( bid < page->alloc.first_block || bid >= page->block_count ) return -1;
+		if( (*(volatile unsigned char*)&page->bmp[bid >> 3] & (1u << (bid & 7))) != 0 ) return -1;
+		if( !gc_bit_get(page->alloc.starts,bid) ) return -1;
+		return bid;
+	}
+#endif
+	return gc_allocator_get_block_id(page,block);
 }
 
 #ifdef GC_INTERIOR_POINTERS
@@ -1228,6 +1266,15 @@ static int gc_allocator_block_holding( gc_pheader *ph, size_t offset ) {
 static void gc_allocator_finalize_block( gc_pheader *ph, unsigned char *ptr ) {
 	gc_allocator_page_data *p = &ph->alloc;
 	int bid = (int)((ptr - ph->base) / p->block_size);
+	if( p->starts ) {
+		int units = gc_lines_units(ph,bid);
+		if( !units || (ph->bmp[bid>>3] & (1<<(bid&7))) ) return;
+		void *finalizer = *(void**)ptr;
+		gc_lines_clear_units(ph,bid,units);
+		if( finalizer )
+			((void(*)(void *))finalizer)(ptr);
+		return;
+	}
 	if( !p->sizes || !p->sizes[bid] || (ph->bmp[bid>>3] & (1<<(bid&7))) ) return;
 	void *finalizer = *(void**)ptr;
 	p->sizes[bid] = 0;

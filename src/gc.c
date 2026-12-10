@@ -264,7 +264,11 @@ static void gc_page_detach( gc_pheader *ph );
 #	define GC_TLAB_ALL_SLOTS	(GC_PAGE_CLASSES * GC_TLAB_SLOTS)
 // The bytes a refill reserves. Blocks freed before a collection leave the free lists in shorter runs; a larger buffer
 // keeps the refills that take the lock as rare.
+#ifdef HL_GC_LINES
+#	define GC_TLAB_RUN		16384
+#else
 #	define GC_TLAB_RUN		4096
+#endif
 // The largest object compiled code allocates inline (five words on 64 bits).
 #	define GC_JIT_INLINE_MAX	(5 * (int)sizeof(void*))
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1912,6 +1916,12 @@ static int gc_flush_mark( gc_mstack *stack ) {
 		while( ahead_count < GC_MARK_AHEAD && __current_stack[-1] ) {
 			void *next = *--__current_stack;
 			DRAM_PREFETCH(next);
+#ifdef HL_GC_LINES
+			{
+				uintptr_t raw = (uintptr_t)next;
+				DRAM_PREFETCH((unsigned char*)((raw & ~(uintptr_t)(GC_PAGE_SIZE - 1)) + GC_LINES_BITMAP_BYTES + ((raw & (GC_PAGE_SIZE - 1)) >> (GC_ALIGN_BITS + 3))));
+			}
+#endif
 			ahead[(ahead_first + ahead_count++) & (GC_MARK_AHEAD - 1)] = next;
 		}
 		if( !ahead_count ) break;
@@ -1974,7 +1984,7 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			if( !p ) continue;
 			page = GC_GET_PAGE(p);
 			if( !page || !INPAGE(p,page) ) continue;
-			int bid = gc_allocator_get_block_id(page,p);
+			int bid = gc_allocator_mark_bid(page,p);
 			if( bid >= 0 && atomic_bit_set(&page->bmp[bid>>3],1<<(bid&7)) ) {
 				if( MEM_HAS_PTR(page->page_kind) ) DRAM_PREFETCH(p);
 				GC_PUSH_GEN(p,page);

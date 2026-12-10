@@ -20,8 +20,8 @@
 #define GC_LINES_MAX		8192
 // The bytes each of a fixed 64 KB line page's two bitmaps takes (a bit per granule).
 #define GC_LINES_BITMAP_BYTES	((GC_PAGE_SIZE >> GC_ALIGN_BITS) >> 3)
-// The kinds HL_GC_LINES routes to line pages: every kind except finalizers, which still use per-block size tables.
-#define GC_LINES_KIND(kind)	((kind) != MEM_KIND_FINALIZER)
+// The kinds HL_GC_LINES routes to line pages: all kinds (DYNAMIC, RAW, NOPTR, FINALIZER).
+#define GC_LINES_KIND(kind)	1
 
 static int gc_lines_verify = -1;
 
