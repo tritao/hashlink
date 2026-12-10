@@ -40,6 +40,7 @@ typedef struct {
 #define GC_LINES_META_BYTES	(GC_LINES_PER_PAGE * (int)sizeof(gc_line_meta))
 // Non-zero marker passed in hl_jit_alloc_data.line_bitmap_bytes to signal interleaved line-meta layout.
 #define GC_LINES_BITMAP_BYTES	GC_LINES_META_BYTES
+#define GC_LIVE_LINES_UNKNOWN	0xFFFFu
 
 static int gc_lines_verify = -1;
 
@@ -141,6 +142,8 @@ static int gc_lines_layout( gc_pheader *ph ) {
 		hl_fatal("GC line page must be GC_PAGE_SIZE");
 	p->starts = ph->base;
 	p->ends = NULL;
+	p->live_lines = GC_LIVE_LINES_UNKNOWN;
+	p->was_empty = 0;
 	MZERO(p->starts,GC_LINES_META_BYTES);
 	int start_pos = GC_LINES_META_BYTES;
 	return start_pos + ((-start_pos) & (GC_LINE_BYTES - 1));
@@ -207,6 +210,33 @@ static int gc_lines_block_holding( gc_pheader *ph, int bid ) {
 	int start = gc_lines_prev_start(ph,bid,lowest);
 	if( start < 0 || start + gc_lines_units(ph,start) <= bid ) return -1;
 	return start;
+}
+
+// Fast count of lines holding at least one marked block start in `ph->bmp` (used before bmp is zeroed).
+static unsigned short gc_lines_count_live_from_bmp( gc_pheader *ph ) {
+	const unsigned char *bmp = ph->bmp;
+	if( !bmp ) return GC_LIVE_LINES_UNKNOWN;
+	int first_line = ph->alloc.first_block >> GC_LINE_GRANULE_BITS;
+	int lines = ph->block_count >> GC_LINE_GRANULE_BITS;
+	int live = 0;
+	int l = first_line;
+	while( l < lines ) {
+#ifdef HL_64
+		if( (l & 3) == 0 && l + 4 <= lines ) {
+			uint64_t bm4;
+			memcpy(&bm4, bmp + l * 2, 8);
+			if( bm4 == 0 ) {
+				l += 4;
+				continue;
+			}
+		}
+#endif
+		gc_line_bits m;
+		memcpy(&m, bmp + l * (int)sizeof(gc_line_bits), sizeof(gc_line_bits));
+		if( m ) live++;
+		l++;
+	}
+	return (unsigned short)live;
 }
 
 static void gc_lines_check( bool ok, gc_pheader *ph, const char *what ) {
@@ -335,6 +365,7 @@ static void gc_lines_flush( gc_pheader *ph, gc_freelist *fl ) {
 	if( run >= 0 )
 		freelist_append(fl,run << GC_LINE_GRANULE_BITS,(lines - run) << GC_LINE_GRANULE_BITS);
 	// Skip recycling nearly-full pages (>98.4% live, <1 KB free) so TLABs don't scatter across dense pages.
+	p->live_lines = (unsigned short)((lines - first_line) - free_lines);
 	if( free_lines < 8 )
 		fl->count = fl->current;
 	if( !gc_lines_verify ) return;

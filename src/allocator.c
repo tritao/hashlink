@@ -973,7 +973,12 @@ static void gc_allocator_release_empty_pages( int oc ) {
 static void gc_allocator_reset_page( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
 	if( p->sizes ) MZERO(p->sizes + p->first_block,ph->block_count - p->first_block);
-	if( p->starts ) MZERO(p->starts,GC_LINES_META_BYTES);
+	if( p->starts ) {
+		MZERO(p->starts,GC_LINES_META_BYTES);
+		p->live_lines = GC_LIVE_LINES_UNKNOWN;
+		p->was_empty = 0;
+	}
+	ph->has_unrewritable = 0;
 	int bits = p->free.size_bits;
 	free_freelist(&p->free);
 	alloc_freelist(&p->free,bits);
@@ -1088,10 +1093,23 @@ static void gc_allocator_before_mark( void ) {
 		gc_short_pages[pid] = GC_PID_PART(pid) == GC_LINES_PART ? NULL : p;
 		while( p ) {
 			p->bmp = p->mark_bmp;
+#ifdef HL_GC_LINES
+			if( p->alloc.starts ) {
+				if( p->released ) {
+					p->alloc.live_lines = GC_LIVE_LINES_UNKNOWN;
+					p->alloc.was_empty = 0;
+				} else if( p->alloc.need_flush ) {
+					unsigned short ll = gc_lines_count_live_from_bmp(p);
+					p->alloc.live_lines = ll;
+					p->alloc.was_empty = (ll == 0);
+				} else {
+					p->alloc.was_empty = 0;
+				}
+			}
+#endif
 			if( !p->released )
 				MZERO(p->bmp,(p->block_count + 7) >> 3);
 			p->alloc.need_flush = true;
-			p->has_evac_pins = 0;
 			p = p->next_page;
 		}
 	}
@@ -1523,17 +1541,12 @@ static int gc_allocator_evac_harvest_empty( void ) {
 		while( ph ) {
 			gc_pheader *next = ph->next_page;
 			if( (ph->page_kind == MEM_KIND_DYNAMIC || ph->page_kind == MEM_KIND_NOPTR) &&
-			    !ph->evac_cand && gc_page_is_empty(ph) ) {
+			    !ph->evac_cand && !ph->released && ph->alloc.was_empty ) {
 				gc_allocator_unlink_page(pid, ph);
-				if( !ph->released ) {
-					ph->next_page = gc_evac_free_pool;
-					ph->prev_page = NULL;
-					gc_evac_free_pool = ph;
-					harvested++;
-				} else {
-					free_freelist(&ph->alloc.free);
-					gc_free_page(ph);
-				}
+				ph->next_page = gc_evac_free_pool;
+				ph->prev_page = NULL;
+				gc_evac_free_pool = ph;
+				harvested++;
 			}
 			ph = next;
 		}
@@ -1573,8 +1586,11 @@ static gc_pheader *gc_allocator_evac_open_line_page_locked( int oc, int page_kin
 		ph->page_kind = page_kind;
 		ph->owner_class = oc;
 		ph->evac_cand = 0;
+		ph->has_unrewritable = 0;
 		ph->alloc.need_flush = true;
 		ph->alloc.allocated = 0;
+		ph->alloc.live_lines = GC_LIVE_LINES_UNKNOWN;
+		ph->alloc.was_empty = 0;
 		MZERO(ph->base, GC_LINES_META_BYTES);
 		memset(ph->bmp, 0, (size_t)((ph->block_count + 7) >> 3));
 		ph->prev_page = NULL;
@@ -1636,6 +1652,8 @@ static void gc_allocator_evac_end( void ) {
 			while( true ) {
 				tail->alloc.need_flush = true;
 				tail->alloc.allocated = 0;
+				tail->alloc.live_lines = GC_LIVE_LINES_UNKNOWN;
+				tail->alloc.was_empty = 0;
 				if( !tail->next_page ) break;
 				tail = tail->next_page;
 			}
@@ -1673,6 +1691,77 @@ static HL_INLINE bool gc_allocator_is_block_start( gc_pheader *ph, void *ptr ) {
 
 // Collects emptied candidate line pages whose physical RAM should be dropped immediately via
 // parallel madvise(MADV_DONTNEED) before mutators resume; the async sweeper unmaps excess VA.
+
+static HL_INLINE bool gc_allocator_is_line_page( gc_pheader *ph ) {
+#ifdef HL_GC_LINES
+	return ph->alloc.starts != NULL;
+#else
+	(void)ph;
+	return false;
+#endif
+}
+
+static HL_INLINE bool gc_allocator_line_stats( gc_pheader *ph, int *out_live_lines, int *out_usable_lines ) {
+#ifdef HL_GC_LINES
+	if( !ph->alloc.starts ) return false;
+	unsigned short ll = ph->alloc.live_lines;
+	if( ll == GC_LIVE_LINES_UNKNOWN || ll == 0 ) return false;
+	int usable = (ph->block_count - ph->alloc.first_block) >> GC_LINE_GRANULE_BITS;
+	if( usable <= 0 ) return false;
+	int live = (int)ll;
+	if( live > usable ) live = usable;
+	*out_live_lines = live;
+	*out_usable_lines = usable;
+	return true;
+#else
+	(void)ph; (void)out_live_lines; (void)out_usable_lines;
+	return false;
+#endif
+}
+
+static HL_INLINE int gc_allocator_evac_resolve( gc_pheader *page, void *p, void **out_old_ptr, ptrdiff_t *out_off ) {
+#ifdef HL_GC_LINES
+	if( page->alloc.starts ) {
+		int offset = (int)((unsigned char*)p - page->base);
+		if( (offset & (GC_ALIGN - 1)) == 0 ) {
+			int bid = offset >> GC_ALIGN_BITS;
+			if( bid < page->alloc.first_block || bid >= page->block_count ) return -1;
+			if( gc_lines_has_start(page, bid) ) {
+				*out_old_ptr = p;
+				*out_off = 0;
+				return bid;
+			}
+			if( page->page_kind != MEM_KIND_NOPTR ) return -1;
+			bid = gc_lines_block_holding(page, bid);
+			if( bid < 0 ) return -1;
+			void *base = page->base + ((size_t)bid << GC_ALIGN_BITS);
+			*out_old_ptr = base;
+			*out_off = (char*)p - (char*)base;
+			return bid;
+		}
+		if( page->page_kind != MEM_KIND_NOPTR ) return -1;
+		int bid = gc_lines_block_holding(page, offset >> GC_ALIGN_BITS);
+		if( bid < 0 ) return -1;
+		void *base = page->base + ((size_t)bid << GC_ALIGN_BITS);
+		*out_old_ptr = base;
+		*out_off = (char*)p - (char*)base;
+		return bid;
+	}
+#endif
+	int bid = gc_allocator_get_block_id(page, p);
+	if( bid >= 0 ) {
+		*out_old_ptr = p;
+		*out_off = 0;
+		return bid;
+	}
+	if( page->page_kind != MEM_KIND_NOPTR ) return -1;
+	bid = gc_allocator_block_holding(page, (size_t)((unsigned char*)p - page->base));
+	if( bid < 0 ) return -1;
+	void *base = gc_allocator_block(page, bid);
+	*out_old_ptr = base;
+	*out_off = (char*)p - (char*)base;
+	return bid;
+}
 
 // Fast Pass 3 check: true iff `p` is a valid block start on candidate page `tp` whose mark bit was cleared (moved).
 static HL_INLINE bool gc_allocator_evac_is_moved( gc_pheader *tp, void *p, bool precise ) {

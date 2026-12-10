@@ -42,5 +42,9 @@ typedef struct {
 	// A line page's block extents (allocator_lines.c); NULL on other pages.
 	unsigned char *starts;
 	unsigned char *ends;
+	// Live line count from the previous collection (0xFFFF = newly allocated / unknown).
+	unsigned short live_lines;
+	// Set in gc_allocator_before_mark when a resident line page was already completely empty before mark.
+	unsigned char was_empty;
 } gc_allocator_page_data;
 #endif

@@ -113,7 +113,9 @@ static int_val gc_hash( void *ptr ) {
 // instances die together, so their pages empty together. They are never retired and never counted for an owner.
 #define GC_LIFETIME_CLASSES	8
 #define GC_LIFETIME_FIRST	(GC_OWNER_CLASSES + 2)
-#define GC_PAGE_CLASSES		(GC_LIFETIME_FIRST + GC_LIFETIME_CLASSES)
+// Segregated class for unowned unrewritable MEM_KIND_DYNAMIC blocks (HVIRTUAL, mode-2) so pre-mark pinning scans only them.
+#define GC_UNREWRITABLE_CLASS	(GC_LIFETIME_FIRST + GC_LIFETIME_CLASSES)
+#define GC_PAGE_CLASSES		(GC_UNREWRITABLE_CLASS + 1)
 
 #if defined(HL_DEBUG) && !defined(HL_CONSOLE)
 #	define GC_DEBUG
@@ -157,6 +159,8 @@ struct _gc_pheader {
 	unsigned char *young_revived;
 	// Lazy 2-bit per-block identity-hash state (gc_move.c); NULL until a block on this page is hashed.
 	unsigned char *id_hash_state;
+	// Transient 2-bit per-block evacuation state (gc_move.c); allocated only for candidate pages during evacuating mark.
+	unsigned char *evac_state;
 	int page_size;
 	int page_kind;
 	// The owner class whose lists hold the page (see allocator.c).
@@ -165,10 +169,10 @@ struct _gc_pheader {
 	int block_count;
 	// The page's memory went back to the OS while it sat empty; cleared once it is handed out again.
 	unsigned char released;
-	// Marked as an evacuation source page during Phase 5a / HL_GC_MOVE_STRESS (gc_move.c).
+	// Marked as an evacuation source page during single-pass evacuating mark / HL_GC_MOVE_STRESS (gc_move.c).
 	unsigned char evac_cand;
-	// Set during full mark when a MEM_KIND_DYNAMIC page holds a block needing Pass 1 pin scanning (HVIRTUAL, mode-2, or interior NOPTR ptr).
-	unsigned char has_evac_pins;
+	// Set at allocation time when a MEM_KIND_DYNAMIC page receives an HVIRTUAL or unlayouted/conservative block.
+	unsigned char has_unrewritable;
 	gc_allocator_page_data alloc;
 	gc_pheader *next_page;
 	// The allocator's page lists are doubly linked; a free page header uses next_page only.
@@ -1548,6 +1552,26 @@ static void gc_check_stack( void ) {
 #define gc_check_stack()
 #endif
 
+static HL_INLINE bool gc_type_is_unrewritable( hl_type *t ) {
+	if( !t ) return true;
+	if( t->kind == HVIRTUAL ) return true;
+	if( t->mark_bits && t->kind != HFUN ) return false;
+	if( t == &hlt_array_storage ) return false;
+	if( t->kind == HFUN ) return false;
+	if( t->kind == HBYTES || t->kind == HDYN || t->kind == HTYPE || t->kind == HREF ||
+		t->kind == HABSTRACT || t->kind == HNULL || t->kind == HMETHOD ) return false;
+	return true;
+}
+
+static HL_INLINE void gc_note_alloc_type( void *ptr, hl_type *t, int kind ) {
+	if( kind != MEM_KIND_DYNAMIC ) return;
+	if( gc_type_is_unrewritable(t) ) {
+		gc_pheader *ph = GC_GET_PAGE(ptr);
+		if( ph && !ph->has_unrewritable )
+			ph->has_unrewritable = 1;
+	}
+}
+
 #ifdef GC_ALLOC_FAST_SUPPORTED
 // Keep special allocation modes and refill bookkeeping out of the small-allocation entry's stack frame.
 static GC_ALLOC_NOINLINE void *gc_alloc_gen_owner_full( hl_type *t, int size, int flags, void *owner ) {
@@ -1565,10 +1589,16 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 	gc_check_stack();
 	// Owned allocations take the same paths as unowned ones, in their owner's pages. An owner that is not
 	// registered yet (-1) registers under the lock below.
-	int oc = owner == NULL ? 0 : gc_owner_class_lookup(owner);
+	int oc = owner == NULL
+		? (((flags & PAGE_KIND_MASK) == MEM_KIND_DYNAMIC && gc_type_is_unrewritable(t)) ? GC_UNREWRITABLE_CLASS : 0)
+		: gc_owner_class_lookup(owner);
 #	ifdef GC_TLAB
 	hl_thread_info *th = oc < 0 ? NULL : gc_tlab_thread(size,flags);
-	if( th ) return gc_tlab_alloc(th,size,flags,oc);
+	if( th ) {
+		ptr = gc_tlab_alloc(th,size,flags,oc);
+		gc_note_alloc_type(ptr,t,flags & PAGE_KIND_MASK);
+		return ptr;
+	}
 #	endif
 	gc_global_lock(true);
 	gc_free_batch_flush_own();
@@ -1663,13 +1693,16 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 #endif
 	}
 	hl_track_call(HL_TRACK_ALLOC, on_alloc(t,size,flags,ptr));
+	gc_note_alloc_type(ptr,t,flags & PAGE_KIND_MASK);
 	return ptr;
 }
 
 #ifdef GC_ALLOC_FAST_SUPPORTED
 void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 	if( gc_alloc_fast && size > 0 ) {
-		int oc = owner == NULL ? 0 : gc_owner_class_lookup(owner);
+		int oc = owner == NULL
+			? (((flags & PAGE_KIND_MASK) == MEM_KIND_DYNAMIC && gc_type_is_unrewritable(t)) ? GC_UNREWRITABLE_CLASS : 0)
+			: gc_owner_class_lookup(owner);
 		hl_thread_info *th = oc < 0 ? NULL : gc_tlab_thread(size,flags);
 		if( th ) {
 			int kind = flags & PAGE_KIND_MASK;
@@ -1683,6 +1716,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 				slot->cur = ptr + block;
 				gc_lines_mark_extent(ptr,block);
 				gc_tlab_clear(ptr,size,flags,block);
+				gc_note_alloc_type(ptr,t,kind);
 				return ptr;
 			}
 			gc_tlab_stash *stash = GC_TLAB_STASHES(th)[index];
@@ -1695,6 +1729,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 					stash->next++;
 					gc_lines_mark_extent(s,block);
 					gc_tlab_clear(s,size,flags,block);
+					gc_note_alloc_type(s,t,kind);
 					return s;
 				}
 			}
@@ -1707,6 +1742,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 			if( ptr < slot->end ) {
 				slot->cur = ptr + block;
 				gc_tlab_clear(ptr,size,flags,block);
+				gc_note_alloc_type(ptr,t,kind);
 				return ptr;
 			}
 			// A used-up buffer moves to its next stashed run without the lock: on a fragmented heap most refills are these.
@@ -1717,6 +1753,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 				stash->next++;
 				slot->cur = ptr + block;
 				gc_tlab_clear(ptr,size,flags,block);
+				gc_note_alloc_type(ptr,t,kind);
 				return ptr;
 			}
 #endif
@@ -1989,7 +2026,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			if( t->mark_bits && t->kind != HFUN ) {
 				mark_bits = t->mark_bits;
 				precise_slots = true;
-				if( t->kind == HVIRTUAL ) src_page->has_evac_pins = 1;
 				if( t->kind == HOBJ || t->kind == HSTRUCT ) {
 					size = t->obj->rt ? t->obj->rt->size : gc_allocator_fast_block_size(page, block);
 					if( hl_gc_card_table ) gc_young_note_old(block,size);
@@ -2042,7 +2078,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 				block++;
 				pos++;
 			} else {
-				src_page->has_evac_pins = 1;
 				size = gc_allocator_fast_block_size(page, block);
 				if( hl_gc_card_table ) gc_young_note_old(block,size);
 				nwords = size / HL_WSIZE;
@@ -2075,8 +2110,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 					if( MEM_HAS_PTR(page->page_kind) ) DRAM_PREFETCH(p);
 					GC_PUSH_GEN(p,page);
 				}
-			} else if( bid == -2 ) {
-				src_page->has_evac_pins = 1;
 			}
 		}
 	}
@@ -2135,22 +2168,25 @@ HL_API double hl_gc_trigger_bytes( void ) {
 // Marks what the roots, the pinned lists and the threads' stacks and registers reach, and everything reachable from
 // that and from the blocks already pushed. A block that is already marked is not followed again.
 static void gc_mark_from_roots() {
-	GC_STACK_BEGIN(&global_mark_stack);
 	int i;
-	for(i=0;i<gc_roots_count;i++) {
-		void *p = *gc_roots[i];
-		gc_pheader *page;
-		if( !p ) continue;
-		page = GC_GET_PAGE(p);
-		if( !page || !INPAGE(p,page) ) continue; // the value was set to a not gc allocated ptr
-		int bid = gc_allocator_get_block_id(page, p);
-		if( bid >= 0 && (page->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
-			page->bmp[bid>>3] |= 1<<(bid&7);
-			GC_PUSH_GEN(p,page);
+	if( gc_evac_active ) {
+		gc_evac_mark_roots();
+	} else {
+		GC_STACK_BEGIN(&global_mark_stack);
+		for(i=0;i<gc_roots_count;i++) {
+			void *p = *gc_roots[i];
+			gc_pheader *page;
+			if( !p ) continue;
+			page = GC_GET_PAGE(p);
+			if( !page || !INPAGE(p,page) ) continue; // the value was set to a not gc allocated ptr
+			int bid = gc_allocator_get_block_id(page, p);
+			if( bid >= 0 && (page->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
+				page->bmp[bid>>3] |= 1<<(bid&7);
+				GC_PUSH_GEN(p,page);
+			}
 		}
+		GC_STACK_END();
 	}
-
-	GC_STACK_END();
 
 	for(gc_pinned_list *l=gc_pinned_lists;l;l=l->next)
 		gc_mark_stack(l->values,l->values + l->count);
@@ -2182,9 +2218,12 @@ static int64 gc_count_marked_bytes( bool allocated_only ) {
 static void gc_mark_drain() {
 	int i;
 	gc_mstack *st = &global_mark_stack;
-	if( gc_mark_threads <= 1 )
-		gc_flush_mark(st);
-	else {
+	if( gc_mark_threads <= 1 ) {
+		if( gc_evac_active )
+			gc_flush_mark_evac(st, 0);
+		else
+			gc_flush_mark(st);
+	} else {
 		gc_dispatch_mark(st, true);
 		if( GC_STACK_COUNT(st) > 0 )
 			hl_fatal("assert");
@@ -2196,7 +2235,7 @@ static void gc_mark_drain() {
 		}
 	}
 	// a young collection counts what it marked itself, on the pages that changed
-	if( !gc_young_collecting ) gc_marked_bytes = gc_young_enabled || gc_measure_level ? gc_count_marked_bytes(false) : 0;
+	if( !gc_young_collecting && !gc_evac_active ) gc_marked_bytes = gc_young_enabled || gc_measure_level ? gc_count_marked_bytes(false) : 0;
 }
 
 /*
@@ -2279,16 +2318,22 @@ static void gc_free_verify_after_full_mark( void ) {
 static void gc_mark() {
 	gc_young_before_full_mark();
 	gc_allocator_before_mark();
+	if( (gc_move_stress || gc_evac_mode) && !gc_cards_verify )
+		gc_evac_prepare(gc_move_stress != 0);
 	gc_measure_stamps[2] = gc_measure_now();
 	gc_mark_from_roots();
 	gc_measure_stamps[3] = gc_measure_now();
 	gc_mark_drain();
+	if( gc_evac_active ) {
+		gc_evac_finish();
+		if( gc_young_enabled || gc_measure_level )
+			gc_marked_bytes = gc_count_marked_bytes(false);
+	}
 	gc_measure_stamps[4] = gc_measure_now();
 	gc_free_verify_after_full_mark();
 	gc_measure_after_mark();
 	gc_cards_after_mark();
 	gc_young_after_full_mark();
-	if( (gc_move_stress || gc_evac_mode) && !gc_cards_verify ) gc_evacuate(gc_move_stress != 0);
 	gc_allocator_after_mark();
 	gc_move_after_full_mark();
 }
@@ -2890,6 +2935,8 @@ static void mark_thread_main( void *param ) {
 		hl_semaphore_acquire(inf->ready);
 		if( gc_parallel_fn )
 			gc_parallel_fn(index, gc_parallel_ctx);
+		else if( gc_evac_active )
+			inf->mark_count += gc_flush_mark_evac(&inf->stack, index);
 		else
 			inf->mark_count += gc_flush_mark(&inf->stack);
 		hl_condition_acquire(mark_completion);
