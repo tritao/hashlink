@@ -107,7 +107,7 @@ static unsigned int hl_map_walk_mark_bits[1] = {
 };
 static hl_type hlt_map_walk = { .kind = HABSTRACT, .abs_name = USTR("hl_map_walk"), .mark_bits = hl_map_walk_mark_bits };
 
-// Common header layout shared by every t_map instantiation in maps.h (`nexts` is an interior pointer into `cells`).
+// Common header layout shared by every t_map instantiation in maps.h (`nexts` and `entries` are interior pointers into `cells`).
 typedef struct {
 	hl_type *t;
 	void *cells;
@@ -123,7 +123,6 @@ typedef struct {
 
 static unsigned int hl_map_header_mark_bits[1] = {
 	(1u << (offsetof(hl_map_header,cells) / sizeof(void*))) |
-	(1u << (offsetof(hl_map_header,entries) / sizeof(void*))) |
 	(1u << (offsetof(hl_map_header,values) / sizeof(void*))) |
 	(1u << (offsetof(hl_map_header,walk) / sizeof(void*)))
 };
@@ -430,8 +429,9 @@ static vdynamic *hl_hofilter( vdynamic *key ) {
 #define _MNAME(n)	hl_ho##n
 #define _MMATCH(c)	_MVAL_ARR(m)[c].key == key
 #define _MKEY(m,c)	_MVAL_ARR(m)[c].key
-#define	_MSET(c)	hl_gc_store_ref(&_MVAL_ARR(m)[c].key,key,&hlt_key)
+#define _MSET(c)	hl_gc_store_ref(&_MVAL_ARR(m)[c].key,key,&hlt_key)
 #define _MERASE(c)  hl_gc_store_ref(&_MVAL_ARR(m)[c].key,NULL,&hlt_key)
+#define _MNO_ENTRIES
 
 #include "maps.h"
 

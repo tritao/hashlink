@@ -1140,9 +1140,16 @@ static int64 gc_evac_fixup_page( gc_pheader *ph ) {
 				void **mw = (void**)block;
 				void *old_cells = mw[1];
 				void *new_cells = gc_evac_lookup_fwd(old_cells);
-				if( new_cells && mw[2] ) {
-					mw[2] = (char*)mw[2] + ((char*)new_cells - (char*)old_cells);
-					rewritten++;
+				if( new_cells ) {
+					ptrdiff_t delta = (char*)new_cells - (char*)old_cells;
+					if( mw[2] ) {
+						mw[2] = (char*)mw[2] + delta;
+						rewritten++;
+					}
+					if( mw[3] ) {
+						mw[3] = (char*)mw[3] + delta;
+						rewritten++;
+					}
 				}
 			}
 			void **words;

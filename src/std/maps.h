@@ -133,10 +133,21 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 	int ndrops = 0;
 	// The storage goes where the map is.
 	void *home = hl_gc_owner_of(m);
-	hl_gc_store_ref(&m->entries,(t_entry*)hl_gc_alloc_gen_owner(&hlt_bytes,maxentries * sizeof(t_entry),MEM_KIND_NOPTR,home),&hlt_bytes);
+	int csize = (ncells + maxentries) * ksize;
+#ifdef _MNO_ENTRIES
+	int total = csize;
+#else
+	int eoff = (csize + 7) & ~7;
+	int total = eoff + maxentries * (int)sizeof(t_entry);
+#endif
 	hl_gc_store_ref(&m->values,_MNAME(alloc_values)(maxentries,home),&hlt_bytes);
-	hl_gc_store_ref(&m->cells,hl_gc_alloc_gen_owner(&hlt_bytes,(ncells + maxentries) * ksize,MEM_KIND_NOPTR,home),&hlt_bytes);
-	hl_gc_store_ref(&m->nexts,(signed char*)m->cells + ncells * ksize,&hlt_bytes);
+	hl_gc_store_ref(&m->cells,hl_gc_alloc_gen_owner(&hlt_bytes,total,MEM_KIND_NOPTR,home),&hlt_bytes);
+	m->nexts = (signed char*)m->cells + ncells * ksize;
+#ifdef _MNO_ENTRIES
+	m->entries = NULL;
+#else
+	m->entries = (t_entry*)((signed char*)m->cells + eoff);
+#endif
 	m->ncells = ncells;
 	m->maxentries = maxentries;
 	memset(m->cells,0xFF,ncells * ksize);
@@ -147,7 +158,9 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 		}
 		unsigned int hash = _MREHASH(o,c);
 		int ckey = (int)(hash & (unsigned)(ncells - 1));
+#ifndef _MNO_ENTRIES
 		memcpy((char*)m->entries + n * sizeof(t_entry),(char*)o->entries + c * sizeof(t_entry),sizeof(t_entry));
+#endif
 		_MVAL_ARR(m)[n] = _MVAL_ARR(o)[c];
 		_MSETNEXT(m,n,_MINDEX(m,ckey));
 		_MSETINDEX(m,ckey,n);
@@ -314,7 +327,9 @@ HL_PRIM void _MNAME(clear)( t_map *m ) {
 	if( m->values && m->maxentries <= _MCLEAR_KEEP_ENTRIES ) {
 		int ksize = _MSMALL(m) ? 1 : sizeof(int);
 		memset(m->cells,0xFF,m->ncells * ksize);
+#ifndef _MNO_ENTRIES
 		memset(m->entries,0,m->maxentries * sizeof(t_entry));
+#endif
 		memset(_MVAL_ARR(m),0,m->maxentries * sizeof(t_value));
 		hl_gc_record_write(_MVAL_ARR(m),m->maxentries * sizeof(t_value));
 		m->nentries = 0;
@@ -336,15 +351,24 @@ HL_PRIM t_map *_MNAME(copy)( t_map *m ) {
 	if( !m->values )
 		return c;
 	int ksize = _MSMALL(m) ? 1 : sizeof(int);
-	hl_gc_store_ref(&c->entries,(t_entry*)hl_gc_alloc_noptr(m->maxentries * sizeof(t_entry)),&hlt_bytes);
-	memcpy(c->entries,m->entries,m->maxentries * sizeof(t_entry));
+	int csize = (m->ncells + m->maxentries) * ksize;
+#ifdef _MNO_ENTRIES
+	int total = csize;
+#else
+	int eoff = (csize + 7) & ~7;
+	int total = eoff + m->maxentries * (int)sizeof(t_entry);
+#endif
 	hl_gc_store_ref(&c->values,_MNAME(alloc_values)(m->maxentries,NULL),&hlt_bytes);
 	memcpy(_MVAL_ARR(c),_MVAL_ARR(m),m->maxentries * sizeof(t_value));
 	hl_gc_record_write(_MVAL_ARR(c),m->maxentries * sizeof(t_value));
-	hl_gc_store_ref(&c->cells,hl_gc_alloc_noptr((m->ncells + m->maxentries) * ksize),&hlt_bytes);
-	hl_gc_store_ref(&c->nexts,(signed char*)c->cells + m->ncells * ksize,&hlt_bytes);
-	memcpy(c->cells,m->cells,m->ncells * ksize);
-	memcpy(c->nexts,m->nexts,m->maxentries * ksize);
+	hl_gc_store_ref(&c->cells,hl_gc_alloc_noptr(total),&hlt_bytes);
+	c->nexts = (signed char*)c->cells + m->ncells * ksize;
+#ifdef _MNO_ENTRIES
+	c->entries = NULL;
+#else
+	c->entries = (t_entry*)((signed char*)c->cells + eoff);
+#endif
+	memcpy(c->cells,m->cells,total);
 	return c;
 }
 
@@ -411,3 +435,4 @@ HL_PRIM int _MNAME(size)( t_map *m ) {
 #undef _MVAL_ARR
 #undef _MVALUES_NOPTR
 #undef _MSCALAR
+#undef _MNO_ENTRIES
