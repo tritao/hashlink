@@ -1656,37 +1656,42 @@ static HL_INLINE gc_pheader *gc_allocator_evac_saved_head( int pid ) {
 	return gc_evac_saved_pages[pid];
 }
 
-// Immediately releases emptied line pages synchronously after Pass 4: retains up to 64 MB
-// via madvise(MADV_DONTNEED) (zero RSS, zero munmap/mmap churn) and unmaps the excess.
-static int gc_allocator_reclaim_empty_lines( bool evac_only ) {
+static HL_INLINE bool gc_allocator_is_block_start( gc_pheader *ph, void *ptr ) {
+#ifdef HL_GC_LINES
+	if( ph->alloc.starts ) {
+		size_t off = (size_t)((unsigned char*)ptr - ph->base);
+		if( off & (GC_ALIGN - 1) ) return false;
+		int bid = (int)(off >> GC_ALIGN_BITS);
+		return bid >= ph->alloc.first_block && bid < ph->block_count && gc_lines_has_start(ph, bid);
+	}
+#endif
+	return gc_allocator_get_block_id(ph, ptr) >= 0;
+}
+
+// Collects emptied candidate line pages whose physical RAM should be dropped immediately via
+// parallel madvise(MADV_DONTNEED) before mutators resume; the async sweeper unmaps excess VA.
+static int gc_allocator_collect_empty_evac( gc_pheader ***out_pages ) {
 #ifndef HL_GC_LINES
-	(void)evac_only;
+	*out_pages = NULL;
 	return 0;
 #else
-	int freed = 0;
-	int64 retained = 0;
-	const int64 retain_cap = 64LL << 20;
+	int cap = 256, count = 0;
+	gc_pheader **list = (gc_pheader**)malloc(sizeof(gc_pheader*) * (size_t)cap);
+	if( !list ) out_of_memory("gc evac release list");
 	for(int pid = 0; pid < GC_PAGE_SLOTS; pid++) {
 		if( GC_PID_PART(pid) != GC_LINES_PART ) continue;
-		gc_pheader *ph = gc_pages[pid];
-		while( ph ) {
-			gc_pheader *next = ph->next_page;
-			if( (ph->page_kind == MEM_KIND_DYNAMIC || ph->page_kind == MEM_KIND_NOPTR) &&
-			    (!evac_only || ph->evac_cand) && gc_page_is_empty(ph) ) {
-				ph->evac_cand = 0;
-				if( retained + ph->page_size <= retain_cap ) {
-					retained += ph->page_size;
-					if( !ph->released ) gc_release_page_memory(ph);
-				} else {
-					gc_allocator_unlink_page(pid, ph);
-					free_freelist(&ph->alloc.free);
-					gc_free_page(ph);
+		for(gc_pheader *ph = gc_pages[pid]; ph; ph = ph->next_page) {
+			if( ph->evac_cand && !ph->released && gc_page_is_empty(ph) ) {
+				if( count == cap ) {
+					cap *= 2;
+					list = (gc_pheader**)realloc(list, sizeof(gc_pheader*) * (size_t)cap);
+					if( !list ) out_of_memory("gc evac release list");
 				}
-				freed++;
+				list[count++] = ph;
 			}
-			ph = next;
 		}
 	}
-	return freed;
+	*out_pages = list;
+	return count;
 #endif
 }
