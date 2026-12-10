@@ -39,6 +39,8 @@ static const jit_intrinsic_entry jit_intrinsics[] = {
 	{ "std", "span_get_u16", INTR_SPAN_GET_U16, 2, { M_PTR, M_I32 }, M_I32, false },
 	{ "std", "span_get_i16", INTR_SPAN_GET_I16, 2, { M_PTR, M_I32 }, M_I32, false },
 	{ "std", "span_get_i32", INTR_SPAN_GET, 2, { M_PTR, M_I32 }, M_I32, false },
+	{ "std", "span_get_i64", INTR_SPAN_GET, 2, { M_PTR, M_I32 }, M_PTR, false },
+	{ "std", "span_get_f32", INTR_SPAN_GET, 2, { M_PTR, M_I32 }, M_F32, false },
 	{ "std", "span_get_f64", INTR_SPAN_GET, 2, { M_PTR, M_I32 }, M_F64, false },
 };
 

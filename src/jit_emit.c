@@ -1051,6 +1051,24 @@ static void emit_dyn_cast( emit_ctx *ctx, ereg v, hl_type *t, vreg *dst ) {
 		patch_jump(ctx, jend);
 		return;
 	}
+	if( t->kind == HDYN && (dt->kind == HOBJ || dt->kind == HENUM || dt->kind == HARRAY) ) {
+		// Fast path: null or exact runtime type match avoids stack spill and C call to hl_dyn_castp.
+		emit_test(ctx, v, OJNull);
+		int jnull = emit_jump(ctx, true);
+		emit_cmp(ctx, LOAD_MEM_PTR(v, 0), LOAD_CONST_PTR(dt), OJEq);
+		int jmatch = emit_jump(ctx, true);
+		ereg st = emit_gen_size(ctx, ALLOC_STACK, HL_WSIZE);
+		STORE_MEM(st, 0, v);
+		ereg args[3] = { st, LOAD_CONST_PTR(t), LOAD_CONST_PTR(dt) };
+		ereg r = emit_native_call(ctx, hl_dyn_castp, args, 3, dt);
+		STORE(dst, r);
+		int jend = emit_jump(ctx, false);
+		patch_jump(ctx, jnull);
+		patch_jump(ctx, jmatch);
+		STORE(dst, v);
+		patch_jump(ctx, jend);
+		return;
+	}
 	bool need_dyn = dyn_need_type(dt);
 	ereg st = emit_gen_size(ctx, ALLOC_STACK, HL_WSIZE);
 	STORE_MEM(st, 0, v);

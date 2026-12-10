@@ -1126,7 +1126,7 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,byte_count(ctx->code)); W(0);
 			emit_mov(ctx,RTMP,MK_ADDR(REG_REG(array),data_offset),M_PTR);
 			ereg d = IS_REG(out) ? out : get_tmp(mode);
-			int reg = REG_REG(d) - (mode == M_F64 ? 64 : 0);
+			int reg = REG_REG(d) - (IS_FLOAT(mode) ? 64 : 0);
 			int idx = REG_REG(index);
 			if( op == OJitSpanGetU8 || op == OJitSpanGetI8 || op == OJitSpanGetU16 || op == OJitSpanGetI16 ) {
 				B(0x41 | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0));
@@ -1134,13 +1134,14 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 				B(op == OJitSpanGetU8 ? 0xB6 : op == OJitSpanGetI8 ? 0xBE : op == OJitSpanGetU16 ? 0xB7 : 0xBF);
 				MOD_RM(0,reg,4); SIB((op == OJitSpanGetU8 || op == OJitSpanGetI8) ? 1 : 2,idx,R11);
 			} else {
-				if( mode == M_F64 ) B(0xF2);
+				if( mode == M_F64 ) B(0xF2); else if( mode == M_F32 ) B(0xF3);
 				B((mode == M_PTR ? 0x49 : 0x41) | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0));
-				if( mode == M_F64 ) { B(0x0F); B(0x10); } else B(0x8B);
+				if( IS_FLOAT(mode) ) { B(0x0F); B(0x10); } else B(0x8B);
+				int scale = (mode == M_I32 || mode == M_F32) ? 4 : 8;
 				if( span ) {
-					MOD_RM(0,reg,4); SIB(mode == M_I32 ? 4 : 8,idx,R11);
+					MOD_RM(0,reg,4); SIB(scale,idx,R11);
 				} else {
-					MOD_RM(1,reg,4); SIB(mode == M_I32 ? 4 : 8,idx,R11); B(HL_WSIZE);
+					MOD_RM(1,reg,4); SIB(scale,idx,R11); B(HL_WSIZE);
 				}
 			}
 			if( save_index ) EMIT(_POP,index_tmp,UNUSED,M_PTR);
