@@ -459,6 +459,14 @@ static int dcompare( double a, double b ) {
 HL_PRIM int hl_ptr_compare( vdynamic *a, vdynamic *b ) {
 	if( a == b )
 		return 0;
+	if( a == NULL )
+		return -1;
+	if( b == NULL )
+		return 1;
+	unsigned int ha = hl_gc_identity_hash(a);
+	unsigned int hb = hl_gc_identity_hash(b);
+	if( ha != hb )
+		return ha < hb ? -1 : 1;
 	return a > b ? 1 : -1;
 }
 
@@ -499,9 +507,9 @@ HL_PRIM int hl_dyn_compare( vdynamic *a, vdynamic *b ) {
 	case TK2(HSTRUCT,HSTRUCT):
 		if( a->t->obj->rt->compareFun )
 			return a->t->obj->rt->compareFun(a,b);
-		return a > b ? 1 : -1;
+		return hl_ptr_compare(a,b);
 	case TK2(HENUM,HENUM):
-		return a > b ? 1 : -1;
+		return hl_ptr_compare(a,b);
 	case TK2(HTYPE,HTYPE):
 	case TK2(HBYTES,HBYTES):
 		return a->v.ptr != b->v.ptr;

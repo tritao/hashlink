@@ -155,6 +155,8 @@ struct _gc_pheader {
 	void *cards;
 	// HL_GC_YOUNG_VERIFY's: a bit per block that a stale word marked while it was free
 	unsigned char *young_revived;
+	// Lazy 2-bit per-block identity-hash state (gc_move.c); NULL until a block on this page is hashed.
+	unsigned char *id_hash_state;
 	int page_size;
 	int page_kind;
 	// The owner class whose lists hold the page (see allocator.c).
@@ -216,6 +218,8 @@ static void gc_young_note_old( void *block, int size );
 static void gc_young_before_full_mark( void );
 static void gc_young_after_full_mark( void );
 static void gc_young_init( void );
+// gc_move.c: stable identity hash, native pin table, and movability classification.
+static void gc_move_free_page( gc_pheader *ph );
 static bool gc_young_collecting;
 // allocation between two young collections when HL_GC_YOUNG_TRIGGER sets it; 0: at the collector's own trigger
 static int64 gc_young_trigger = 0;
@@ -996,6 +1000,7 @@ static void gc_page_detach( gc_pheader *ph ) {
 	gc_young_free_page(ph);
 	// a page that leaves the heap holds no old block when it comes back
 	gc_cards_free_page(ph);
+	gc_move_free_page(ph);
 }
 
 static void gc_free_page( gc_pheader *ph ) {
@@ -2035,6 +2040,7 @@ static void gc_mark_stack( void *start, void *end ) {
 
 #include "gc_measure.c"
 #include "gc_cards.c"
+#include "gc_move.c"
 
 /*
 	The write barrier of stores the runtime's C code makes (gc_write.h) and of those compiled code makes when no card
@@ -2081,6 +2087,7 @@ static void gc_mark_from_roots() {
 
 	for(gc_pinned_list *l=gc_pinned_lists;l;l=l->next)
 		gc_mark_stack(l->values,l->values + l->count);
+	gc_move_mark_pinned();
 
 	// scan threads stacks & registers
 	for(i=0;i<gc_threads.count;i++) {
@@ -2215,6 +2222,7 @@ static void gc_mark() {
 	gc_cards_after_mark();
 	gc_young_after_full_mark();
 	gc_allocator_after_mark();
+	gc_move_after_full_mark();
 }
 
 static void count_free_memory( gc_pheader *page, int size ) {

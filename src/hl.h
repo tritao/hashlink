@@ -986,6 +986,16 @@ HL_API void *hl_gc_find_referrer( void *target, void *skip, int *offset, bool *t
 HL_API double hl_gc_trigger_bytes( void );
 HL_API bool hl_is_gc_ptr( void *ptr );
 HL_API int hl_gc_get_memsize( void *ptr );
+/** Address-independent identity hash stable across block moves (gc_move.c). */
+HL_API unsigned int hl_gc_identity_hash( void *ptr );
+/** Updates identity-hash tracking when a block is copied from `old_ptr` to `new_ptr` during evacuation. */
+HL_API void hl_gc_move_record_relocation( void *old_ptr, void *new_ptr );
+/** Refcounted native pin: keeps the block containing `ptr` alive and non-movable until matching `hl_gc_unpin`. */
+HL_API void hl_gc_pin( void *ptr );
+HL_API void hl_gc_unpin( void *ptr );
+HL_API bool hl_gc_is_pinned( void *ptr );
+/** Whether the GC heap block containing `ptr` is eligible to move during evacuation. */
+HL_API bool hl_gc_can_move( void *ptr );
 
 HL_API void hl_blocking( bool b );
 HL_API bool hl_is_blocking( void );

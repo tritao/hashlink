@@ -386,7 +386,7 @@ static vdynamic *hl_hofilter( vdynamic *key ) {
 }
 
 #define hlt_key		hlt_dyn
-#define hl_hohash(key)	((unsigned int)(int_val)(key))
+#define hl_hohash(key)	hl_gc_identity_hash(key)
 #define _MKEY_TYPE	vdynamic*
 #define _MNAME(n)	hl_ho##n
 #define _MMATCH(c)	_MVAL_ARR(m)[c].key == key
@@ -409,7 +409,7 @@ typedef struct {
 	int value;
 } hl_mlookup__value;
 
-#define hl_mlookup_hash(h) ((unsigned int)(int_val)(h))
+#define hl_mlookup_hash(h) hl_gc_identity_hash(h)
 #define _MKEY_TYPE	void*
 #define _MNAME(n)	hl_mlookup_##n
 #define _MMATCH(c)	m->entries[c].key == key
