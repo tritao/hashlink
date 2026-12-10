@@ -1474,7 +1474,51 @@ typedef struct {
 	int bid;
 	int limit;
 } gc_evac_cursor;
-static gc_evac_cursor gc_evac_cursors[GC_PAGE_CLASSES][4];
+static gc_evac_cursor gc_evac_cursors[GC_MAX_MARK_THREADS][GC_PAGE_CLASSES][4];
+static gc_pheader *gc_evac_free_pool = NULL;
+
+// Moves already-empty resident line pages into gc_evac_free_pool so Pass 2 can reuse them
+// as destination pages with zero mmap/munmap and zero minor page faults.
+static int gc_allocator_evac_harvest_empty( void ) {
+#ifndef HL_GC_LINES
+	return 0;
+#else
+	int harvested = 0;
+	for(int pid = 0; pid < GC_PAGE_SLOTS; pid++) {
+		if( GC_PID_PART(pid) != GC_LINES_PART ) continue;
+		gc_pheader *ph = gc_pages[pid];
+		while( ph ) {
+			gc_pheader *next = ph->next_page;
+			if( (ph->page_kind == MEM_KIND_DYNAMIC || ph->page_kind == MEM_KIND_NOPTR) &&
+			    !ph->evac_cand && gc_page_is_empty(ph) ) {
+				gc_allocator_unlink_page(pid, ph);
+				if( !ph->released ) {
+					ph->next_page = gc_evac_free_pool;
+					ph->prev_page = NULL;
+					gc_evac_free_pool = ph;
+					harvested++;
+				} else {
+					free_freelist(&ph->alloc.free);
+					gc_free_page(ph);
+				}
+			}
+			ph = next;
+		}
+	}
+	return harvested;
+#endif
+}
+
+static void gc_allocator_evac_drain_pool( void ) {
+	while( gc_evac_free_pool ) {
+		gc_pheader *ph = gc_evac_free_pool;
+		gc_evac_free_pool = ph->next_page;
+		ph->next_page = NULL;
+		ph->prev_page = NULL;
+		free_freelist(&ph->alloc.free);
+		gc_free_page(ph);
+	}
+}
 
 static void gc_allocator_evac_begin( void ) {
 	memset(gc_evac_cursors, 0, sizeof(gc_evac_cursors));
@@ -1486,16 +1530,44 @@ static void gc_allocator_evac_begin( void ) {
 	}
 }
 
-static HL_INLINE void *gc_allocator_alloc_evac( int *size, int page_kind, int oc, gc_pheader **out_page, int *out_bid ) {
+static gc_pheader *gc_allocator_evac_open_line_page_locked( int oc, int page_kind ) {
+#ifdef HL_GC_LINES
+	int pid = GC_PID(oc, GC_LINES_PART, page_kind);
+	if( gc_evac_free_pool ) {
+		gc_pheader *ph = gc_evac_free_pool;
+		gc_evac_free_pool = ph->next_page;
+		ph->page_kind = page_kind;
+		ph->owner_class = oc;
+		ph->evac_cand = 0;
+		ph->alloc.need_flush = true;
+		ph->alloc.allocated = 0;
+		MZERO(ph->base, GC_LINES_META_BYTES);
+		memset(ph->bmp, 0, (size_t)((ph->block_count + 7) >> 3));
+		ph->prev_page = NULL;
+		ph->next_page = gc_pages[pid];
+		if( gc_pages[pid] ) gc_pages[pid]->prev_page = ph;
+		gc_pages[pid] = ph;
+		return ph;
+	}
+	return gc_allocator_new_page(pid, GC_SIZES[GC_LINES_PART], GC_PAGE_SIZE, page_kind, GC_LAYOUT_LINES);
+#else
+	(void)oc; (void)page_kind;
+	return NULL;
+#endif
+}
+
+static HL_INLINE void *gc_allocator_alloc_evac_tid( int tid, int *size, int page_kind, int oc,
+	gc_pheader **out_page, int *out_bid, void (*lock_fn)(void), void (*unlock_fn)(void) ) {
 #ifdef HL_GC_LINES
 	int sz = *size;
 	sz += (-sz) & (GC_ALIGN - 1);
 	if( sz <= GC_LINES_MAX && GC_LINES_KIND(page_kind) ) {
 		int units = sz >> GC_SBITS[GC_LINES_PART];
-		gc_evac_cursor *c = &gc_evac_cursors[oc][page_kind];
+		gc_evac_cursor *c = &gc_evac_cursors[tid][oc][page_kind];
 		if( !c->page || c->bid + units > c->limit ) {
-			int pid = GC_PID(oc, GC_LINES_PART, page_kind);
-			c->page = gc_allocator_new_page(pid, GC_SIZES[GC_LINES_PART], GC_PAGE_SIZE, page_kind, GC_LAYOUT_LINES);
+			lock_fn();
+			c->page = gc_allocator_evac_open_line_page_locked(oc, page_kind);
+			unlock_fn();
 			c->bid = c->page->alloc.first_block;
 			c->limit = c->page->block_count;
 		}
@@ -1508,12 +1580,14 @@ static HL_INLINE void *gc_allocator_alloc_evac( int *size, int page_kind, int oc
 		return c->page->base + (size_t)bid * GC_SIZES[GC_LINES_PART];
 	}
 #endif
+	lock_fn();
 	void *ptr = gc_allocator_alloc(size, page_kind, oc);
 	if( ptr ) {
 		gc_pheader *dp = GC_GET_PAGE(ptr);
 		*out_page = dp;
 		*out_bid = gc_allocator_get_block_id(dp, ptr);
 	}
+	unlock_fn();
 	return ptr;
 }
 
@@ -1550,15 +1624,16 @@ static HL_INLINE gc_pheader *gc_allocator_evac_saved_head( int pid ) {
 	return gc_evac_saved_pages[pid];
 }
 
-
-// Immediately unmaps and frees completely empty line pages (MEM_KIND_DYNAMIC / MEM_KIND_NOPTR)
-// synchronously during STW evacuation so Peak RSS (VmHWM) does not spike waiting for the async sweeper.
+// Immediately releases emptied line pages synchronously after Pass 4: retains up to 64 MB
+// via madvise(MADV_DONTNEED) (zero RSS, zero munmap/mmap churn) and unmaps the excess.
 static int gc_allocator_reclaim_empty_lines( bool evac_only ) {
 #ifndef HL_GC_LINES
 	(void)evac_only;
 	return 0;
 #else
 	int freed = 0;
+	int64 retained = 0;
+	const int64 retain_cap = 64LL << 20;
 	for(int pid = 0; pid < GC_PAGE_SLOTS; pid++) {
 		if( GC_PID_PART(pid) != GC_LINES_PART ) continue;
 		gc_pheader *ph = gc_pages[pid];
@@ -1567,9 +1642,14 @@ static int gc_allocator_reclaim_empty_lines( bool evac_only ) {
 			if( (ph->page_kind == MEM_KIND_DYNAMIC || ph->page_kind == MEM_KIND_NOPTR) &&
 			    (!evac_only || ph->evac_cand) && gc_page_is_empty(ph) ) {
 				ph->evac_cand = 0;
-				gc_allocator_unlink_page(pid, ph);
-				free_freelist(&ph->alloc.free);
-				gc_free_page(ph);
+				if( retained + ph->page_size <= retain_cap ) {
+					retained += ph->page_size;
+					if( !ph->released ) gc_release_page_memory(ph);
+				} else {
+					gc_allocator_unlink_page(pid, ph);
+					free_freelist(&ph->alloc.free);
+					gc_free_page(ph);
+				}
 				freed++;
 			}
 			ph = next;

@@ -729,27 +729,78 @@ typedef struct {
 	int live_bytes;
 } gc_evac_cand_info;
 
+static HL_INLINE int gc_evac_claim_batch( volatile int *next_idx, int batch ) {
+#ifdef HL_VCC
+	return (int)InterlockedExchangeAdd((long*)next_idx, batch);
+#else
+	return __atomic_fetch_add(next_idx, batch, __ATOMIC_RELAXED);
+#endif
+}
+
+typedef struct {
+	gc_pheader **pages;
+	int *live_bytes;
+	int count;
+	volatile int next_idx;
+} gc_evac_p0_ctx;
+
+static void gc_evac_pass0_worker( int tid, void *raw_ctx ) {
+	(void)tid;
+	gc_evac_p0_ctx *ctx = (gc_evac_p0_ctx*)raw_ctx;
+	const int batch = 32;
+	while( true ) {
+		int start = gc_evac_claim_batch(&ctx->next_idx, batch);
+		if( start >= ctx->count ) break;
+		int end = start + batch;
+		if( end > ctx->count ) end = ctx->count;
+		for(int i = start; i < end; i++)
+			ctx->live_bytes[i] = gc_evac_page_live_bytes(ctx->pages[i]);
+	}
+}
+
 // Selects sparse Immix line pages (16-bucket sparsity histogram, sparsest first) into `evac_cand`.
 static int gc_evac_select_candidates( void ) {
 #ifndef HL_GC_LINES
 	return 0;
 #else
-	int line_pages = 0;
-	int64 total_live = 0;
-	int64 total_usable = 0;
-	int bucket_counts[16] = {0};
-
-	int cap = 256, ncand_all = 0;
-	gc_evac_cand_info *all = (gc_evac_cand_info*)malloc(sizeof(gc_evac_cand_info) * (size_t)cap);
-	if( !all ) out_of_memory("gc evac candidates");
+	int cap = 512, nall = 0;
+	gc_pheader **all_pages = (gc_pheader**)malloc(sizeof(gc_pheader*) * (size_t)cap);
+	if( !all_pages ) out_of_memory("gc evac p0 pages");
 
 	GC_EACH_PAGE(ph) {
 		if( !ph->bmp ) continue;
 		if( gc_allocator_page_part(ph) != GC_LINES_PART ) continue;
 		if( ph->page_kind != MEM_KIND_DYNAMIC && ph->page_kind != MEM_KIND_NOPTR ) continue;
-		int usable = ph->page_size - (int)gc_allocator_block_offset(ph, gc_allocator_first_block(ph));
-		int live = gc_evac_page_live_bytes(ph);
+		if( nall == cap ) {
+			cap *= 2;
+			all_pages = (gc_pheader**)realloc(all_pages, sizeof(gc_pheader*) * (size_t)cap);
+			if( !all_pages ) out_of_memory("gc evac p0 pages");
+		}
+		all_pages[nall++] = ph;
+	}
+	if( nall < 32 ) {
+		free(all_pages);
+		return 0;
+	}
+
+	int *live_arr = (int*)malloc(sizeof(int) * (size_t)nall);
+	if( !live_arr ) out_of_memory("gc evac p0 live");
+	gc_evac_p0_ctx p0 = { all_pages, live_arr, nall, 0 };
+	gc_run_parallel(gc_evac_pass0_worker, &p0);
+
+	int line_pages = 0;
+	int64 total_live = 0;
+	int64 total_usable = 0;
+	int bucket_counts[16] = {0};
+	int cand_cap = 256, ncand_all = 0;
+	gc_evac_cand_info *all = (gc_evac_cand_info*)malloc(sizeof(gc_evac_cand_info) * (size_t)cand_cap);
+	if( !all ) out_of_memory("gc evac candidates");
+
+	for(int i = 0; i < nall; i++) {
+		int live = live_arr[i];
 		if( live == 0 ) continue;
+		gc_pheader *ph = all_pages[i];
+		int usable = ph->page_size - (int)gc_allocator_block_offset(ph, gc_allocator_first_block(ph));
 		line_pages++;
 		total_live += live;
 		total_usable += usable;
@@ -758,9 +809,9 @@ static int gc_evac_select_candidates( void ) {
 			int b = (live * 16) / (usable > 0 ? usable : 1);
 			if( b > 15 ) b = 15;
 			bucket_counts[b]++;
-			if( ncand_all == cap ) {
-				cap *= 2;
-				all = (gc_evac_cand_info*)realloc(all, sizeof(gc_evac_cand_info) * (size_t)cap);
+			if( ncand_all == cand_cap ) {
+				cand_cap *= 2;
+				all = (gc_evac_cand_info*)realloc(all, sizeof(gc_evac_cand_info) * (size_t)cand_cap);
 				if( !all ) out_of_memory("gc evac candidates");
 			}
 			all[ncand_all].page = ph;
@@ -768,6 +819,8 @@ static int gc_evac_select_candidates( void ) {
 			ncand_all++;
 		}
 	}
+	free(live_arr);
+	free(all_pages);
 
 	if( line_pages < 32 || ncand_all == 0 || total_live * 100 >= total_usable * gc_evac_heap_pct ) {
 		free(all);
@@ -806,7 +859,7 @@ static int gc_evac_select_candidates( void ) {
 #endif
 }
 
-// ------------------------- PARALLEL PASS 1d & PASS 3 WORKERS --------------------------
+// ------------------------- PARALLEL PASS 1d, PASS 2 & PASS 3 WORKERS ------------------
 
 typedef struct {
 	void **items;
@@ -833,20 +886,42 @@ static HL_INLINE void gc_evac_pin_buf_if_cand( gc_evac_pin_buf *b, void *ptr ) {
 }
 
 typedef struct {
+	void *old_ptr;
+	int size;
+	unsigned char is_dyn;
+} gc_evac_cleanup_item;
+
+typedef struct {
+	gc_evac_cleanup_item *items;
+	size_t count;
+	size_t cap;
+} gc_evac_cleanup_buf;
+
+static HL_INLINE void gc_evac_cleanup_push( gc_evac_cleanup_buf *b, void *old_ptr, int size, bool is_dyn ) {
+	if( b->count == b->cap ) {
+		b->cap = b->cap ? b->cap * 2 : 1024;
+		b->items = (gc_evac_cleanup_item*)realloc(b->items, sizeof(gc_evac_cleanup_item) * b->cap);
+		if( !b->items ) out_of_memory("gc evac cleanup");
+	}
+	b->items[b->count].old_ptr = old_ptr;
+	b->items[b->count].size = size;
+	b->items[b->count].is_dyn = (unsigned char)is_dyn;
+	b->count++;
+}
+
+typedef struct {
 	gc_pheader **pages;
 	int count;
 	volatile int next_idx;
+	const gc_move_ptr_set *pins;
+	bool stress_all;
 	gc_evac_pin_buf local_pins[GC_MAX_MARK_THREADS];
+	gc_evac_cleanup_buf local_cleanup[GC_MAX_MARK_THREADS];
+	int64 local_moved[GC_MAX_MARK_THREADS];
+	int64 local_moved_bytes[GC_MAX_MARK_THREADS];
+	int64 local_pinned[GC_MAX_MARK_THREADS];
 	int64 local_rewritten[GC_MAX_MARK_THREADS];
 } gc_evac_par_ctx;
-
-static HL_INLINE int gc_evac_claim_batch( volatile int *next_idx, int batch ) {
-#ifdef HL_VCC
-	return (int)InterlockedExchangeAdd((long*)next_idx, batch);
-#else
-	return __atomic_fetch_add(next_idx, batch, __ATOMIC_RELAXED);
-#endif
-}
 
 static void gc_evac_scan_page_pins( gc_pheader *ph, gc_evac_pin_buf *pbuf ) {
 	int first = gc_allocator_first_block(ph);
@@ -947,6 +1022,87 @@ static void gc_evac_pass1_worker( int tid, void *raw_ctx ) {
 	}
 }
 
+static void gc_evac_pass2_worker( int tid, void *raw_ctx ) {
+	gc_evac_par_ctx *ctx = (gc_evac_par_ctx*)raw_ctx;
+	const gc_move_ptr_set *pins = ctx->pins;
+	bool stress_all = ctx->stress_all;
+	gc_evac_cleanup_buf *cl = &ctx->local_cleanup[tid];
+	int64 moved = 0, moved_bytes = 0, skipped_pinned = 0;
+	const int batch = 16;
+
+	while( true ) {
+		int start = gc_evac_claim_batch(&ctx->next_idx, batch);
+		if( start >= ctx->count ) break;
+		int end = start + batch;
+		if( end > ctx->count ) end = ctx->count;
+		for(int i = start; i < end; i++) {
+			gc_pheader *ph = ctx->pages[i];
+			int first = gc_allocator_first_block(ph);
+			int nbits = ph->block_count;
+			int w_end = nbits >> 6;
+			uint64_t *bwords = (uint64_t*)ph->bmp;
+			bool is_dyn = (ph->page_kind == MEM_KIND_DYNAMIC);
+
+			for(int w = first >> 6; w <= w_end; w++) {
+				uint64_t bits;
+				int base = w << 6;
+				if( w < w_end ) {
+					bits = bwords[w];
+					if( !bits ) continue;
+					if( base < first ) bits &= ~((1ULL << (first - base)) - 1ULL);
+				} else {
+					bits = 0;
+					for(int bid = base; bid < nbits; bid++)
+						if( bid >= first && (ph->bmp[bid >> 3] & (1 << (bid & 7))) )
+							bits |= 1ULL << (bid - base);
+					if( !bits ) break;
+				}
+				while( bits ) {
+					int bid = base + gc_ctz64(bits);
+					bits &= bits - 1;
+					int size = gc_allocator_block_bytes(ph, bid);
+					if( !size ) continue;
+					void *old_ptr = gc_allocator_block(ph, bid);
+					if( gc_move_set_has(pins, old_ptr) ) {
+						skipped_pinned++;
+						continue;
+					}
+					if( is_dyn ) {
+						hl_type *t = *(hl_type**)old_ptr;
+						if( !t || t->kind == HVIRTUAL ) {
+							skipped_pinned++;
+							continue;
+						}
+					}
+					int alloc_sz = size;
+					gc_pheader *dest_p = NULL;
+					int dest_bid = -1;
+					void *new_ptr = gc_allocator_alloc_evac_tid(tid, &alloc_sz, ph->page_kind, ph->owner_class,
+						&dest_p, &dest_bid, gc_move_lock, gc_move_unlock);
+					if( !new_ptr ) out_of_memory("gc evacuate");
+					memcpy(new_ptr, old_ptr, (size_t)size);
+					if( alloc_sz > size )
+						memset((unsigned char*)new_ptr + size, 0, (size_t)(alloc_sz - size));
+					dest_p->bmp[dest_bid >> 3] |= (unsigned char)(1 << (dest_bid & 7));
+					if( hl_gc_card_table && MEM_HAS_PTR(ph->page_kind) )
+						gc_young_note_old(new_ptr, alloc_sz);
+					ph->bmp[bid >> 3] &= (unsigned char)~(1 << (bid & 7));
+					if( ph->id_hash_state )
+						hl_gc_move_record_relocation(old_ptr, new_ptr);
+					*(void**)old_ptr = new_ptr;
+					if( stress_all || is_dyn )
+						gc_evac_cleanup_push(cl, old_ptr, size, is_dyn);
+					moved++;
+					moved_bytes += size;
+				}
+			}
+		}
+	}
+	ctx->local_moved[tid] = moved;
+	ctx->local_moved_bytes[tid] = moved_bytes;
+	ctx->local_pinned[tid] = skipped_pinned;
+}
+
 static int64 gc_evac_fixup_page( gc_pheader *ph ) {
 	int first = gc_allocator_first_block(ph);
 	int nbits = ph->block_count;
@@ -1026,17 +1182,11 @@ static void gc_evac_pass3_worker( int tid, void *raw_ctx ) {
 	ctx->local_rewritten[tid] = local;
 }
 
-typedef struct {
-	void *old_ptr;
-	int size;
-	unsigned char is_dyn;
-} gc_evac_cleanup_item;
-
 static void gc_evacuate( bool stress_all ) {
 	bool log_stats = (gc_evac_mode >= 2 || gc_move_stress >= 2);
 	double t0 = log_stats ? hl_sys_time() : 0.0;
 
-	// ---- Pass 0: select evacuation source pages (set ph->evac_cand = 1) ----
+	// ---- Pass 0: select evacuation source pages (parallel on HL_GC_LINES) ----
 	int cand_pages = 0;
 	if( stress_all ) {
 		GC_EACH_PAGE(ph) {
@@ -1090,7 +1240,6 @@ static void gc_evacuate( bool stress_all ) {
 		}
 	}
 
-	// Collect all pointer-bearing pages for parallel Pass 1d.
 	int p1_cap = 256, p1_count = 0;
 	gc_pheader **p1_pages = (gc_pheader**)malloc(sizeof(gc_pheader*) * (size_t)p1_cap);
 	if( !p1_pages ) out_of_memory("gc evac p1 pages");
@@ -1117,94 +1266,39 @@ static void gc_evacuate( bool stress_all ) {
 	}
 	double t2 = log_stats ? hl_sys_time() : 0.0;
 
-	// ---- Pass 2: reclaim already-empty line pages first, then evacuate unpinned movable blocks ----
+	// ---- Pass 2: harvest already-empty resident pages into evac pool, then parallel evacuate ----
 
 	if( !stress_all )
-		gc_allocator_reclaim_empty_lines(false);
+		gc_allocator_evac_harvest_empty();
 
-	int64 moved = 0;
-	int64 moved_bytes = 0;
-	int64 skipped_pinned = 0;
-	size_t cl_cap = 4096, cl_count = 0;
-	gc_evac_cleanup_item *cleanup = (gc_evac_cleanup_item*)malloc(sizeof(gc_evac_cleanup_item) * cl_cap);
-	if( !cleanup ) out_of_memory("gc evac cleanup");
-
+	gc_pheader **cand_list = (gc_pheader**)malloc(sizeof(gc_pheader*) * (size_t)cand_pages);
+	if( !cand_list ) out_of_memory("gc evac cand list");
+	int cand_n = 0;
 	gc_allocator_evac_begin();
 	int nslots = gc_allocator_evac_slots();
 	for(int pid = 0; pid < nslots; pid++) {
 		for(gc_pheader *ph = gc_allocator_evac_saved_head(pid); ph; ph = ph->next_page) {
-			if( !ph->evac_cand ) continue;
-			int first = gc_allocator_first_block(ph);
-			int nbits = ph->block_count;
-			int w_end = nbits >> 6;
-			uint64_t *bwords = (uint64_t*)ph->bmp;
-			bool is_dyn = (ph->page_kind == MEM_KIND_DYNAMIC);
-
-			for(int w = first >> 6; w <= w_end; w++) {
-				uint64_t bits;
-				int base = w << 6;
-				if( w < w_end ) {
-					bits = bwords[w];
-					if( !bits ) continue;
-					if( base < first ) bits &= ~((1ULL << (first - base)) - 1ULL);
-				} else {
-					bits = 0;
-					for(int bid = base; bid < nbits; bid++)
-						if( bid >= first && (ph->bmp[bid >> 3] & (1 << (bid & 7))) )
-							bits |= 1ULL << (bid - base);
-					if( !bits ) break;
-				}
-				while( bits ) {
-					int bid = base + gc_ctz64(bits);
-					bits &= bits - 1;
-					int size = gc_allocator_block_bytes(ph, bid);
-					if( !size ) continue;
-					void *old_ptr = gc_allocator_block(ph, bid);
-					if( gc_move_set_has(&pins, old_ptr) ) {
-						skipped_pinned++;
-						continue;
-					}
-					if( is_dyn ) {
-						hl_type *t = *(hl_type**)old_ptr;
-						if( !t || t->kind == HVIRTUAL ) {
-							skipped_pinned++;
-							continue;
-						}
-					}
-					int alloc_sz = size;
-					gc_pheader *dest_p = NULL;
-					int dest_bid = -1;
-					void *new_ptr = gc_allocator_alloc_evac(&alloc_sz, ph->page_kind, ph->owner_class, &dest_p, &dest_bid);
-					if( !new_ptr ) out_of_memory("gc evacuate");
-					memcpy(new_ptr, old_ptr, (size_t)size);
-					if( alloc_sz > size )
-						memset((unsigned char*)new_ptr + size, 0, (size_t)(alloc_sz - size));
-					dest_p->bmp[dest_bid >> 3] |= (unsigned char)(1 << (dest_bid & 7));
-					if( hl_gc_card_table && MEM_HAS_PTR(ph->page_kind) )
-						gc_young_note_old(new_ptr, alloc_sz);
-					ph->bmp[bid >> 3] &= (unsigned char)~(1 << (bid & 7));
-					if( ph->id_hash_state )
-						hl_gc_move_record_relocation(old_ptr, new_ptr);
-					// Store O(1) in-place forwarding pointer in word 0 of the dead old block.
-					*(void**)old_ptr = new_ptr;
-					if( stress_all || is_dyn ) {
-						if( cl_count == cl_cap ) {
-							cl_cap *= 2;
-							cleanup = (gc_evac_cleanup_item*)realloc(cleanup, sizeof(gc_evac_cleanup_item) * cl_cap);
-							if( !cleanup ) out_of_memory("gc evac cleanup");
-						}
-						cleanup[cl_count].old_ptr = old_ptr;
-						cleanup[cl_count].size = size;
-						cleanup[cl_count].is_dyn = (unsigned char)is_dyn;
-						cl_count++;
-					}
-					moved++;
-					moved_bytes += size;
-				}
-			}
+			if( ph->evac_cand ) cand_list[cand_n++] = ph;
 		}
 	}
+
+	memset(&par, 0, sizeof(par));
+	par.pages = cand_list;
+	par.count = cand_n;
+	par.pins = &pins;
+	par.stress_all = stress_all;
+	gc_run_parallel(gc_evac_pass2_worker, &par);
+	free(cand_list);
 	gc_allocator_evac_end();
+
+	int64 moved = 0, moved_bytes = 0, skipped_pinned = 0;
+	for(int t = 0; t < GC_MAX_MARK_THREADS; t++) {
+		moved += par.local_moved[t];
+		moved_bytes += par.local_moved_bytes[t];
+		skipped_pinned += par.local_pinned[t];
+	}
+	gc_evac_cleanup_buf cleanup_bufs[GC_MAX_MARK_THREADS];
+	memcpy(cleanup_bufs, par.local_cleanup, sizeof(cleanup_bufs));
 	double t3 = log_stats ? hl_sys_time() : 0.0;
 
 	// ---- Pass 3: parallel pointer fixup across all MEM_KIND_DYNAMIC pages ----
@@ -1240,27 +1334,33 @@ static void gc_evacuate( bool stress_all ) {
 	}
 	double t4 = log_stats ? hl_sys_time() : 0.0;
 
-	// ---- Pass 4: clear forwarding pointers (zero word 0 of moved dynamic blocks; poison in stress) ----
-	if( stress_all ) {
-		for(size_t i = 0; i < cl_count; i++) {
-			void *op = cleanup[i].old_ptr;
-			int sz = cleanup[i].size;
-			if( cleanup[i].is_dyn ) {
-				*(void**)op = NULL;
-				if( sz > (int)sizeof(void*) )
-					memset((unsigned char*)op + sizeof(void*), 0xDF, (size_t)(sz - (int)sizeof(void*)));
-			} else {
-				memset(op, 0xDF, (size_t)sz);
+	// ---- Pass 4: clear forwarding pointers, drain unused evac pool, and release emptied pages ----
+	for(int t = 0; t < GC_MAX_MARK_THREADS; t++) {
+		gc_evac_cleanup_item *items = cleanup_bufs[t].items;
+		size_t n = cleanup_bufs[t].count;
+		if( stress_all ) {
+			for(size_t i = 0; i < n; i++) {
+				void *op = items[i].old_ptr;
+				int sz = items[i].size;
+				if( items[i].is_dyn ) {
+					*(void**)op = NULL;
+					if( sz > (int)sizeof(void*) )
+						memset((unsigned char*)op + sizeof(void*), 0xDF, (size_t)(sz - (int)sizeof(void*)));
+				} else {
+					memset(op, 0xDF, (size_t)sz);
+				}
 			}
+		} else {
+			for(size_t i = 0; i < n; i++)
+				*(void**)items[i].old_ptr = NULL;
 		}
-	} else {
-		for(size_t i = 0; i < cl_count; i++)
-			*(void**)cleanup[i].old_ptr = NULL;
+		free(items);
 	}
-	free(cleanup);
 
-	if( !stress_all )
+	if( !stress_all ) {
+		gc_allocator_evac_drain_pool();
 		gc_allocator_reclaim_empty_lines(true);
+	}
 
 	GC_EACH_PAGE(ph) {
 		if( ph->evac_cand ) ph->evac_cand = 0;
