@@ -57,14 +57,43 @@ static void hl_map_scalar_read( void *slot, int64 value, hl_type *t ) {
 */
 typedef struct hl_map_walk hl_map_walk;
 struct hl_map_walk {
+	hl_type *t;
 	hl_map_walk *next;	// the successor, once the map moved its entries
 	int *drops;			// the positions dropped, or NULL for every position
 	int ndrops;
 };
 
+static unsigned int hl_map_walk_mark_bits[1] = {
+	(1u << (offsetof(hl_map_walk,next) / sizeof(void*))) |
+	(1u << (offsetof(hl_map_walk,drops) / sizeof(void*)))
+};
+static hl_type hlt_map_walk = { .kind = HABSTRACT, .abs_name = USTR("hl_map_walk"), .mark_bits = hl_map_walk_mark_bits };
+
+// Common header layout shared by every t_map instantiation in maps.h (`nexts` is an interior pointer into `cells`).
+typedef struct {
+	hl_type *t;
+	void *cells;
+	void *nexts;
+	void *entries;
+	void *values;
+	int ncells;
+	int nentries;
+	int nused;
+	int maxentries;
+	hl_map_walk *walk;
+} hl_map_header;
+
+static unsigned int hl_map_header_mark_bits[1] = {
+	(1u << (offsetof(hl_map_header,cells) / sizeof(void*))) |
+	(1u << (offsetof(hl_map_header,entries) / sizeof(void*))) |
+	(1u << (offsetof(hl_map_header,values) / sizeof(void*))) |
+	(1u << (offsetof(hl_map_header,walk) / sizeof(void*)))
+};
+static hl_type hlt_map = { .kind = HABSTRACT, .abs_name = USTR("hl_map"), .mark_bits = hl_map_header_mark_bits };
+
 HL_PRIM hl_map_walk *hl_map_walk_alloc() {
-	hl_map_walk *w = (hl_map_walk*)hl_gc_alloc_raw(sizeof(hl_map_walk));
-	hl_gc_clear_values(w,sizeof(hl_map_walk),&hlt_bytes);
+	hl_map_walk *w = (hl_map_walk*)hl_gc_alloc_gen(&hlt_map_walk,sizeof(hl_map_walk),MEM_KIND_DYNAMIC | MEM_ZERO);
+	w->t = &hlt_map_walk;
 	return w;
 }
 
@@ -212,11 +241,11 @@ static unsigned hl_hbhash_n( const uchar *key, int len ) {
 #define _MHASHN(key,klen)	hl_hbhash_n(key,klen)
 #define _MKEY_TYPE	uchar*
 #define _MNAME(n)	hl_hb##n
-#define _MMATCH(c)	(m->entries[c].hash == hash && m->entries[c].len == klen && (m->values[c].key == key || memcmp(m->values[c].key,key,(size_t)klen * sizeof(uchar)) == 0))
-#define _MKEY(m,c)	m->values[c].key
-#define	_MSET(c)	m->entries[c].hash = hash; m->entries[c].len = klen; hl_gc_store_ref(&m->values[c].key,key,&hlt_key)
+#define _MMATCH(c)	(m->entries[c].hash == hash && m->entries[c].len == klen && (_MVAL_ARR(m)[c].key == key || memcmp(_MVAL_ARR(m)[c].key,key,(size_t)klen * sizeof(uchar)) == 0))
+#define _MKEY(m,c)	_MVAL_ARR(m)[c].key
+#define	_MSET(c)	m->entries[c].hash = hash; m->entries[c].len = klen; hl_gc_store_ref(&_MVAL_ARR(m)[c].key,key,&hlt_key)
 #define _MREHASH(m,c)	((m)->entries[c].hash)
-#define _MERASE(c)  hl_gc_store_ref(&m->values[c].key,NULL,&hlt_key)
+#define _MERASE(c)  hl_gc_store_ref(&_MVAL_ARR(m)[c].key,NULL,&hlt_key)
 
 #include "maps.h"
 
@@ -260,11 +289,11 @@ typedef struct {
 #define _MHASHN(key,klen)	hl_hshash(key)
 #define _MKEY_TYPE	vstring*
 #define _MNAME(n)	hl_hs##n
-#define _MMATCH(c)	(m->entries[c].hash == hash && (m->values[c].key == key || hl_hs_same_text(m->values[c].key,key)))
-#define _MKEY(m,c)	m->values[c].key
-#define	_MSET(c)	m->entries[c].hash = hash; hl_gc_store_ref(&m->values[c].key,key,&hlt_key)
+#define _MMATCH(c)	(m->entries[c].hash == hash && (_MVAL_ARR(m)[c].key == key || hl_hs_same_text(_MVAL_ARR(m)[c].key,key)))
+#define _MKEY(m,c)	_MVAL_ARR(m)[c].key
+#define	_MSET(c)	m->entries[c].hash = hash; hl_gc_store_ref(&_MVAL_ARR(m)[c].key,key,&hlt_key)
 #define _MREHASH(m,c)	((m)->entries[c].hash)
-#define _MERASE(c)  hl_gc_store_ref(&m->values[c].key,NULL,&hlt_key)
+#define _MERASE(c)  hl_gc_store_ref(&_MVAL_ARR(m)[c].key,NULL,&hlt_key)
 
 #include "maps.h"
 
@@ -287,11 +316,11 @@ typedef struct {
 #define _MHASHN(key,klen)	hl_hshash(key)
 #define _MKEY_TYPE	vstring*
 #define _MNAME(n)	hl_hss_##n
-#define _MMATCH(c)	(m->entries[c].hash == hash && (m->values[c].key == key || hl_hs_same_text(m->values[c].key,key)))
-#define _MKEY(m,c)	m->values[c].key
-#define	_MSET(c)	m->entries[c].hash = hash; hl_gc_store_ref(&m->values[c].key,key,&hlt_key)
+#define _MMATCH(c)	(m->entries[c].hash == hash && (_MVAL_ARR(m)[c].key == key || hl_hs_same_text(_MVAL_ARR(m)[c].key,key)))
+#define _MKEY(m,c)	_MVAL_ARR(m)[c].key
+#define	_MSET(c)	m->entries[c].hash = hash; hl_gc_store_ref(&_MVAL_ARR(m)[c].key,key,&hlt_key)
 #define _MREHASH(m,c)	((m)->entries[c].hash)
-#define _MERASE(c)  hl_gc_store_ref(&m->values[c].key,NULL,&hlt_key)
+#define _MERASE(c)  hl_gc_store_ref(&_MVAL_ARR(m)[c].key,NULL,&hlt_key)
 #define _MSCALAR
 #define _MVALUE(m,c) (m)->entries[c].value
 #define _MVALUE_LAYOUT hlt_i64
@@ -320,8 +349,7 @@ typedef struct {
 #define _MERASE(c)
 #define _MSCALAR
 #define _MVALUE_LAYOUT hlt_i64
-#define _MVALUES_KIND MEM_KIND_NOPTR
-#define _MVALUES_TYPE hlt_bytes
+#define _MVALUES_NOPTR
 
 #include "maps.h"
 
@@ -361,10 +389,10 @@ static vdynamic *hl_hofilter( vdynamic *key ) {
 #define hl_hohash(key)	((unsigned int)(int_val)(key))
 #define _MKEY_TYPE	vdynamic*
 #define _MNAME(n)	hl_ho##n
-#define _MMATCH(c)	m->values[c].key == key
-#define _MKEY(m,c)	m->values[c].key
-#define	_MSET(c)	hl_gc_store_ref(&m->values[c].key,key,&hlt_key)
-#define _MERASE(c)  hl_gc_store_ref(&m->values[c].key,NULL,&hlt_key)
+#define _MMATCH(c)	_MVAL_ARR(m)[c].key == key
+#define _MKEY(m,c)	_MVAL_ARR(m)[c].key
+#define	_MSET(c)	hl_gc_store_ref(&_MVAL_ARR(m)[c].key,key,&hlt_key)
+#define _MERASE(c)  hl_gc_store_ref(&_MVAL_ARR(m)[c].key,NULL,&hlt_key)
 
 #include "maps.h"
 
@@ -389,6 +417,7 @@ typedef struct {
 #define	_MSET(c)	m->entries[c].key = key
 #define _MERASE(c)
 #define _MNO_EXPORTS
+#define _MVALUES_NOPTR
 
 #include "maps.h"
 

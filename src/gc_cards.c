@@ -223,6 +223,21 @@ static void gc_cards_check_block( gc_pheader *ph, int bid ) {
 				block++;
 				pos++;
 			}
+		} else if( type == &hlt_array_storage ) {
+			block++;
+			pos++;
+		} else if( type->kind == HFUN ) {
+			vclosure *cl = (vclosure*)block;
+			if( !cl->hasValue ) return;
+			mark_bits = cl->hasValue == 2 ? gc_closure_wrap_mark_bits : gc_closure_val_mark_bits;
+			if( cl->hasValue != 2 ) nwords = (int)(sizeof(vclosure) / HL_WSIZE);
+			block++;
+			pos++;
+		} else if( type->kind == HBYTES || type->kind == HDYN || type->kind == HTYPE || type->kind == HREF || type->kind == HABSTRACT || type->kind == HNULL || type->kind == HMETHOD ) {
+			mark_bits = gc_box_mark_bits;
+			nwords = (int)(sizeof(vdynamic) / HL_WSIZE);
+			block++;
+			pos++;
 		}
 	}
 	for(;pos<nwords;pos++,block++) {

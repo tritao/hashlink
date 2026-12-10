@@ -1891,6 +1891,18 @@ static void gc_wait_mark_threads( void ) {
 #define REGULAR_BITS 16
 #define GC_MARK_AHEAD 8
 
+// Precise layouts for closures (vclosure / vclosure_wrapper) and pointer-holding vdynamic boxes.
+static unsigned int gc_closure_val_mark_bits[1] = {
+	1u << (offsetof(vclosure,value) / HL_WSIZE)
+};
+static unsigned int gc_closure_wrap_mark_bits[1] = {
+	(1u << (offsetof(vclosure,value) / HL_WSIZE)) |
+	(1u << (offsetof(vclosure_wrapper,wrappedFun) / HL_WSIZE))
+};
+static unsigned int gc_box_mark_bits[1] = {
+	1u << (offsetof(vdynamic,v.ptr) / HL_WSIZE)
+};
+
 static int gc_flush_mark( gc_mstack *stack ) {
 	GC_STACK_BEGIN(stack);
 	if( !__current_stack ) return 0;
@@ -1958,6 +1970,22 @@ static int gc_flush_mark( gc_mstack *stack ) {
 					block++;
 					pos++;
 				}
+			} else if( t == &hlt_array_storage ) {
+				// Pointer-array storage: every word after the leading type word is a precise pointer.
+				block++;
+				pos++;
+			} else if( t->kind == HFUN ) {
+				vclosure *cl = (vclosure*)block;
+				if( !cl->hasValue ) continue;
+				mark_bits = cl->hasValue == 2 ? gc_closure_wrap_mark_bits : gc_closure_val_mark_bits;
+				if( cl->hasValue != 2 ) nwords = (int)(sizeof(vclosure) / HL_WSIZE);
+				block++;
+				pos++;
+			} else if( t->kind == HBYTES || t->kind == HDYN || t->kind == HTYPE || t->kind == HREF || t->kind == HABSTRACT || t->kind == HNULL || t->kind == HMETHOD ) {
+				mark_bits = gc_box_mark_bits;
+				nwords = (int)(sizeof(vdynamic) / HL_WSIZE);
+				block++;
+				pos++;
 			}
 		}
 #		endif

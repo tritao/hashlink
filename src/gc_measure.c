@@ -216,8 +216,22 @@ static int gc_measure_scan_kind( gc_pheader *ph, void *block, int *dyn_kind ) {
 	hl_type *t = *(hl_type**)block;
 	if( !t ) return -2;
 	if( t->mark_bits && t->kind != HFUN ) return -1;
-	if( t->kind == HFUN ) return 5;
-	if( t->kind == HARRAY ) return 4;
+	if( t == &hlt_array_storage ) return -1;
+	if( t->kind == HFUN ) return -1;
+	switch( t->kind ) {
+	case HBYTES:
+	case HDYN:
+	case HTYPE:
+	case HREF:
+	case HABSTRACT:
+	case HNULL:
+	case HMETHOD:
+		return -1;
+	case HARRAY:
+		return 4;
+	default:
+		break;
+	}
 	*dyn_kind = ((unsigned)t->kind) < 32 ? (int)t->kind : 31;
 	return 6;
 }

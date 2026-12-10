@@ -11,12 +11,14 @@
 	collector scans as pointers. A map of scalar values (_MSCALAR) keeps them where no pointer scan reads them: in a values
 	block without pointers, or in `entries` when `values` also holds the key.
 */
-#ifndef _MVALUE
-#define _MVALUE(m,c) (m)->values[c].value
+#ifdef _MVALUES_NOPTR
+#define _MVAL_ARR(m) ((t_value*)(m)->values)
+#else
+// Pointer-bearing map values are typed hlt_array_storage (leading hl_type* word, then all pointer slots).
+#define _MVAL_ARR(m) ((t_value*)((hl_type**)(m)->values + 1))
 #endif
-#ifndef _MVALUES_KIND
-#define _MVALUES_KIND MEM_KIND_RAW
-#define _MVALUES_TYPE hlt_abstract
+#ifndef _MVALUE
+#define _MVALUE(m,c) _MVAL_ARR(m)[c].value
 #endif
 
 /*
@@ -61,10 +63,11 @@
 #endif
 
 typedef struct {
+	hl_type *t;
 	void *cells;
 	void *nexts;
 	t_entry *entries;
-	t_value *values;
+	void *values;
 	int ncells;
 	int nentries;	// live entries
 	int nused;		// entries and tombstones, in insertion order
@@ -72,12 +75,22 @@ typedef struct {
 	hl_map_walk *walk;	// the record loops over the map walk with, from the first loop (maps.c)
 } t_map;
 
+static void *_MNAME(alloc_values)( int maxentries, void *home ) {
+#ifdef _MVALUES_NOPTR
+	return hl_gc_alloc_gen_owner(&hlt_bytes,maxentries * sizeof(t_value),MEM_KIND_NOPTR | MEM_ZERO,home);
+#else
+	hl_type **storage = (hl_type**)hl_gc_alloc_gen_owner(&hlt_array_storage,sizeof(hl_type*) + maxentries * sizeof(t_value),MEM_KIND_DYNAMIC | MEM_ZERO,home);
+	*storage = &hlt_array_storage;
+	return storage;
+#endif
+}
+
 #ifndef _MNO_EXPORTS
 HL_PRIM
 #endif
 t_map *_MNAME(alloc)() {
-	t_map *m = (t_map*)hl_gc_alloc_raw(sizeof(t_map));
-	hl_gc_clear_values(m,sizeof(t_map),&hlt_bytes);
+	t_map *m = (t_map*)hl_gc_alloc_gen(&hlt_map,sizeof(t_map),MEM_KIND_DYNAMIC | MEM_ZERO);
+	m->t = &hlt_map;
 	return m;
 }
 
@@ -122,13 +135,12 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 	// The storage goes where the map is.
 	void *home = hl_gc_owner_of(m);
 	hl_gc_store_ref(&m->entries,(t_entry*)hl_gc_alloc_gen_owner(&hlt_bytes,maxentries * sizeof(t_entry),MEM_KIND_NOPTR,home),&hlt_bytes);
-	hl_gc_store_ref(&m->values,(t_value*)hl_gc_alloc_gen_owner(&_MVALUES_TYPE,maxentries * sizeof(t_value),_MVALUES_KIND,home),&hlt_bytes);
+	hl_gc_store_ref(&m->values,_MNAME(alloc_values)(maxentries,home),&hlt_bytes);
 	hl_gc_store_ref(&m->cells,hl_gc_alloc_gen_owner(&hlt_bytes,(ncells + maxentries) * ksize,MEM_KIND_NOPTR,home),&hlt_bytes);
 	hl_gc_store_ref(&m->nexts,(signed char*)m->cells + ncells * ksize,&hlt_bytes);
 	m->ncells = ncells;
 	m->maxentries = maxentries;
 	memset(m->cells,0xFF,ncells * ksize);
-	memset(m->values,0,maxentries * sizeof(t_value));
 	for(c=0;c<o->nused;c++) {
 		if( !_MLIVE(o,c) ) {
 			if( moved ) hl_map_walk_drop(moved,ndrops++,c);
@@ -137,12 +149,12 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 		unsigned int hash = _MREHASH(o,c);
 		int ckey = hash % ((unsigned)ncells);
 		memcpy((char*)m->entries + n * sizeof(t_entry),(char*)o->entries + c * sizeof(t_entry),sizeof(t_entry));
-		m->values[n] = o->values[c];
+		_MVAL_ARR(m)[n] = _MVAL_ARR(o)[c];
 		_MSETNEXT(m,n,_MINDEX(m,ckey));
 		_MSETINDEX(m,ckey,n);
 		n++;
 	}
-	hl_gc_record_write(m->values,maxentries * sizeof(t_value));
+	hl_gc_record_write(_MVAL_ARR(m),maxentries * sizeof(t_value));
 	m->nused = n;
 	m->nentries = n;
 	if( successor ) hl_gc_store_ref(&m->walk,successor,&hlt_bytes);
@@ -304,21 +316,22 @@ HL_PRIM void _MNAME(clear)( t_map *m ) {
 		int ksize = _MSMALL(m) ? 1 : sizeof(int);
 		memset(m->cells,0xFF,m->ncells * ksize);
 		memset(m->entries,0,m->maxentries * sizeof(t_entry));
-		memset(m->values,0,m->maxentries * sizeof(t_value));
-		hl_gc_record_write(m->values,m->maxentries * sizeof(t_value));
+		memset(_MVAL_ARR(m),0,m->maxentries * sizeof(t_value));
+		hl_gc_record_write(_MVAL_ARR(m),m->maxentries * sizeof(t_value));
 		m->nentries = 0;
 		m->nused = 0;
 		return;
 	}
 	hl_map_walk *walk = m->walk;
-	hl_gc_clear_values(m,sizeof(t_map),&hlt_bytes);
+	hl_gc_clear_values(&m->cells,sizeof(t_map) - offsetof(t_map,cells),&hlt_bytes);
 	hl_gc_store_ref(&m->walk,walk,&hlt_bytes);
 }
 
 // A structural copy: same entries in the same order, tombstones included, no rehash. No loop walks the copy yet.
 HL_PRIM t_map *_MNAME(copy)( t_map *m ) {
-	t_map *c = (t_map*)hl_gc_alloc_raw(sizeof(t_map));
+	t_map *c = (t_map*)hl_gc_alloc_gen(&hlt_map,sizeof(t_map),MEM_KIND_DYNAMIC | MEM_ZERO);
 	*c = *m;
+	c->t = &hlt_map;
 	c->walk = NULL;
 	hl_gc_record_write(c,sizeof(t_map));
 	if( !m->values )
@@ -326,9 +339,9 @@ HL_PRIM t_map *_MNAME(copy)( t_map *m ) {
 	int ksize = _MSMALL(m) ? 1 : sizeof(int);
 	hl_gc_store_ref(&c->entries,(t_entry*)hl_gc_alloc_noptr(m->maxentries * sizeof(t_entry)),&hlt_bytes);
 	memcpy(c->entries,m->entries,m->maxentries * sizeof(t_entry));
-	hl_gc_store_ref(&c->values,(t_value*)hl_gc_alloc_gen(&_MVALUES_TYPE,m->maxentries * sizeof(t_value),_MVALUES_KIND),&hlt_bytes);
-	memcpy(c->values,m->values,m->maxentries * sizeof(t_value));
-	hl_gc_record_write(c->values,m->maxentries * sizeof(t_value));
+	hl_gc_store_ref(&c->values,_MNAME(alloc_values)(m->maxentries,NULL),&hlt_bytes);
+	memcpy(_MVAL_ARR(c),_MVAL_ARR(m),m->maxentries * sizeof(t_value));
+	hl_gc_record_write(_MVAL_ARR(c),m->maxentries * sizeof(t_value));
 	hl_gc_store_ref(&c->cells,hl_gc_alloc_noptr((m->ncells + m->maxentries) * ksize),&hlt_bytes);
 	hl_gc_store_ref(&c->nexts,(signed char*)c->cells + m->ncells * ksize,&hlt_bytes);
 	memcpy(c->cells,m->cells,m->ncells * ksize);
@@ -396,6 +409,6 @@ HL_PRIM int _MNAME(size)( t_map *m ) {
 
 #undef _MVALUE_LAYOUT
 #undef _MVALUE
-#undef _MVALUES_KIND
-#undef _MVALUES_TYPE
+#undef _MVAL_ARR
+#undef _MVALUES_NOPTR
 #undef _MSCALAR

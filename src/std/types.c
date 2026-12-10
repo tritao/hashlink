@@ -57,7 +57,13 @@ HL_PRIM vstring *hl_alloc_string( uchar *bytes, int length ) {
 	s->length = length;
 	return s;
 }
-HL_PRIM hl_type hlt_dynobj = { HDYNOBJ };
+static unsigned int hl_dynobj_mark_bits[1] = {
+	(1u << (offsetof(vdynobj,lookup) / sizeof(void*))) |
+	(1u << (offsetof(vdynobj,raw_data) / sizeof(void*))) |
+	(1u << (offsetof(vdynobj,values) / sizeof(void*))) |
+	(1u << (offsetof(vdynobj,virtuals) / sizeof(void*)))
+};
+HL_PRIM hl_type hlt_dynobj = { .kind = HDYNOBJ, .mark_bits = hl_dynobj_mark_bits };
 HL_PRIM hl_type hlt_dyn = { HDYN };
 HL_PRIM hl_type hlt_i32 = { HI32 };
 HL_PRIM hl_type hlt_i64 = { HI64 };
