@@ -893,13 +893,6 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 				continue;
 			}
 		}
-#ifdef HL_GC_LINES
-		else if( !gc_young_collecting && p->need_flush && !ph->released && p->starts != NULL ) {
-			double release_started = gc_measure_now();
-			gc_lines_decommit_free_pages(ph);
-			gc_measure_release += gc_measure_now() - release_started;
-		}
-#endif
 		gc_empty_link = &ph->next_page;
 	}
 	return true;
