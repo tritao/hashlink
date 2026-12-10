@@ -99,7 +99,7 @@ static int _MNAME(probe_index)( t_map *m, t_key key, unsigned int hash, int klen
 	int c, ckey;
 	(void)klen;
 	if( !m->values ) return -1;
-	ckey = hash % ((unsigned)m->ncells);
+	ckey = (int)(hash & (unsigned)(m->ncells - 1));
 	c = _MINDEX(m,ckey);
 	while( c >= 0 ) {
 		if( _MMATCH(c) )
@@ -122,10 +122,9 @@ _MSTATIC _MVAL_TYPE *_MNAME(find)( t_map *m, t_key key ) {
 // Moves the live entries, in order, into storage for `maxentries` entries and relinks the chains.
 static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 	t_map old = *m, *o = &old;
-	int i = 0, n = 0, c;
-	int ncells = maxentries;
-	while( H_PRIMES[i] < ncells ) i++;
-	ncells = H_PRIMES[i];
+	int n = 0, c;
+	int ncells = 8;
+	while( ncells < maxentries ) ncells <<= 1;
 
 	int ksize = maxentries < _MLIMIT ? 1 : sizeof(int);
 	// A loop may be walking the map: the positions this rebuild drops let it find its place again.
@@ -147,7 +146,7 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 			continue;
 		}
 		unsigned int hash = _MREHASH(o,c);
-		int ckey = hash % ((unsigned)ncells);
+		int ckey = (int)(hash & (unsigned)(ncells - 1));
 		memcpy((char*)m->entries + n * sizeof(t_entry),(char*)o->entries + c * sizeof(t_entry),sizeof(t_entry));
 		_MVAL_ARR(m)[n] = _MVAL_ARR(o)[c];
 		_MSETNEXT(m,n,_MINDEX(m,ckey));
@@ -174,7 +173,7 @@ static void _MNAME(probe_set)( t_map *m, t_key key, unsigned int hash, int klen,
 	int c, ckey;
 	(void)klen;
 	if( m->values ) {
-		ckey = hash % ((unsigned)m->ncells);
+		ckey = (int)(hash & (unsigned)(m->ncells - 1));
 		c = _MINDEX(m,ckey);
 		while( c >= 0 ) {
 			if( _MMATCH(c) ) {
@@ -186,7 +185,7 @@ static void _MNAME(probe_set)( t_map *m, t_key key, unsigned int hash, int klen,
 	}
 	if( m->nused == m->maxentries )
 		_MNAME(make_room)(m);
-	ckey = hash % ((unsigned)m->ncells);
+	ckey = (int)(hash & (unsigned)(m->ncells - 1));
 	c = m->nused++;
 	_MSET(c);
 	_MSETNEXT(m,c,_MINDEX(m,ckey));
@@ -204,7 +203,7 @@ static bool _MNAME(probe_remove)( t_map *m, t_key key, unsigned int hash, int kl
 	int c, prev = -1, ckey;
 	(void)klen;
 	if( !m->cells ) return false;
-	ckey = hash % ((unsigned)m->ncells);
+	ckey = (int)(hash & (unsigned)(m->ncells - 1));
 	c = _MINDEX(m,ckey);
 	while( c >= 0 ) {
 		if( _MMATCH(c) ) {

@@ -27,10 +27,48 @@
 
 #define H_SIZE_INIT 3
 
-// successive primes that double every time
-static int H_PRIMES[] = {
-	7,17,37,79,163,331,673,1361,2729,5471,10949,21911,43853,87613,175229,350459,700919,1401857,2803727,5607457,11214943,22429903,44859823,89719661,179424673,373587883,776531401,1611623773
-};
+static inline unsigned int hl_mix32( unsigned int x ) {
+	x ^= x >> 16;
+	x *= 0x45d9f3bu;
+	x ^= x >> 16;
+	return x;
+}
+
+static inline bool hl_ustr_eq( const uchar *a, const uchar *b, int len ) {
+	if( a == b || len == 0 ) return true;
+	size_t n = (size_t)len * sizeof(uchar);
+	const unsigned char *pa = (const unsigned char*)a;
+	const unsigned char *pb = (const unsigned char*)b;
+	if( n <= 8 ) {
+		if( n >= 4 ) {
+			uint32_t a0, b0, a1, b1;
+			memcpy(&a0, pa, 4); memcpy(&b0, pb, 4);
+			memcpy(&a1, pa + n - 4, 4); memcpy(&b1, pb + n - 4, 4);
+			return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+		}
+		return a[0] == b[0];
+	}
+	if( n <= 16 ) {
+		uint64_t a0, b0, a1, b1;
+		memcpy(&a0, pa, 8); memcpy(&b0, pb, 8);
+		memcpy(&a1, pa + n - 8, 8); memcpy(&b1, pb + n - 8, 8);
+		return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+	}
+	if( n <= 32 ) {
+		uint64_t a0, b0, a1, b1;
+		memcpy(&a0, pa, 8); memcpy(&b0, pb, 8);
+		memcpy(&a1, pa + 8, 8); memcpy(&b1, pb + 8, 8);
+		if( ((a0 ^ b0) | (a1 ^ b1)) != 0 ) return false;
+		memcpy(&a0, pa + n - 16, 8); memcpy(&b0, pb + n - 16, 8);
+		memcpy(&a1, pa + n - 8, 8); memcpy(&b1, pb + n - 8, 8);
+		return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+	}
+	uint64_t a0, b0, a1, b1;
+	memcpy(&a0, pa, 8); memcpy(&b0, pb, 8);
+	memcpy(&a1, pa + n - 8, 8); memcpy(&b1, pb + n - 8, 8);
+	if( ((a0 ^ b0) | (a1 ^ b1)) != 0 ) return false;
+	return memcmp(pa + 8, pb + 8, n - 16) == 0;
+}
 
 #define _MVAL_TYPE vdynamic*
 
@@ -142,7 +180,7 @@ typedef struct {
 
 #define hlt_key		hlt_i32
 #define hl_hifilter(key) key
-#define hl_hihash(h)	((unsigned)(h))
+#define hl_hihash(h)	hl_mix32((unsigned)(h))
 #define _MKEY_TYPE	int
 #define _MNAME(n)	hl_hi##n
 #define _MMATCH(c)	m->entries[c].key == key
@@ -165,7 +203,7 @@ typedef struct {
 
 #define hlt_key		hlt_i64
 #define hl_hi64filter(key) key
-#define hl_hi64hash(h)	(((unsigned int)h) ^ ((unsigned int)(h>>32)))
+#define hl_hi64hash(h)	hl_mix32(((unsigned int)(h)) ^ ((unsigned int)((h)>>32)))
 #define _MKEY_TYPE	int64
 #define _MNAME(n)	hl_hi64##n
 #define _MMATCH(c)	m->entries[c].key == key
@@ -241,7 +279,7 @@ static unsigned hl_hbhash_n( const uchar *key, int len ) {
 #define _MHASHN(key,klen)	hl_hbhash_n(key,klen)
 #define _MKEY_TYPE	uchar*
 #define _MNAME(n)	hl_hb##n
-#define _MMATCH(c)	(m->entries[c].hash == hash && m->entries[c].len == klen && (_MVAL_ARR(m)[c].key == key || memcmp(_MVAL_ARR(m)[c].key,key,(size_t)klen * sizeof(uchar)) == 0))
+#define _MMATCH(c)	(m->entries[c].hash == hash && m->entries[c].len == klen && (_MVAL_ARR(m)[c].key == key || hl_ustr_eq(_MVAL_ARR(m)[c].key,key,klen)))
 #define _MKEY(m,c)	_MVAL_ARR(m)[c].key
 #define	_MSET(c)	m->entries[c].hash = hash; m->entries[c].len = klen; hl_gc_store_ref(&_MVAL_ARR(m)[c].key,key,&hlt_key)
 #define _MREHASH(m,c)	((m)->entries[c].hash)
@@ -262,6 +300,7 @@ static inline unsigned hl_hshash( vstring *s ) {
 		unsigned h = (unsigned)s->hash;
 		if( h == 0u ) {
 			h = hl_hbhash_n(s->bytes,s->length);
+			if( h == 0u ) h = 1u;
 			s->hash = (int)h;
 		}
 		return h;
@@ -271,7 +310,7 @@ static inline unsigned hl_hshash( vstring *s ) {
 
 // Another String with the same code units; a null key only matches itself.
 static inline bool hl_hs_same_text( vstring *a, vstring *b ) {
-	return a != NULL && b != NULL && a->length == b->length && memcmp(a->bytes,b->bytes,(size_t)a->length * sizeof(uchar)) == 0;
+	return a != NULL && b != NULL && a->length == b->length && hl_ustr_eq(a->bytes,b->bytes,a->length);
 }
 
 typedef struct {
@@ -340,7 +379,7 @@ typedef struct {
 
 #define hlt_key		hlt_i32
 #define hl_his_filter(key) key
-#define hl_his_hash(h)	((unsigned)(h))
+#define hl_his_hash(h)	hl_mix32((unsigned)(h))
 #define _MKEY_TYPE	int
 #define _MNAME(n)	hl_his_##n
 #define _MMATCH(c)	m->entries[c].key == key
