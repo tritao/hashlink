@@ -1386,43 +1386,32 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 		} else {
 			int min_units = ((block >> GC_ALIGN_BITS) + GC_LINE_GRANULES - 1) & ~(GC_LINE_GRANULES - 1);
 			int want_units = GC_TLAB_RUN >> GC_ALIGN_BITS;
-			int got;
-			unsigned char *run;
+			unsigned char *rstart[GC_TLAB_STASH + 1], *rend[GC_TLAB_STASH + 1];
+			int total_units = 0;
 			gc_global_lock(true);
 			if( GC_TLAB_FREES(th)->count ) gc_free_batch_flush(th);
 			gc_check_mark();
-			run = (unsigned char*)gc_allocator_alloc_line_run(oc,kind,min_units,want_units,&got,true);
-			int64 got_bytes = (int64)got << GC_ALIGN_BITS;
-			gc_stats.allocation_count += got >> 2;
+			int nruns = gc_allocator_alloc_line_runs(oc,kind,min_units,want_units,GC_TLAB_STASH + 1,rstart,rend,&total_units);
+			int64 got_bytes = (int64)total_units << GC_ALIGN_BITS;
+			gc_stats.allocation_count += total_units >> 2;
 			gc_stats.total_requested += got_bytes;
 			gc_stats.total_allocated += got_bytes;
-			gc_class_allocations[oc] += got >> 2;
+			gc_class_allocations[oc] += total_units >> 2;
 			gc_class_allocated[oc] += got_bytes;
-			slot->cur = run;
-			slot->end = run + got_bytes;
-			if( got < want_units ) {
+			slot->cur = rstart[0];
+			slot->end = rend[0];
+			if( nruns > 1 ) {
 				if( stash == NULL ) {
 					stash = (gc_tlab_stash*)calloc(1,sizeof(gc_tlab_stash));
 					if( stash == NULL ) out_of_memory("thread allocation buffers");
 					stashes[index] = stash;
 				}
 				stash->epoch = gc_tlab_epoch;
-				stash->next = stash->count = 0;
-				int total = got;
-				while( total < want_units && stash->count < GC_TLAB_STASH ) {
-					unsigned char *more = (unsigned char*)gc_allocator_alloc_line_run(oc,kind,GC_LINE_GRANULES,want_units - total,&got,false);
-					if( more == NULL )
-						break;
-					int64 more_bytes = (int64)got << GC_ALIGN_BITS;
-					gc_stats.allocation_count += got >> 2;
-					gc_stats.total_requested += more_bytes;
-					gc_stats.total_allocated += more_bytes;
-					gc_class_allocations[oc] += got >> 2;
-					gc_class_allocated[oc] += more_bytes;
-					stash->start[stash->count] = more;
-					stash->end[stash->count] = more + more_bytes;
-					stash->count++;
-					total += got;
+				stash->next = 0;
+				stash->count = nruns - 1;
+				for(int i=1;i<nruns;i++) {
+					stash->start[i - 1] = rstart[i];
+					stash->end[i - 1] = rend[i];
 				}
 			} else if( stash != NULL )
 				stash->next = stash->count = 0;
@@ -1919,7 +1908,7 @@ static int gc_flush_mark( gc_mstack *stack ) {
 #ifdef HL_GC_LINES
 			{
 				uintptr_t raw = (uintptr_t)next;
-				DRAM_PREFETCH((unsigned char*)((raw & ~(uintptr_t)(GC_PAGE_SIZE - 1)) + GC_LINES_BITMAP_BYTES + ((raw & (GC_PAGE_SIZE - 1)) >> (GC_ALIGN_BITS + 3))));
+				DRAM_PREFETCH((unsigned char*)((raw & ~(uintptr_t)(GC_PAGE_SIZE - 1)) + (((raw & (GC_PAGE_SIZE - 1)) >> GC_LINE_BITS) * sizeof(gc_line_meta))));
 			}
 #endif
 			ahead[(ahead_first + ahead_count++) & (GC_MARK_AHEAD - 1)] = next;

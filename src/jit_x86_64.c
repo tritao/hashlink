@@ -1474,21 +1474,79 @@ static void emit_small_alloc(code_ctx *ctx, ereg out, hl_jit_alloc_data *data) {
 	emit_mov(ctx,MK_ADDR(R11,data->slot_offset),dst,M_PTR);
 	EMIT(SUB,dst,MK_CONST(data->block),M_PTR);
 	if(data->line_bitmap_bytes) {
-		// Line page: mark the block's start and end bits in the 64 KB-aligned page header bitmaps.
-		// TLAB runs are line-aligned (16 granules = 16 bits), so 16-bit BTS touches only this thread's line.
-		int tmp_reg = (dst == R(RCX)) ? RDX : RCX;
-		ereg tmp = R(tmp_reg);
-		EMIT(_PUSH,tmp,UNUSED,M_PTR);
-		emit_mov(ctx,RTMP,dst,M_PTR);
+		// Interleaved line-meta at base + line*4 (uint16_t starts, uint16_t ends per 128 B line).
+		// Common case (g + units <= 16): ONE 32-bit OR into ONE cache line; straddle case: two 16-bit ORs.
+		int units = data->block >> 3;
+		int ra_reg;
+		ereg r_ptr;
+		bool save_rax_extra = false;
+		if(dst == R(RCX)) {
+			r_ptr = R(RAX);
+			ra_reg = RDX;
+			save_rax_extra = true;
+			EMIT(_PUSH,R(RAX),UNUSED,M_PTR);
+			EMIT(_PUSH,R(RCX),UNUSED,M_PTR);
+			EMIT(_PUSH,R(RDX),UNUSED,M_PTR);
+			emit_mov(ctx,R(RAX),R(RCX),M_PTR);
+		} else if(dst == R(RDX)) {
+			r_ptr = dst;
+			ra_reg = RAX;
+			EMIT(_PUSH,R(RAX),UNUSED,M_PTR);
+			EMIT(_PUSH,R(RCX),UNUSED,M_PTR);
+		} else {
+			r_ptr = dst;
+			ra_reg = RDX;
+			EMIT(_PUSH,R(RCX),UNUSED,M_PTR);
+			EMIT(_PUSH,R(RDX),UNUSED,M_PTR);
+		}
+		ereg ra = R(ra_reg);
+		// R11 = &meta[line] = (ptr & ~0xFFFF) + ((ptr & 0xFF80) >> 5)
+		emit_mov(ctx,RTMP,r_ptr,M_PTR);
 		EMIT(AND,RTMP,MK_CONST(-65536),M_PTR);
-		emit_mov(ctx,tmp,dst,M_PTR);
-		EMIT(AND,tmp,MK_CONST(65535),M_PTR);
-		EMIT(SHR,tmp,MK_CONST(3),M_PTR);
-		B(0x66); B(0x41); B(0x0F); B(0xAB); MOD_RM(0,tmp_reg,R11);
-		if(data->block > HL_WSIZE)
-			EMIT(ADD,tmp,MK_CONST((data->block >> 3) - 1),M_PTR);
-		B(0x66); B(0x41); B(0x0F); B(0xAB); MOD_RM(2,tmp_reg,R11); W(data->line_bitmap_bytes);
-		EMIT(_POP,tmp,UNUSED,M_PTR);
+		emit_mov(ctx,R(RCX),r_ptr,M_PTR);
+		EMIT(AND,R(RCX),MK_CONST(0xFF80),M_PTR);
+		EMIT(SHR,R(RCX),MK_CONST(5),M_PTR);
+		EMIT(ADD,RTMP,R(RCX),M_PTR);
+		// RCX = g = (ptr >> 3) & 15
+		emit_mov(ctx,R(RCX),r_ptr,M_PTR);
+		EMIT(SHR,R(RCX),MK_CONST(3),M_PTR);
+		EMIT(AND,R(RCX),MK_CONST(15),M_I32);
+		int mask = (int)(1u | (1u << (15 + units)));
+		if(units == 1) {
+			emit_ext(ctx,_MOV,ra,VAL_CONST,M_I32,mask);
+			EMIT(SHL,ra,UNUSED,M_I32);
+			// OR dword [R11], ra32 : 41 09 ModRM(0, ra_reg, R11)
+			B(0x41); B(0x09); MOD_RM(0,ra_reg,R11);
+		} else {
+			EMIT(_CMP,R(RCX),MK_CONST(16 - units),M_I32);
+			int straddle = alloc_branch(ctx,JUGt);
+			emit_ext(ctx,_MOV,ra,VAL_CONST,M_I32,mask);
+			EMIT(SHL,ra,UNUSED,M_I32);
+			B(0x41); B(0x09); MOD_RM(0,ra_reg,R11);
+			int done_meta = alloc_branch(ctx,JAlways);
+			alloc_patch(ctx,straddle);
+			emit_mov(ctx,ra,MK_CONST(1),M_I32);
+			EMIT(SHL,ra,UNUSED,M_I32);
+			// OR word [R11], ra16 : 66 41 09 ModRM(0, ra_reg, R11)
+			B(0x66); B(0x41); B(0x09); MOD_RM(0,ra_reg,R11);
+			EMIT(ADD,R(RCX),MK_CONST(units - 17),M_I32);
+			emit_mov(ctx,ra,MK_CONST(1),M_I32);
+			EMIT(SHL,ra,UNUSED,M_I32);
+			// OR word [R11 + 6], ra16 : 66 41 09 ModRM(1, ra_reg, R11) 06
+			B(0x66); B(0x41); B(0x09); MOD_RM(1,ra_reg,R11); B(6);
+			alloc_patch(ctx,done_meta);
+		}
+		if(save_rax_extra) {
+			EMIT(_POP,R(RDX),UNUSED,M_PTR);
+			EMIT(_POP,R(RCX),UNUSED,M_PTR);
+			EMIT(_POP,R(RAX),UNUSED,M_PTR);
+		} else if(dst == R(RDX)) {
+			EMIT(_POP,R(RCX),UNUSED,M_PTR);
+			EMIT(_POP,R(RAX),UNUSED,M_PTR);
+		} else {
+			EMIT(_POP,R(RDX),UNUSED,M_PTR);
+			EMIT(_POP,R(RCX),UNUSED,M_PTR);
+		}
 	}
 	// Preserve all default values, including primitive fields and scan padding.
 	for(int offset=HL_WSIZE;offset<data->block;offset+=HL_WSIZE)

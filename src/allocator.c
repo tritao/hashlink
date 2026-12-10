@@ -547,53 +547,75 @@ static void *gc_alloc_fixed( int oc, int part, int kind ) {
 	return gc_allocator_alloc_run(oc,part,kind,1,&got,true);
 }
 
-// Takes a line-aligned run of [min_units, want_units] granules from a line page for a thread allocation buffer.
-// Aligning both start and length to GC_LINE_GRANULES gives each TLAB exclusive ownership of whole 16-bit bitmap words.
-static void *gc_allocator_alloc_line_run( int oc, int kind, int min_units, int want_units, int *got_units, bool new_page ) {
+// Batch-takes up to `max_runs` line-aligned runs (first >= `min_units`, rest >= GC_LINE_GRANULES, total <= `want_units`)
+// in a single pass over gc_free_pages[pid], opening a new 64 KB line page if no existing page has a usable run.
+static int gc_allocator_alloc_line_runs( int oc, int kind, int min_units, int want_units, int max_runs, unsigned char **starts, unsigned char **ends, int *total_units_out ) {
 	int pid = GC_PID(oc,GC_LINES_PART,kind);
-	gc_pheader *ph;
-	gc_allocator_page_data *p = NULL;
-	int k = -1, skip = 0, avail = 0;
-	for(ph=gc_free_pages[pid];ph;ph=ph->next_page) {
-		p = &ph->alloc;
+	int nruns = 0, total = 0;
+	gc_pheader *ph = gc_free_pages[pid];
+	while( ph && nruns < max_runs && total < want_units ) {
+		gc_allocator_page_data *p = &ph->alloc;
 		if( p->need_flush )
 			flush_free_list(ph);
 		gc_freelist *fl = &p->free;
-		for(int i=fl->current;i<fl->count;i++) {
+		int need = nruns == 0 ? min_units : GC_LINE_GRANULES;
+		bool exhausted = true;
+		for(int i=fl->current;i<fl->count && nruns < max_runs && total < want_units;) {
 			gc_fl *c = GET_FL(fl,i);
 			int s = (-(int)c->pos) & (GC_LINE_GRANULES - 1);
 			int a = ((int)c->count - s) & ~(GC_LINE_GRANULES - 1);
-			if( a >= min_units ) {
-				k = i;
-				skip = s;
-				avail = a;
-				break;
+			if( a < need ) {
+				if( a >= GC_LINE_GRANULES ) exhausted = false;
+				i++;
+				continue;
 			}
+			int bid = (int)c->pos + s;
+			int rem = want_units - total;
+			int taken = a < rem ? a : rem;
+			freelist_take(fl,i,s + taken);
+			p->allocated = 1;
+			gc_young_taken(ph,bid,taken);
+			gc_cards_taken(ph,bid,taken);
+			unsigned char *base = ph->base + (size_t)bid * GC_ALIGN;
+			starts[nruns] = base;
+			ends[nruns] = base + ((size_t)taken << GC_ALIGN_BITS);
+			nruns++;
+			total += taken;
+			need = GC_LINE_GRANULES;
+			if( i < fl->current ) i = fl->current;
 		}
-		if( k >= 0 ) break;
+		if( nruns >= max_runs || total >= want_units ) {
+			gc_free_pages[pid] = (fl->current < fl->count) ? ph : ph->next_page;
+			break;
+		}
+		if( !exhausted ) {
+			// keep cursor on ph if it still has smaller runs, otherwise advance
+			gc_free_pages[pid] = ph;
+		}
+		ph = ph->next_page;
+		if( exhausted ) gc_free_pages[pid] = ph;
 	}
-	if( ph ) {
-		gc_free_pages[pid] = ph;
-	} else {
-		gc_free_pages[pid] = NULL;
-		if( !new_page )
-			return NULL;
+	if( nruns == 0 ) {
 		ph = gc_allocator_new_page(pid, GC_SIZES[GC_LINES_PART], GC_PAGE_SIZE, kind, GC_LAYOUT_LINES);
-		p = &ph->alloc;
-		k = p->free.current;
-		skip = 0;
-		avail = (int)GET_FL(&p->free,k)->count & ~(GC_LINE_GRANULES - 1);
+		gc_allocator_page_data *p = &ph->alloc;
+		int k = p->free.current;
+		gc_fl *c = GET_FL(&p->free,k);
+		int avail = (int)c->count & ~(GC_LINE_GRANULES - 1);
+		int bid = (int)c->pos;
+		int taken = avail < want_units ? avail : want_units;
+		freelist_take(&p->free,k,taken);
+		p->allocated = 1;
+		gc_young_taken(ph,bid,taken);
+		gc_cards_taken(ph,bid,taken);
+		unsigned char *base = ph->base + (size_t)bid * GC_ALIGN;
+		starts[0] = base;
+		ends[0] = base + ((size_t)taken << GC_ALIGN_BITS);
+		nruns = 1;
+		total = taken;
 		gc_free_pages[pid] = ph;
 	}
-	gc_fl *c = GET_FL(&p->free,k);
-	int bid = (int)c->pos + skip;
-	int taken = avail < want_units ? avail : want_units;
-	freelist_take(&p->free,k,skip + taken);
-	*got_units = taken;
-	ph->alloc.allocated = 1;
-	gc_young_taken(ph,bid,taken);
-	gc_cards_taken(ph,bid,taken);
-	return ph->base + (size_t)bid * GC_ALIGN;
+	*total_units_out = total;
+	return nruns;
 }
 
 static void *gc_alloc_var( int oc, int part, int size, int kind ) {
@@ -922,7 +944,7 @@ static void gc_allocator_release_empty_pages( int oc ) {
 static void gc_allocator_reset_page( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
 	if( p->sizes ) MZERO(p->sizes + p->first_block,ph->block_count - p->first_block);
-	if( p->starts ) MZERO(p->starts,gc_lines_bitmap_bytes(ph->block_count) * 2);
+	if( p->starts ) MZERO(p->starts,GC_LINES_META_BYTES);
 	int bits = p->free.size_bits;
 	free_freelist(&p->free);
 	alloc_freelist(&p->free,bits);
@@ -991,10 +1013,10 @@ static void gc_call_finalizers(){
 			gc_allocator_page_data *p = &ph->alloc;
 			if( p->starts ) {
 				int count = ph->block_count;
-				int bid = gc_bits_next(p->starts,p->first_block,count);
+				int bid = gc_lines_next_start(ph,p->first_block,count);
 				while( bid < count ) {
 					int units = gc_lines_units_fast(ph,bid);
-					int next = gc_bits_next(p->starts,bid + units,count);
+					int next = gc_lines_next_start(ph,bid + units,count);
 					if( (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) {
 						unsigned char *ptr = ph->base + (size_t)bid * p->block_size;
 						void *finalizer = *(void**)ptr;
@@ -1080,7 +1102,7 @@ static int gc_allocator_get_block_id( gc_pheader *page, void *block ) {
 		if( page->alloc.sizes[bid] == 0 )
 			return -1;
 	} else if( page->alloc.starts ) {
-		if( bid < page->alloc.first_block || !gc_bit_get(page->alloc.starts,bid) )
+		if( bid < page->alloc.first_block || !gc_lines_has_start(page,bid) )
 			return -1;
 	}
 	return bid;
@@ -1096,7 +1118,7 @@ static HL_INLINE int gc_allocator_mark_bid( gc_pheader *page, void *block ) {
 		int bid = offset >> GC_ALIGN_BITS;
 		if( bid < page->alloc.first_block || bid >= page->block_count ) return -1;
 		if( (*(volatile unsigned char*)&page->bmp[bid >> 3] & (1u << (bid & 7))) != 0 ) return -1;
-		if( !gc_bit_get(page->alloc.starts,bid) ) return -1;
+		if( !gc_lines_has_start(page,bid) ) return -1;
 		return bid;
 	}
 #endif
