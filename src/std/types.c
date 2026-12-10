@@ -631,11 +631,15 @@ HL_PRIM venum *hl_enum_tag_box( hl_type *t, int tag ) {
 	if( tag == 0 ) return NULL;
 	if( t->kind != HENUMTAG || tag < 1 || tag > t->tenumtag->ncases ) hl_error("Invalid enum tag");
 	void **slot = t->tenumtag->cache_slots[tag-1];
-	if( *slot == NULL ) {
-		venum *value = hl_alloc_enum(t->tenumtag->boxed_type,tag-1);
-		hl_gc_store_ref(slot,value,t->tenumtag->boxed_type);
-	}
-	return (venum*)*slot;
+#if defined(__GNUC__)
+	venum *cached = (venum*)__atomic_load_n(slot, __ATOMIC_ACQUIRE);
+#else
+	venum *cached = (venum*)hl_atomic_load_ptr(slot);
+#endif
+	if( cached != NULL ) return cached;
+	venum *value = hl_alloc_enum(t->tenumtag->boxed_type,tag-1);
+	hl_gc_store_ref(slot,value,t->tenumtag->boxed_type);
+	return value;
 }
 
 HL_PRIM int hl_enum_tag_unbox( hl_type *t, vdynamic *value ) {

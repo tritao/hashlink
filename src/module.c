@@ -107,12 +107,21 @@ static void module_registry_free() {
 }
 
 static void module_registry_init() {
-	if( modules_lock != NULL ) return;
+#if defined(__GNUC__)
+	if( __atomic_load_n(&modules_lock, __ATOMIC_ACQUIRE) != NULL ) return;
+#else
+	if( hl_atomic_load_ptr(&modules_lock) != NULL ) return;
+#endif
 	hl_global_lock(true);
 	if( modules_lock == NULL ) {
-		modules_lock = hl_mutex_alloc(false);
+		hl_mutex *lock = hl_mutex_alloc(false);
 		hl_add_root(&modules_lock);
 		hl_setup.free_module_registry = module_registry_free;
+#if defined(__GNUC__)
+		__atomic_store_n(&modules_lock, lock, __ATOMIC_RELEASE);
+#else
+		hl_atomic_store_ptr(&modules_lock, lock);
+#endif
 	}
 	hl_global_lock(false);
 }

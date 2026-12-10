@@ -230,8 +230,13 @@ HL_PRIM int hl_hash_gen( const uchar *name, bool cache_name ) {
 }
 
 HL_PRIM vbyte *hl_field_name( int hash ) {
-	hl_field_lookup *l = hl_lookup_find(hl_cache, hl_cache_count, hash);
-	return l ? (vbyte*)l->t : (vbyte*)USTR("???");
+	hl_field_lookup *l;
+	vbyte *name;
+	hl_mutex_acquire(hl_cache_lock);
+	l = hl_lookup_find(hl_cache, hl_cache_count, hash);
+	name = l ? (vbyte*)l->t : (vbyte*)USTR("???");
+	hl_mutex_release(hl_cache_lock);
+	return name;
 }
 
 HL_PRIM void hl_cache_free() {

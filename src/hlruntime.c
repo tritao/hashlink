@@ -47,12 +47,21 @@ static void failed_retirements_free() {
 }
 
 static void failed_retirement_add( hl_runtime_module *runtime ) {
-	if( failed_retirements_lock == NULL ) {
+#if defined(__GNUC__)
+	if( __atomic_load_n(&failed_retirements_lock, __ATOMIC_ACQUIRE) == NULL ) {
+#else
+	if( hl_atomic_load_ptr(&failed_retirements_lock) == NULL ) {
+#endif
 		hl_global_lock(true);
 		if( failed_retirements_lock == NULL ) {
-			failed_retirements_lock = hl_mutex_alloc(false);
+			hl_mutex *lock = hl_mutex_alloc(false);
 			hl_add_root(&failed_retirements_lock);
 			hl_setup.free_runtime_retirements = failed_retirements_free;
+#if defined(__GNUC__)
+			__atomic_store_n(&failed_retirements_lock, lock, __ATOMIC_RELEASE);
+#else
+			hl_atomic_store_ptr(&failed_retirements_lock, lock);
+#endif
 		}
 		hl_global_lock(false);
 	}
