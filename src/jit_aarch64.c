@@ -1309,6 +1309,39 @@ static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data )
 	slow[nslow++] = alloc_branch_cond(ctx, COND_HI);
 	emit_ld_st(ctx, false, M_PTR, dst, ARM_TMP1, data->slot_offset);
 	encode_add_sub_imm(ctx, 1, 1 /*SUB*/, 0, 0, data->block, dst, dst);
+	if( data->line_bitmap_bytes ) {
+		// Line page: mark the block's start and end bits in the 64 KB-aligned page header bitmaps.
+		bool spill_x0 = (dst == ARM_TMP3);
+		Arm64Reg tmp3 = spill_x0 ? X0 : ARM_TMP3;
+		if( spill_x0 ) {
+			emit_sp_offs(ctx, -16);
+			emit_ld_st(ctx, false, M_PTR, X0, SP_REG, 0);
+		}
+		for( int pass = 0; pass < 2; pass++ ) {
+			int add_granules = pass ? (data->block >> 3) - 1 : 0;
+			int bmp_offs = pass ? data->line_bitmap_bytes : 0;
+			load_immediate(ctx, -65536, ARM_TMP2, true);
+			encode_logical_reg(ctx, 1, 0x00 /*AND*/, 0, 0, ARM_TMP2, 0, dst, ARM_TMP1);
+			if( bmp_offs ) encode_add_sub_imm(ctx, 1, 0 /*ADD*/, 0, 0, bmp_offs, ARM_TMP1, ARM_TMP1);
+			load_immediate(ctx, 65535, ARM_TMP2, true);
+			encode_logical_reg(ctx, 1, 0x00 /*AND*/, 0, 0, ARM_TMP2, 0, dst, ARM_TMP2);
+			load_immediate(ctx, 3, tmp3, true);
+			encode_shift_reg(ctx, 1, 0x01 /*LSRV*/, tmp3, ARM_TMP2, ARM_TMP2);
+			if( add_granules ) encode_add_sub_imm(ctx, 1, 0 /*ADD*/, 0, 0, add_granules, ARM_TMP2, ARM_TMP2);
+			encode_add_sub_reg(ctx, 1, 0 /*ADD*/, 0, 1 /*LSR*/, ARM_TMP2, 3, ARM_TMP1, ARM_TMP1);
+			load_immediate(ctx, 7, tmp3, true);
+			encode_logical_reg(ctx, 0, 0x00 /*AND*/, 0, 0, tmp3, 0, ARM_TMP2, ARM_TMP2);
+			load_immediate(ctx, 1, tmp3, false);
+			encode_shift_reg(ctx, 0, 0x00 /*LSLV*/, ARM_TMP2, tmp3, ARM_TMP2);
+			emit_ld_st(ctx, true, M_UI8, tmp3, ARM_TMP1, 0);
+			encode_logical_reg(ctx, 0, 0x01 /*ORR*/, 0, 0, ARM_TMP2, 0, tmp3, tmp3);
+			emit_ld_st(ctx, false, M_UI8, tmp3, ARM_TMP1, 0);
+		}
+		if( spill_x0 ) {
+			emit_ld_st(ctx, true, M_PTR, X0, SP_REG, 0);
+			emit_sp_offs(ctx, 16);
+		}
+	}
 	// Preserve all default values, including primitive fields and scan padding.
 	for( int offset = HL_WSIZE; offset < data->block; offset += HL_WSIZE )
 		emit_ld_st(ctx, false, M_PTR, XZR, dst, offset);

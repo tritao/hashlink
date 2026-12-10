@@ -190,8 +190,8 @@ static int64 gc_page_serial = 0;
 #define GC_LAYOUT_LINES	2
 
 static gc_pheader *gc_allocator_new_page( int pid, int block, int size, int kind, int layout ) {
-	// increase size based on previously allocated pages
-	if( block < 256 ) {
+	// increase size based on previously allocated pages (line pages stay fixed at GC_PAGE_SIZE)
+	if( block < 256 && layout != GC_LAYOUT_LINES ) {
 		int num_pages = 0;
 		int count = 1;
 		gc_pheader *ph = gc_pages[pid];
@@ -547,9 +547,60 @@ static void *gc_alloc_fixed( int oc, int part, int kind ) {
 	return gc_allocator_alloc_run(oc,part,kind,1,&got,true);
 }
 
+// Takes a line-aligned run of [min_units, want_units] granules from a line page for a thread allocation buffer.
+// Aligning both start and length to GC_LINE_GRANULES gives each TLAB exclusive ownership of whole 16-bit bitmap words.
+static void *gc_allocator_alloc_line_run( int oc, int kind, int min_units, int want_units, int *got_units, bool new_page ) {
+	int pid = GC_PID(oc,GC_LINES_PART,kind);
+	gc_pheader *ph;
+	gc_allocator_page_data *p = NULL;
+	int k = -1, skip = 0, avail = 0;
+	for(ph=gc_free_pages[pid];ph;ph=ph->next_page) {
+		p = &ph->alloc;
+		if( p->need_flush )
+			flush_free_list(ph);
+		gc_freelist *fl = &p->free;
+		for(int i=fl->current;i<fl->count;i++) {
+			gc_fl *c = GET_FL(fl,i);
+			int s = (-(int)c->pos) & (GC_LINE_GRANULES - 1);
+			int a = ((int)c->count - s) & ~(GC_LINE_GRANULES - 1);
+			if( a >= min_units ) {
+				k = i;
+				skip = s;
+				avail = a;
+				break;
+			}
+		}
+		if( k >= 0 ) break;
+	}
+	if( ph ) {
+		gc_free_pages[pid] = ph;
+	} else {
+		gc_free_pages[pid] = NULL;
+		if( !new_page )
+			return NULL;
+		ph = gc_allocator_new_page(pid, GC_SIZES[GC_LINES_PART], GC_PAGE_SIZE, kind, GC_LAYOUT_LINES);
+		p = &ph->alloc;
+		k = p->free.current;
+		skip = 0;
+		avail = (int)GET_FL(&p->free,k)->count & ~(GC_LINE_GRANULES - 1);
+		gc_free_pages[pid] = ph;
+	}
+	gc_fl *c = GET_FL(&p->free,k);
+	int bid = (int)c->pos + skip;
+	int taken = avail < want_units ? avail : want_units;
+	freelist_take(&p->free,k,skip + taken);
+	*got_units = taken;
+	ph->alloc.allocated = 1;
+	gc_young_taken(ph,bid,taken);
+	gc_cards_taken(ph,bid,taken);
+	return ph->base + (size_t)bid * GC_ALIGN;
+}
+
 static void *gc_alloc_var( int oc, int part, int size, int kind ) {
 	int pid = GC_PID(oc,part,kind);
-	gc_pheader *ph = gc_free_pages[pid];
+	// Line pages keep gc_free_pages[pid] for small TLAB hole reuse and gc_short_pages[pid] as the medium/overflow cursor.
+	gc_pheader **cursor = part == GC_LINES_PART ? &gc_short_pages[pid] : &gc_free_pages[pid];
+	gc_pheader *ph = *cursor;
 	gc_allocator_page_data *p = NULL;
 	unsigned char *ptr;
 	fl_cursor nblocks = (fl_cursor)(size >> GC_SBITS[part]);
@@ -613,7 +664,7 @@ alloc_var:
 		if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 		p->sizes[bid] = (unsigned char)nblocks;
 	}
-	gc_free_pages[pid] = ph;
+	*cursor = ph;
 	if( gc_young_enabled && kind == MEM_KIND_FINALIZER ) gc_young_add_finalizer(ptr);
 	return ptr;
 }
@@ -632,17 +683,17 @@ static void *gc_allocator_alloc( int *size, int page_kind, int oc ) {
 		ph->alloc.allocated = 1;
 		return ph->base;
 	}
-	if( sz <= GC_SIZES[GC_FIXED_PARTS-1] && page_kind != MEM_KIND_FINALIZER ) {
-		int part = GC_FIXED_PART(sz);
-		*size = GC_SIZES[part];
-		return gc_alloc_fixed(oc, part, page_kind);
-	}
 #	ifdef HL_GC_LINES
 	if( sz <= GC_LINES_MAX && GC_LINES_KIND(page_kind) ) {
 		*size = sz;
 		return gc_alloc_var(oc, GC_LINES_PART, sz, page_kind);
 	}
 #	endif
+	if( sz <= GC_SIZES[GC_FIXED_PARTS-1] && page_kind != MEM_KIND_FINALIZER ) {
+		int part = GC_FIXED_PART(sz);
+		*size = GC_SIZES[part];
+		return gc_alloc_fixed(oc, part, page_kind);
+	}
 	int p;
 	for(p=GC_FIXED_PARTS;p<GC_LINES_PART;p++) {
 		int block = GC_SIZES[p];
@@ -942,7 +993,7 @@ static void gc_allocator_before_mark( void ) {
 static HL_INLINE int gc_allocator_fast_block_size( gc_pheader *page, void *block ) {
 	gc_allocator_page_data *p = &page->alloc;
 	if( p->sizes ) return p->sizes[(int)(((unsigned char*)block) - page->base) / p->block_size] * p->block_size;
-	if( p->starts ) return gc_lines_units(page,(int)(((unsigned char*)block) - page->base) >> GC_ALIGN_BITS) << GC_ALIGN_BITS;
+	if( p->starts ) return gc_lines_units_fast(page,(int)(((unsigned char*)block) - page->base) >> GC_ALIGN_BITS) << GC_ALIGN_BITS;
 	return p->block_size;
 }
 
@@ -1283,6 +1334,10 @@ static int gc_allocator_free_block( gc_pheader *ph, int bid ) {
 		if( p->starts ) gc_lines_clear_units(ph,bid,count);
 		return bytes;
 	}
+	// On an active line page, small blocks may share a bitmap word with a live thread TLAB cursor: leave their
+	// extent bits untouched until the next sweep so TLAB bit-sets stay lock-free and race-free.
+	if( p->starts && bytes <= GC_SIZES[GC_FIXED_PARTS-1] )
+		return bytes;
 	gc_freelist *fl = &p->free;
 	gc_pheader **cursor = &gc_free_pages[pid];
 	if( gc_page_splits_runs(p) ) {
@@ -1298,5 +1353,7 @@ static int gc_allocator_free_block( gc_pheader *ph, int bid ) {
 	// Allocation looks for room from its cursor on, and pages are prepended: a page newer than the cursor's lies before it,
 	// where allocation would not look until the next collection.
 	if( !*cursor || p->serial > (*cursor)->alloc.serial ) *cursor = ph;
+	if( p->part == GC_LINES_PART && (!gc_short_pages[pid] || p->serial > gc_short_pages[pid]->alloc.serial) )
+		gc_short_pages[pid] = ph;
 	return bytes;
 }

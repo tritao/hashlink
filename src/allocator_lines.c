@@ -18,8 +18,10 @@
 #define GC_LINE_GRANULES	(GC_LINE_BYTES >> GC_ALIGN_BITS)
 // The largest block a line page holds; larger ones go to the variable and large pages.
 #define GC_LINES_MAX		8192
-// The kinds HL_GC_LINES routes to line pages: pointer-free blocks first, which the mark never scans.
-#define GC_LINES_KIND(kind)	((kind) == MEM_KIND_NOPTR)
+// The bytes each of a fixed 64 KB line page's two bitmaps takes (a bit per granule).
+#define GC_LINES_BITMAP_BYTES	((GC_PAGE_SIZE >> GC_ALIGN_BITS) >> 3)
+// The kinds HL_GC_LINES routes to line pages: every kind except finalizers, which still use per-block size tables.
+#define GC_LINES_KIND(kind)	((kind) != MEM_KIND_FINALIZER)
 
 static int gc_lines_verify = -1;
 
@@ -82,6 +84,8 @@ static HL_INLINE int gc_lines_bitmap_bytes( int granules ) {
 static int gc_lines_layout( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
 	int bytes = gc_lines_bitmap_bytes(ph->block_count);
+	if( ph->page_size != GC_PAGE_SIZE || bytes != GC_LINES_BITMAP_BYTES )
+		hl_fatal("GC line page must be GC_PAGE_SIZE");
 	p->starts = ph->base;
 	p->ends = ph->base + bytes;
 	MZERO(p->starts,bytes * 2);
@@ -89,13 +93,34 @@ static int gc_lines_layout( gc_pheader *ph ) {
 	return start_pos + ((-start_pos) & (GC_LINE_BYTES - 1));
 }
 
+// Marks the start and end bits of a block of `block` bytes at `ptr` in a fixed 64 KB line page.
+// Used by thread allocation buffers without the global lock: each TLAB run is line-aligned, so no two threads share a bitmap byte.
+static HL_INLINE void gc_lines_mark_extent( unsigned char *ptr, int block ) {
+	uintptr_t raw = (uintptr_t)ptr;
+	unsigned char *base = (unsigned char*)(raw & ~(uintptr_t)(GC_PAGE_SIZE - 1));
+	unsigned int bid = (unsigned int)(raw & (GC_PAGE_SIZE - 1)) >> GC_ALIGN_BITS;
+	unsigned int ebid = bid + ((unsigned int)block >> GC_ALIGN_BITS) - 1;
+	base[bid >> 3] |= (unsigned char)(1u << (bid & 7));
+	base[GC_LINES_BITMAP_BYTES + (ebid >> 3)] |= (unsigned char)(1u << (ebid & 7));
+}
+
+// Fast path when `bid` is already known to be a valid block start (e.g. during mark): checks the first 64-bit word inline.
+static HL_INLINE int gc_lines_units_fast( gc_pheader *ph, int bid ) {
+	const unsigned char *ends = ph->alloc.ends;
+	uint64_t word;
+	memcpy(&word,ends + ((bid >> 6) << 3),8);
+	word >>= bid & 63;
+	if( word ) return gc_ctz64(word) + 1;
+	int end = gc_bits_next(ends,(bid | 63) + 1,ph->block_count);
+	if( end >= ph->block_count ) hl_fatal("GC line page: a block has no end");
+	return end - bid + 1;
+}
+
 // The granules of the block starting at `bid`, or 0 when none starts there.
 static HL_INLINE int gc_lines_units( gc_pheader *ph, int bid ) {
 	gc_allocator_page_data *p = &ph->alloc;
 	if( !gc_bit_get(p->starts,bid) ) return 0;
-	int end = gc_bits_next(p->ends,bid,ph->block_count);
-	if( end >= ph->block_count ) hl_fatal("GC line page: a block has no end");
-	return end - bid + 1;
+	return gc_lines_units_fast(ph,bid);
 }
 
 static HL_INLINE void gc_lines_set_units( gc_pheader *ph, int bid, int units ) {
@@ -137,19 +162,53 @@ static void gc_lines_flush( gc_pheader *ph, gc_freelist *fl ) {
 	}
 	MZERO(live,(lines + 7) >> 3);
 	unsigned char *bmp = ph->bmp;
-	int bid = gc_bits_next(p->starts,first,count);
-	while( bid < count ) {
-		int end = gc_bits_next(p->ends,bid,count);
-		if( end >= count ) hl_fatal("GC line page: a block has no end");
-		int next = gc_bits_next(p->starts,bid + 1,count);
-		if( gc_lines_verify ) gc_lines_check(next > end,ph,"a block starts inside another");
-		if( bmp && gc_bit_get(bmp,bid) ) {
-			for(int line=bid / GC_LINE_GRANULES;line<=end / GC_LINE_GRANULES;line++) gc_bit_set(live,line);
+	if( !gc_lines_verify ) {
+		int bytes = GC_LINES_BITMAP_BYTES;
+		if( !bmp ) {
+			MZERO(p->starts,bytes * 2);
 		} else {
-			gc_bit_clear(p->starts,bid);
-			gc_bit_clear(p->ends,end);
+			unsigned char new_starts[GC_LINES_BITMAP_BYTES];
+			unsigned char new_ends[GC_LINES_BITMAP_BYTES];
+			MZERO(new_starts,bytes);
+			MZERO(new_ends,bytes);
+			int words = count >> 6;
+			for(int w=first>>6;w<words;w++) {
+				uint64_t m;
+				memcpy(&m,bmp + (w << 3),8);
+				if( !m ) continue;
+				int base_bid = w << 6;
+				if( base_bid < first ) {
+					m &= ~((1ULL << (first - base_bid)) - 1);
+					if( !m ) continue;
+				}
+				while( m ) {
+					int bid = base_bid + gc_ctz64(m);
+					m &= m - 1;
+					if( !gc_bit_get(p->starts,bid) ) continue;
+					int end = bid + gc_lines_units_fast(ph,bid) - 1;
+					gc_bit_set(new_starts,bid);
+					gc_bit_set(new_ends,end);
+					for(int line=bid / GC_LINE_GRANULES;line<=end / GC_LINE_GRANULES;line++) gc_bit_set(live,line);
+				}
+			}
+			memcpy(p->starts,new_starts,bytes);
+			memcpy(p->ends,new_ends,bytes);
 		}
-		bid = next;
+	} else {
+		int bid = gc_bits_next(p->starts,first,count);
+		while( bid < count ) {
+			int end = gc_bits_next(p->ends,bid,count);
+			if( end >= count ) hl_fatal("GC line page: a block has no end");
+			int next = gc_bits_next(p->starts,bid + 1,count);
+			gc_lines_check(next > end,ph,"a block starts inside another");
+			if( bmp && gc_bit_get(bmp,bid) ) {
+				for(int line=bid / GC_LINE_GRANULES;line<=end / GC_LINE_GRANULES;line++) gc_bit_set(live,line);
+			} else {
+				gc_bit_clear(p->starts,bid);
+				gc_bit_clear(p->ends,end);
+			}
+			bid = next;
+		}
 	}
 	int run = -1;
 	for(int line=first / GC_LINE_GRANULES;line<=lines;line++) {

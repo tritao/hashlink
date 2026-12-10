@@ -253,7 +253,12 @@ static void gc_page_detach( gc_pheader *ph );
 // Allocation buffers. Each thread reserves a run of consecutive free blocks of one size class and then hands them
 // out without taking the global lock or touching shared counters. A slot is only written by its own thread while it
 // runs, and by the collector once the thread is blocked, so no atomic is needed.
+#ifdef HL_GC_LINES
+// On line pages, small sizes of one kind share a single bump-pointer slot per owner class.
+#	define GC_TLAB_SLOTS	(1 << PAGE_KIND_BITS)
+#else
 #	define GC_TLAB_SLOTS	(GC_FIXED_PARTS << PAGE_KIND_BITS)
+#endif
 // One group of slots per owner class: the unowned class and each registered one take part in the fast path. The shared
 // overflow class has none: its owners allocate through the locked path.
 #	define GC_TLAB_ALL_SLOTS	(GC_PAGE_CLASSES * GC_TLAB_SLOTS)
@@ -316,14 +321,18 @@ static void gc_tlab_unused( hl_thread_info *t, int64 *bytes, int64 *count ) {
 	gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
 	int i, j;
 	for(i=0;i<GC_TLAB_ALL_SLOTS;i++) {
-		int block = GC_SIZES[(i % GC_TLAB_SLOTS) >> PAGE_KIND_BITS];
 		int64 left = (int64)(slots[i].end - slots[i].cur);
 		gc_tlab_stash *stash = stashes[i];
 		if( stash && stash->epoch == gc_tlab_epoch )
 			for(j=stash->next;j<stash->count;j++)
 				left += (int64)(stash->end[j] - stash->start[j]);
 		*bytes += left;
+#ifdef HL_GC_LINES
+		*count += left >> (GC_ALIGN_BITS + 2);
+#else
+		int block = GC_SIZES[(i % GC_TLAB_SLOTS) >> PAGE_KIND_BITS];
 		*count += left / block;
+#endif
 	}
 }
 #endif
@@ -1279,9 +1288,15 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
 	// Compiled code zeroes the block word by word, so only the original classes (up to five words) are allocated inline.
 	if(rt->nbindings || rt->size <= 0 || rt->size > GC_JIT_INLINE_MAX) return false;
 	int rounded = rt->size + ((-rt->size) & (GC_ALIGN-1));
-	int part = GC_FIXED_PART(rounded);
 	memset(data,0,sizeof(*data));
-	data->type = type; data->runtime = rt; data->block = GC_SIZES[part];
+	data->type = type; data->runtime = rt;
+#ifdef HL_GC_LINES
+	data->block = rounded;
+	data->line_bitmap_bytes = GC_LINES_BITMAP_BYTES;
+#else
+	int part = GC_FIXED_PART(rounded);
+	data->block = GC_SIZES[part];
+#endif
 	intptr_t tls = (intptr_t)((uintptr_t)&current_thread - (uintptr_t)__builtin_thread_pointer());
 	if(tls < (-2147483647-1) || tls > 2147483647) return false;
 	data->tls_offset = (int)tls;
@@ -1292,7 +1307,11 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
 		oc = gc_owner_class_lookup(type->gc_owner);
 		if( oc < 0 ) return false;
 	}
+#ifdef HL_GC_LINES
+	data->slot_offset = (oc * GC_TLAB_SLOTS + (rt->hasPtr ? MEM_KIND_DYNAMIC : MEM_KIND_NOPTR)) * sizeof(gc_tlab_slot);
+#else
 	data->slot_offset = (oc * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | (rt->hasPtr ? MEM_KIND_DYNAMIC : MEM_KIND_NOPTR))) * sizeof(gc_tlab_slot);
+#endif
 #define GC_TLAB_GUARD(value, bits, width) { \
 	data->guards[data->nguards].address = (void*)&(value); \
 	data->guards[data->nguards].mask = (bits); \
@@ -1334,6 +1353,84 @@ static HL_INLINE void gc_tlab_clear( unsigned char *ptr, int size, int flags, in
 static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 	int kind = flags & PAGE_KIND_MASK;
 	int rounded = size + ((-size) & (GC_ALIGN - 1));
+#ifdef HL_GC_LINES
+	int block = rounded;
+	int index = oc * GC_TLAB_SLOTS + kind;
+	gc_tlab_slot *slot = (gc_tlab_slot*)th->gc_tlab + index;
+	if( slot->cur > slot->end )
+		hl_fatal("GC allocation buffer overran its run");
+	if( (size_t)(slot->end - slot->cur) < (size_t)block ) {
+		gc_tlab_stash **stashes = GC_TLAB_STASHES(th);
+		gc_tlab_stash *stash = stashes[index];
+		int found = -1;
+		if( stash && stash->epoch == gc_tlab_epoch ) {
+			for(int i=stash->next;i<stash->count;i++) {
+				if( (size_t)(stash->end[i] - stash->start[i]) >= (size_t)block ) {
+					found = i;
+					break;
+				}
+			}
+		}
+		if( found >= 0 ) {
+			slot->cur = stash->start[found];
+			slot->end = stash->end[found];
+			if( found != stash->next ) {
+				stash->start[found] = stash->start[stash->next];
+				stash->end[found] = stash->end[stash->next];
+			}
+			stash->next++;
+		} else {
+			int min_units = ((block >> GC_ALIGN_BITS) + GC_LINE_GRANULES - 1) & ~(GC_LINE_GRANULES - 1);
+			int want_units = GC_TLAB_RUN >> GC_ALIGN_BITS;
+			int got;
+			unsigned char *run;
+			gc_global_lock(true);
+			if( GC_TLAB_FREES(th)->count ) gc_free_batch_flush(th);
+			gc_check_mark();
+			run = (unsigned char*)gc_allocator_alloc_line_run(oc,kind,min_units,want_units,&got,true);
+			int64 got_bytes = (int64)got << GC_ALIGN_BITS;
+			gc_stats.allocation_count += got >> 2;
+			gc_stats.total_requested += got_bytes;
+			gc_stats.total_allocated += got_bytes;
+			gc_class_allocations[oc] += got >> 2;
+			gc_class_allocated[oc] += got_bytes;
+			slot->cur = run;
+			slot->end = run + got_bytes;
+			if( got < want_units ) {
+				if( stash == NULL ) {
+					stash = (gc_tlab_stash*)calloc(1,sizeof(gc_tlab_stash));
+					if( stash == NULL ) out_of_memory("thread allocation buffers");
+					stashes[index] = stash;
+				}
+				stash->epoch = gc_tlab_epoch;
+				stash->next = stash->count = 0;
+				int total = got;
+				while( total < want_units && stash->count < GC_TLAB_STASH ) {
+					unsigned char *more = (unsigned char*)gc_allocator_alloc_line_run(oc,kind,GC_LINE_GRANULES,want_units - total,&got,false);
+					if( more == NULL )
+						break;
+					int64 more_bytes = (int64)got << GC_ALIGN_BITS;
+					gc_stats.allocation_count += got >> 2;
+					gc_stats.total_requested += more_bytes;
+					gc_stats.total_allocated += more_bytes;
+					gc_class_allocations[oc] += got >> 2;
+					gc_class_allocated[oc] += more_bytes;
+					stash->start[stash->count] = more;
+					stash->end[stash->count] = more + more_bytes;
+					stash->count++;
+					total += got;
+				}
+			} else if( stash != NULL )
+				stash->next = stash->count = 0;
+			gc_global_lock(false);
+		}
+	}
+	unsigned char *ptr = slot->cur;
+	slot->cur = ptr + block;
+	gc_lines_mark_extent(ptr,block);
+	gc_tlab_clear(ptr,size,flags,block);
+	return ptr;
+#else
 	int part = GC_FIXED_PART(rounded);
 	int block = GC_SIZES[part];
 	int index = oc * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | kind);
@@ -1395,6 +1492,7 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 	slot->cur += block;
 	gc_tlab_clear(ptr,size,flags,block);
 	return ptr;
+#endif
 }
 #endif
 
@@ -1570,6 +1668,31 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 		if( th ) {
 			int kind = flags & PAGE_KIND_MASK;
 			int rounded = size + ((-size) & (GC_ALIGN - 1));
+#ifdef HL_GC_LINES
+			int block = rounded;
+			int index = oc * GC_TLAB_SLOTS + kind;
+			gc_tlab_slot *slot = (gc_tlab_slot*)th->gc_tlab + index;
+			unsigned char *ptr = slot->cur;
+			if( (size_t)(slot->end - ptr) >= (size_t)block ) {
+				slot->cur = ptr + block;
+				gc_lines_mark_extent(ptr,block);
+				gc_tlab_clear(ptr,size,flags,block);
+				return ptr;
+			}
+			gc_tlab_stash *stash = GC_TLAB_STASHES(th)[index];
+			if( stash && stash->epoch == gc_tlab_epoch && stash->next < stash->count ) {
+				unsigned char *s = stash->start[stash->next];
+				unsigned char *e = stash->end[stash->next];
+				if( (size_t)(e - s) >= (size_t)block ) {
+					slot->cur = s + block;
+					slot->end = e;
+					stash->next++;
+					gc_lines_mark_extent(s,block);
+					gc_tlab_clear(s,size,flags,block);
+					return s;
+				}
+			}
+#else
 			int part = GC_FIXED_PART(rounded);
 			int block = GC_SIZES[part];
 			int index = oc * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | kind);
@@ -1590,6 +1713,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 				gc_tlab_clear(ptr,size,flags,block);
 				return ptr;
 			}
+#endif
 		}
 	}
 	// Empty runs, profiling/census/tracking, unregistered owners, finalizers and invalid sizes use the full path.
@@ -4044,7 +4168,12 @@ HL_API GC_JIT_COLD bool hl_jit_box_prepare(hl_type *type, hl_jit_alloc_data *dat
 	intptr_t tls = (intptr_t)((uintptr_t)&current_thread - (uintptr_t)__builtin_thread_pointer());
 	if(tls < (-2147483647-1) || tls > 2147483647) return false;
 	data->tls_offset = (int)tls;
+#ifdef HL_GC_LINES
+	data->line_bitmap_bytes = GC_LINES_BITMAP_BYTES;
+	data->slot_offset = MEM_KIND_NOPTR * sizeof(gc_tlab_slot);
+#else
 	data->slot_offset = (((sizeof(vdynamic) >> GC_ALIGN_BITS)-1) << PAGE_KIND_BITS | MEM_KIND_NOPTR) * sizeof(gc_tlab_slot);
+#endif
 #define GC_BOX_GUARD(value, bits, width) \
 	data->guards[data->nguards].address = (void*)&(value); \
 	data->guards[data->nguards].mask = (bits); \

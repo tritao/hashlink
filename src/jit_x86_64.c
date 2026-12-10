@@ -1473,6 +1473,23 @@ static void emit_small_alloc(code_ctx *ctx, ereg out, hl_jit_alloc_data *data) {
 	refs[nrefs++] = alloc_branch(ctx,JUGt);
 	emit_mov(ctx,MK_ADDR(R11,data->slot_offset),dst,M_PTR);
 	EMIT(SUB,dst,MK_CONST(data->block),M_PTR);
+	if(data->line_bitmap_bytes) {
+		// Line page: mark the block's start and end bits in the 64 KB-aligned page header bitmaps.
+		// TLAB runs are line-aligned (16 granules = 16 bits), so 16-bit BTS touches only this thread's line.
+		int tmp_reg = (dst == R(RCX)) ? RDX : RCX;
+		ereg tmp = R(tmp_reg);
+		EMIT(_PUSH,tmp,UNUSED,M_PTR);
+		emit_mov(ctx,RTMP,dst,M_PTR);
+		EMIT(AND,RTMP,MK_CONST(-65536),M_PTR);
+		emit_mov(ctx,tmp,dst,M_PTR);
+		EMIT(AND,tmp,MK_CONST(65535),M_PTR);
+		EMIT(SHR,tmp,MK_CONST(3),M_PTR);
+		B(0x66); B(0x41); B(0x0F); B(0xAB); MOD_RM(0,tmp_reg,R11);
+		if(data->block > HL_WSIZE)
+			EMIT(ADD,tmp,MK_CONST((data->block >> 3) - 1),M_PTR);
+		B(0x66); B(0x41); B(0x0F); B(0xAB); MOD_RM(2,tmp_reg,R11); W(data->line_bitmap_bytes);
+		EMIT(_POP,tmp,UNUSED,M_PTR);
+	}
 	// Preserve all default values, including primitive fields and scan padding.
 	for(int offset=HL_WSIZE;offset<data->block;offset+=HL_WSIZE)
 		emit_mov(ctx,MK_ADDR(REG_REG(dst),offset),MK_CONST(0),M_PTR);
