@@ -165,6 +165,8 @@ struct _gc_pheader {
 	int block_count;
 	// The page's memory went back to the OS while it sat empty; cleared once it is handed out again.
 	unsigned char released;
+	// Marked as an evacuation source page during Phase 5a / HL_GC_MOVE_STRESS (gc_move.c).
+	unsigned char evac_cand;
 	gc_allocator_page_data alloc;
 	gc_pheader *next_page;
 	// The allocator's page lists are doubly linked; a free page header uses next_page only.
@@ -2221,7 +2223,7 @@ static void gc_mark() {
 	gc_measure_after_mark();
 	gc_cards_after_mark();
 	gc_young_after_full_mark();
-	if( gc_move_stress && !gc_cards_verify ) gc_move_stress_collect();
+	if( (gc_move_stress || gc_evac_mode) && !gc_cards_verify ) gc_evacuate(gc_move_stress != 0);
 	gc_allocator_after_mark();
 	gc_move_after_full_mark();
 }
