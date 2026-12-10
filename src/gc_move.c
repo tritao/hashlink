@@ -1351,6 +1351,9 @@ static void gc_evac_finish( void ) {
 	}
 	free(gc_evac_ctx.cand_pages);
 	gc_evac_ctx.cand_pages = NULL;
+	free(gc_evac_ctx.state_slab);
+	gc_evac_ctx.state_slab = NULL;
+	gc_evac_ctx.state_slab_cap = 0;
 
 	if( !stress_all )
 		gc_allocator_evac_drain_pool();

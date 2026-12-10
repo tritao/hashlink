@@ -248,6 +248,7 @@ static hl_semaphore *gc_sweeper_ready = NULL;
 // Set by hl_gc_major: a collection asked for explicitly gives the empty pages back before it returns.
 static bool gc_sweep_in_pause = false;
 static void gc_release_page_memory( gc_pheader *ph );
+static void gc_release_range( void *addr, size_t size );
 static void gc_return_malloc_memory( void );
 static int64 gc_total_allocated_bytes( void );
 static void gc_page_attach( gc_pheader *ph );
@@ -3619,6 +3620,22 @@ static void gc_free_page_memory( void *ptr, int size ) {
 // mmap or page map update. The allocator zeroes or overwrites every block it hands out, and the only metadata in a page's
 // memory, the block sizes, is read on an empty page only to step over free blocks, so the page may come back zeroed, with
 // its old contents, or a mix of both.
+static void gc_release_range( void *addr, size_t size ) {
+#if defined(GC_DEBUG)
+	(void)addr; (void)size;
+#elif defined(HL_WIN)
+	VirtualAlloc(addr,size,MEM_RESET,PAGE_READWRITE);
+#elif defined(HL_CONSOLE) || defined(HL_EMSCRIPTEN)
+	(void)addr; (void)size;
+#elif defined(__linux__)
+	madvise(addr,size,MADV_DONTNEED);
+#elif defined(MADV_FREE)
+	madvise(addr,size,MADV_FREE);
+#else
+	posix_madvise(addr,size,POSIX_MADV_DONTNEED);
+#endif
+}
+
 static void gc_release_page_memory( gc_pheader *ph ) {
 #if defined(GC_DEBUG)
 	// Debug builds check that free blocks keep their 0xDD fill.
