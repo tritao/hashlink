@@ -1549,3 +1549,32 @@ static HL_INLINE int gc_allocator_evac_slots( void ) {
 static HL_INLINE gc_pheader *gc_allocator_evac_saved_head( int pid ) {
 	return gc_evac_saved_pages[pid];
 }
+
+
+// Immediately unmaps and frees completely empty line pages (MEM_KIND_DYNAMIC / MEM_KIND_NOPTR)
+// synchronously during STW evacuation so Peak RSS (VmHWM) does not spike waiting for the async sweeper.
+static int gc_allocator_reclaim_empty_lines( bool evac_only ) {
+#ifndef HL_GC_LINES
+	(void)evac_only;
+	return 0;
+#else
+	int freed = 0;
+	for(int pid = 0; pid < GC_PAGE_SLOTS; pid++) {
+		if( GC_PID_PART(pid) != GC_LINES_PART ) continue;
+		gc_pheader *ph = gc_pages[pid];
+		while( ph ) {
+			gc_pheader *next = ph->next_page;
+			if( (ph->page_kind == MEM_KIND_DYNAMIC || ph->page_kind == MEM_KIND_NOPTR) &&
+			    (!evac_only || ph->evac_cand) && gc_page_is_empty(ph) ) {
+				ph->evac_cand = 0;
+				gc_allocator_unlink_page(pid, ph);
+				free_freelist(&ph->alloc.free);
+				gc_free_page(ph);
+				freed++;
+			}
+			ph = next;
+		}
+	}
+	return freed;
+#endif
+}

@@ -1946,12 +1946,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 		while( ahead_count < GC_MARK_AHEAD && __current_stack[-1] ) {
 			void *next = *--__current_stack;
 			DRAM_PREFETCH(next);
-#ifdef HL_GC_LINES
-			{
-				uintptr_t raw = (uintptr_t)next;
-				DRAM_PREFETCH((unsigned char*)((raw & ~(uintptr_t)(GC_PAGE_SIZE - 1)) + (((raw & (GC_PAGE_SIZE - 1)) >> GC_LINE_BITS) * sizeof(gc_line_meta))));
-			}
-#endif
 			ahead[(ahead_first + ahead_count++) & (GC_MARK_AHEAD - 1)] = next;
 		}
 		if( !ahead_count ) break;
@@ -1971,12 +1965,7 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			gc_dispatch_mark(stack,false);
 			GC_STACK_RESUME();
 		}
-		int size = gc_allocator_fast_block_size(page, block);
-#		ifdef GC_DEBUG
-		if( size <= 0 ) hl_fatal("assert");
-#		endif
-		if( hl_gc_card_table ) gc_young_note_old(block,size);
-		nwords = size / HL_WSIZE;
+		int size;
 #		ifdef GC_PRECISE
 		if( page->page_kind == MEM_KIND_DYNAMIC ) {
 			hl_type *t = *(hl_type**)block;
@@ -1991,32 +1980,68 @@ static int gc_flush_mark( gc_mstack *stack ) {
 				continue; // skip not allocated block
 			if( t->mark_bits && t->kind != HFUN ) {
 				mark_bits = t->mark_bits;
-				if( t->kind == HENUM ) {
-					mark_bits += ((venum*)block)->index;
+				if( t->kind == HOBJ || t->kind == HSTRUCT ) {
+					size = t->obj->rt ? t->obj->rt->size : gc_allocator_fast_block_size(page, block);
+					if( hl_gc_card_table ) gc_young_note_old(block,size);
+					nwords = (size + HL_WSIZE - 1) / HL_WSIZE;
+					block++;
+					pos++;
+				} else if( t->kind == HENUM ) {
+					int idx = ((venum*)block)->index;
+					size = t->tenum->constructs[idx].size;
+					if( hl_gc_card_table ) gc_young_note_old(block,size);
+					nwords = (size + HL_WSIZE - 1) / HL_WSIZE - 2;
+					mark_bits += idx;
 					block += 2;
-					nwords -= 2;
+				} else if( t->kind == HDYNOBJ ) {
+					size = (int)sizeof(vdynobj);
+					if( hl_gc_card_table ) gc_young_note_old(block,size);
+					nwords = (int)(sizeof(vdynobj) / HL_WSIZE);
+					block++;
+					pos++;
 				} else {
+					size = gc_allocator_fast_block_size(page, block);
+					if( hl_gc_card_table ) gc_young_note_old(block,size);
+					nwords = size / HL_WSIZE;
 					block++;
 					pos++;
 				}
 			} else if( t == &hlt_array_storage ) {
-				// Pointer-array storage: every word after the leading type word is a precise pointer.
+				size = gc_allocator_fast_block_size(page, block);
+				if( hl_gc_card_table ) gc_young_note_old(block,size);
+				nwords = size / HL_WSIZE;
 				block++;
 				pos++;
 			} else if( t->kind == HFUN ) {
 				vclosure *cl = (vclosure*)block;
 				if( !cl->hasValue ) continue;
 				mark_bits = cl->hasValue == 2 ? gc_closure_wrap_mark_bits : gc_closure_val_mark_bits;
-				if( cl->hasValue != 2 ) nwords = (int)(sizeof(vclosure) / HL_WSIZE);
+				size = cl->hasValue == 2 ? (int)sizeof(vclosure_wrapper) : (int)sizeof(vclosure);
+				if( hl_gc_card_table ) gc_young_note_old(block,size);
+				nwords = size / HL_WSIZE;
 				block++;
 				pos++;
 			} else if( t->kind == HBYTES || t->kind == HDYN || t->kind == HTYPE || t->kind == HREF || t->kind == HABSTRACT || t->kind == HNULL || t->kind == HMETHOD ) {
 				mark_bits = gc_box_mark_bits;
+				size = (int)sizeof(vdynamic);
+				if( hl_gc_card_table ) gc_young_note_old(block,size);
 				nwords = (int)(sizeof(vdynamic) / HL_WSIZE);
 				block++;
 				pos++;
+			} else {
+				size = gc_allocator_fast_block_size(page, block);
+				if( hl_gc_card_table ) gc_young_note_old(block,size);
+				nwords = size / HL_WSIZE;
 			}
+		} else {
+			size = gc_allocator_fast_block_size(page, block);
+			if( hl_gc_card_table ) gc_young_note_old(block,size);
+			nwords = size / HL_WSIZE;
 		}
+#		else
+		size = gc_allocator_fast_block_size(page, block);
+		if( hl_gc_card_table ) gc_young_note_old(block,size);
+		nwords = size / HL_WSIZE;
 #		endif
 		while( pos < nwords ) {
 			void *p;

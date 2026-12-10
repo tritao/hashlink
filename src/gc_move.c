@@ -1117,7 +1117,10 @@ static void gc_evacuate( bool stress_all ) {
 	}
 	double t2 = log_stats ? hl_sys_time() : 0.0;
 
-	// ---- Pass 2: evacuate unpinned movable blocks onto fresh pages (in-place forwarding) ----
+	// ---- Pass 2: reclaim already-empty line pages first, then evacuate unpinned movable blocks ----
+
+	if( !stress_all )
+		gc_allocator_reclaim_empty_lines(false);
 
 	int64 moved = 0;
 	int64 moved_bytes = 0;
@@ -1255,6 +1258,9 @@ static void gc_evacuate( bool stress_all ) {
 			*(void**)cleanup[i].old_ptr = NULL;
 	}
 	free(cleanup);
+
+	if( !stress_all )
+		gc_allocator_reclaim_empty_lines(true);
 
 	GC_EACH_PAGE(ph) {
 		if( ph->evac_cand ) ph->evac_cand = 0;
