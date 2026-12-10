@@ -1267,7 +1267,11 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) { (void
 #define GC_TLAB_ALLOWED(value, mask, bytes) && (((uint64)(value) & (mask)) == 0)
 // Shared policy for the ordinary allocator and its thin, ready-slot entry.
 static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
+#ifdef HL_GC_LINES
+	if( size <= 2048 && (flags & PAGE_KIND_MASK) != MEM_KIND_FINALIZER ) {
+#else
 	if( size <= GC_SIZES[GC_FIXED_PARTS-1] && (flags & PAGE_KIND_MASK) != MEM_KIND_FINALIZER ) {
+#endif
 		hl_thread_info *th = current_thread;
 		if( th && th->gc_tlab GC_TLAB_POLICY(GC_TLAB_ALLOWED)
 		) return th;
@@ -1352,7 +1356,7 @@ static HL_INLINE void gc_tlab_clear( unsigned char *ptr, int size, int flags, in
 		} else
 #endif
 		{
-			for(int i=0;i<block;i+=(int)sizeof(uintptr_t)) *(uintptr_t*)(ptr+i) = 0;
+			MZERO(ptr,block);
 		}
 	} else if( MEM_HAS_PTR(flags) && block != size ) {
 		MZERO(ptr+size,block-size); // erase possible pointers after data

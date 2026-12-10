@@ -88,6 +88,7 @@ static gc_pheader *gc_pages[GC_PAGE_SLOTS] = {NULL};
 static gc_pheader *gc_free_pages[GC_PAGE_SLOTS] = {NULL};
 // Where allocation looks for a page's short runs once no page from gc_free_pages[pid] on has a long one.
 static gc_pheader *gc_short_pages[GC_PAGE_SLOTS] = {NULL};
+static gc_pheader *gc_line_fresh[GC_PAGE_SLOTS] = {NULL};
 
 /*
 	A run of fewer blocks than this is short. A refill of a thread's buffer that took one would be back for more after a
@@ -552,6 +553,33 @@ static void *gc_alloc_fixed( int oc, int part, int kind ) {
 static int gc_allocator_alloc_line_runs( int oc, int kind, int min_units, int want_units, int max_runs, unsigned char **starts, unsigned char **ends, int *total_units_out ) {
 	int pid = GC_PID(oc,GC_LINES_PART,kind);
 	int nruns = 0, total = 0;
+	// Fast O(1) path: continue taking from the current fresh line page before touching recycled pages.
+	gc_pheader *fresh = gc_line_fresh[pid];
+	if( fresh ) {
+		gc_allocator_page_data *fp = &fresh->alloc;
+		if( fp->need_flush ) flush_free_list(fresh);
+		gc_freelist *ffl = &fp->free;
+		if( ffl->current < ffl->count ) {
+			gc_fl *fc = GET_FL(ffl, ffl->current);
+			int fs = (-(int)fc->pos) & (GC_LINE_GRANULES - 1);
+			int fa = ((int)fc->count - fs) & ~(GC_LINE_GRANULES - 1);
+			if( fa >= min_units ) {
+				int bid = (int)fc->pos + fs;
+				int taken = fa < want_units ? fa : want_units;
+				freelist_take(ffl, ffl->current, fs + taken);
+				fp->allocated = 1;
+				gc_young_taken(fresh, bid, taken);
+				gc_cards_taken(fresh, bid, taken);
+				unsigned char *base = fresh->base + (size_t)bid * GC_ALIGN;
+				starts[0] = base;
+				ends[0] = base + ((size_t)taken << GC_ALIGN_BITS);
+				if( ffl->current >= ffl->count ) gc_line_fresh[pid] = NULL;
+				*total_units_out = taken;
+				return 1;
+			}
+		}
+		gc_line_fresh[pid] = NULL;
+	}
 	gc_pheader *ph = gc_free_pages[pid];
 	while( ph && nruns < max_runs && total < want_units ) {
 		gc_allocator_page_data *p = &ph->alloc;
@@ -612,7 +640,7 @@ static int gc_allocator_alloc_line_runs( int oc, int kind, int min_units, int wa
 		ends[0] = base + ((size_t)taken << GC_ALIGN_BITS);
 		nruns = 1;
 		total = taken;
-		gc_free_pages[pid] = ph;
+		gc_line_fresh[pid] = (p->free.current < p->free.count) ? ph : NULL;
 	}
 	*total_units_out = total;
 	return nruns;
@@ -797,6 +825,7 @@ static void gc_allocator_unlink_page( int pid, gc_pheader *ph ) {
 	if( next ) next->prev_page = prev;
 	if( gc_free_pages[pid] == ph ) gc_free_pages[pid] = next;
 	if( gc_short_pages[pid] == ph ) gc_short_pages[pid] = next;
+	if( gc_line_fresh[pid] == ph ) gc_line_fresh[pid] = NULL;
 	if( gc_empty_link == &ph->next_page ) gc_empty_link = link;
 }
 static void gc_empty_sweep_begin(void) {
@@ -1262,6 +1291,7 @@ static void gc_allocator_before_young_mark( void ) {
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_free_pages[pid] = gc_pages[pid];
 		gc_short_pages[pid] = GC_PID_PART(pid) == GC_LINES_PART ? NULL : gc_pages[pid];
+		gc_line_fresh[pid] = NULL;
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
 			if( ph->alloc.allocated ) ph->alloc.need_flush = true;
 	}
@@ -1527,6 +1557,7 @@ static void gc_allocator_evac_begin( void ) {
 		gc_pages[pid] = NULL;
 		gc_free_pages[pid] = NULL;
 		gc_short_pages[pid] = NULL;
+		gc_line_fresh[pid] = NULL;
 	}
 }
 
@@ -1613,6 +1644,7 @@ static void gc_allocator_evac_end( void ) {
 		}
 		gc_free_pages[pid] = gc_pages[pid];
 		gc_short_pages[pid] = GC_PID_PART(pid) == GC_LINES_PART ? NULL : gc_pages[pid];
+		gc_line_fresh[pid] = NULL;
 	}
 }
 
