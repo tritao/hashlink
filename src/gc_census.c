@@ -425,7 +425,9 @@ HL_API void hl_gc_census( vbyte *label ) {
 	cs_inside = true;
 	gc_major();
 	cs_inside = false;
+	gc_stop_world(true);
 	gc_census_walk(name);
+	gc_stop_world(false);
 	gc_global_lock(false);
 }
 

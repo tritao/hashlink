@@ -2724,11 +2724,34 @@ static bool gc_block_marked( gc_pheader *ph, int bid ) {
 	return ph->bmp && (ph->bmp[bid>>3] & (1 << (bid&7)));
 }
 
-// Whether a block's first word can be read as a type: a free block, or one a conservative pointer found, may hold anything.
+// Whether a block's first word can be read as a type: a free block, or one a conservative pointer found, may hold anything
+// (including a stale pointer into an unmapped GC page or an arbitrary aligned integer).
 static bool gc_plausible_type( hl_type *t ) {
 	if( (int_val)t < 65536 || ((int_val)t & (sizeof(void*) - 1)) ) return false;
 	gc_pheader *p = GC_GET_PAGE(t);
 	if( p && INPAGE(t,p) ) return false;
+#if defined(__linux__) || defined(__APPLE__)
+	{
+		// Verify the page is mapped before dereferencing t->kind.
+		// Cache mapped type pages (static/.data and module hl_alloc arenas) so valid hl_type* lookups stay O(1).
+		static uintptr_t mapped_cache[256];
+		static uintptr_t page_mask = 0;
+		static size_t page_sz = 0;
+		if( !page_sz ) {
+			page_sz = (size_t)sysconf(_SC_PAGESIZE);
+			page_mask = ~(uintptr_t)(page_sz - 1);
+		}
+		uintptr_t pg = (uintptr_t)t & page_mask;
+		unsigned int slot = (unsigned int)((pg >> 12) * 2654435761U) & 255U;
+		if( mapped_cache[slot] != pg ) {
+			unsigned char vec = 0;
+			if( mincore((void*)pg, page_sz, (void*)&vec) != 0 ) return false;
+			if( t->kind < 0 || t->kind >= HLAST ) return false;
+			mapped_cache[slot] = pg;
+			return true;
+		}
+	}
+#endif
 	return t->kind >= 0 && t->kind < HLAST;
 }
 
