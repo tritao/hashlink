@@ -110,7 +110,7 @@ static void module_registry_init() {
 #if defined(__GNUC__)
 	if( __atomic_load_n(&modules_lock, __ATOMIC_ACQUIRE) != NULL ) return;
 #else
-	if( hl_atomic_load_ptr(&modules_lock) != NULL ) return;
+	if( hl_atomic_load_ptr((void**)&modules_lock) != NULL ) return;
 #endif
 	hl_global_lock(true);
 	if( modules_lock == NULL ) {
@@ -120,7 +120,7 @@ static void module_registry_init() {
 #if defined(__GNUC__)
 		__atomic_store_n(&modules_lock, lock, __ATOMIC_RELEASE);
 #else
-		hl_atomic_store_ptr(&modules_lock, lock);
+		hl_atomic_store_ptr((void**)&modules_lock, lock);
 #endif
 	}
 	hl_global_lock(false);

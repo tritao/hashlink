@@ -935,6 +935,9 @@ HL_API void hl_tls_set( hl_tls *l, void *value );
 HL_API void *hl_tls_get( hl_tls *l );
 HL_API void hl_tls_free( hl_tls *l );
 
+HL_API void *hl_atomic_load_ptr( void **address );
+HL_API void *hl_atomic_store_ptr( void **address, void *value );
+
 // ----------------------- ALLOC --------------------------------------------------
 
 #define MEM_HAS_PTR(kind)	(!((kind)&2))

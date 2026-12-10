@@ -26,8 +26,6 @@
 /* Private value-ABI entries use prototype marker HL_PROTO_TYPED_ENTRY. They are not source
    methods and must never enter the reflective field lookup. Slot keys retain
    the complete semantic contract and physical signature, not just a hash. */
-HL_API void *hl_atomic_load_ptr(void **address);
-HL_API void *hl_atomic_store_ptr(void **address,void *value);
 
 typedef struct hl_typed_slot {
  const uchar *key;
@@ -470,7 +468,7 @@ HL_API hl_runtime_obj *hl_get_obj_proto( hl_type *ot ) {
 #if defined(__GNUC__)
 	if( __atomic_load_n(&t->allocation_ready, __ATOMIC_ACQUIRE) ) return t;
 #else
-	if( hl_atomic_load_ptr(&ot->vobj_proto) ) return t;
+	if( hl_atomic_load_ptr((void**)&ot->vobj_proto) ) return t;
 #endif
 	if( o->super ) p = hl_get_obj_proto(o->super);
 
@@ -589,7 +587,7 @@ HL_API hl_runtime_obj *hl_get_obj_proto( hl_type *ot ) {
 	__atomic_store_n(&t->allocation_ready, true, __ATOMIC_RELEASE);
 #else
 	t->allocation_ready = true;
-	hl_atomic_store_ptr(&ot->vobj_proto, fptr);
+	hl_atomic_store_ptr((void**)&ot->vobj_proto, fptr);
 #endif
 
 	hl_global_lock(false);

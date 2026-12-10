@@ -3670,8 +3670,8 @@ vdynamic *hl_alloc_obj( hl_type *t ) {
 	hl_runtime_obj *rt = (hl_runtime_obj*)__atomic_load_n(&t->obj->rt, __ATOMIC_ACQUIRE);
 	if( rt == NULL || !__atomic_load_n(&rt->allocation_ready, __ATOMIC_ACQUIRE) ) rt = hl_get_obj_proto(t);
 #else
-	hl_runtime_obj *rt = (hl_runtime_obj*)hl_atomic_load_ptr(&t->obj->rt);
-	if( rt == NULL || !hl_atomic_load_ptr(&t->vobj_proto) ) rt = hl_get_obj_proto(t);
+	hl_runtime_obj *rt = (hl_runtime_obj*)hl_atomic_load_ptr((void**)&t->obj->rt);
+	if( rt == NULL || !hl_atomic_load_ptr((void**)&t->vobj_proto) ) rt = hl_get_obj_proto(t);
 #endif
 	if( t->kind == HSTRUCT ) {
 		o = (vobj*)hl_gc_alloc_gen(t, rt->size, (rt->hasPtr ? MEM_KIND_RAW : MEM_KIND_NOPTR) | MEM_ZERO);
