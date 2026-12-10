@@ -237,30 +237,53 @@ static void gc_lines_flush( gc_pheader *ph, gc_freelist *fl ) {
 		} else {
 			gc_line_bits new_ends[GC_LINES_PER_PAGE];
 			MZERO(new_ends,sizeof(new_ends));
-			for(int l=first_line;l<lines;l++) {
+			int l = first_line;
+			while( l < lines ) {
+#ifdef HL_64
+				if( (l & 3) == 0 && l + 4 <= lines ) {
+					uint64_t bm4;
+					memcpy(&bm4,bmp + l * 2,8);
+					if( bm4 == 0 ) {
+						meta[l].starts = 0;
+						meta[l + 1].starts = 0;
+						meta[l + 2].starts = 0;
+						meta[l + 3].starts = 0;
+						l += 4;
+						continue;
+					}
+				}
+#endif
 				gc_line_bits m;
 				memcpy(&m,bmp + l * (int)sizeof(gc_line_bits),sizeof(gc_line_bits));
 				m &= meta[l].starts;
 				if( !m ) {
 					meta[l].starts = 0;
+					l++;
 					continue;
 				}
 				meta[l].starts = m;
 				gc_bit_set(live,l);
+				gc_line_bits orig_ends = meta[l].ends;
+				gc_line_bits line_ends = 0;
 				uint32_t bits = (uint32_t)m;
 				while( bits ) {
 					int g = gc_ctz32(bits);
 					bits &= bits - 1;
-					int bid = (l << GC_LINE_GRANULE_BITS) + g;
-					int end = bid + gc_lines_units_fast(ph,bid) - 1;
-					int el = end >> GC_LINE_GRANULE_BITS;
-					new_ends[el] |= (gc_line_bits)((gc_line_bits)1u << (end & (GC_LINE_GRANULES - 1)));
-					if( el != l ) {
+					uint32_t ew = (uint32_t)orig_ends >> g;
+					if( ew ) {
+						line_ends |= (gc_line_bits)((gc_line_bits)1u << (g + gc_ctz32(ew)));
+					} else {
+						int end = gc_lines_next_end(ph,(l + 1) << GC_LINE_GRANULE_BITS,count);
+						if( end >= count ) hl_fatal("GC line page: a block has no end");
+						int el = end >> GC_LINE_GRANULE_BITS;
+						new_ends[el] |= (gc_line_bits)((gc_line_bits)1u << (end & (GC_LINE_GRANULES - 1)));
 						for(int k=l + 1;k<=el;k++) gc_bit_set(live,k);
 					}
 				}
+				if( line_ends ) new_ends[l] |= line_ends;
+				l++;
 			}
-			for(int l=first_line;l<lines;l++) meta[l].ends = new_ends[l];
+			for(int k=first_line;k<lines;k++) meta[k].ends = new_ends[k];
 		}
 	} else {
 		int bid = gc_lines_next_start(ph,first,count);

@@ -1139,7 +1139,7 @@ static int gc_allocator_get_block_id( gc_pheader *page, void *block ) {
 
 // Mark-loop fast path: on a line page, checks `bmp` before `starts` so already-marked pointers (~80%)
 // never touch the `starts` bitmap. Returns the block id to claim (>= 0), or -1 if invalid or already marked.
-static HL_INLINE int gc_allocator_mark_bid( gc_pheader *page, void *block ) {
+static HL_INLINE int gc_allocator_mark_bid( gc_pheader *page, void *block, bool precise ) {
 #ifdef HL_GC_LINES
 	if( page->alloc.starts ) {
 		int offset = (int)((unsigned char*)block - page->base);
@@ -1147,10 +1147,11 @@ static HL_INLINE int gc_allocator_mark_bid( gc_pheader *page, void *block ) {
 		int bid = offset >> GC_ALIGN_BITS;
 		if( bid < page->alloc.first_block || bid >= page->block_count ) return -1;
 		if( (*(volatile unsigned char*)&page->bmp[bid >> 3] & (1u << (bid & 7))) != 0 ) return -1;
-		if( !gc_lines_has_start(page,bid) ) return -1;
+		if( (!precise || page->page_kind != MEM_KIND_DYNAMIC) && !gc_lines_has_start(page,bid) ) return -1;
 		return bid;
 	}
 #endif
+	(void)precise;
 	return gc_allocator_get_block_id(page,block);
 }
 
