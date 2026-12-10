@@ -1464,3 +1464,49 @@ static int gc_allocator_free_block( gc_pheader *ph, int bid ) {
 	}
 	return bytes;
 }
+
+
+// Temporary page-list isolation for stop-the-world evacuation (gc_move.c): allocations during
+// evacuation land only on fresh destination pages and never touch or flush source pages.
+static gc_pheader *gc_evac_saved_pages[GC_PAGE_SLOTS];
+
+static void gc_allocator_evac_begin( void ) {
+	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
+		gc_evac_saved_pages[pid] = gc_pages[pid];
+		gc_pages[pid] = NULL;
+		gc_free_pages[pid] = NULL;
+		gc_short_pages[pid] = NULL;
+	}
+}
+
+static void gc_allocator_evac_end( void ) {
+	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
+		gc_pheader *evac = gc_pages[pid];
+		gc_pheader *old = gc_evac_saved_pages[pid];
+		gc_evac_saved_pages[pid] = NULL;
+		if( evac ) {
+			gc_pheader *tail = evac;
+			while( true ) {
+				tail->alloc.need_flush = true;
+				tail->alloc.allocated = 0;
+				if( !tail->next_page ) break;
+				tail = tail->next_page;
+			}
+			tail->next_page = old;
+			if( old ) old->prev_page = tail;
+			gc_pages[pid] = evac;
+		} else {
+			gc_pages[pid] = old;
+		}
+		gc_free_pages[pid] = gc_pages[pid];
+		gc_short_pages[pid] = GC_PID_PART(pid) == GC_LINES_PART ? NULL : gc_pages[pid];
+	}
+}
+
+static HL_INLINE int gc_allocator_evac_slots( void ) {
+	return GC_PAGE_SLOTS;
+}
+
+static HL_INLINE gc_pheader *gc_allocator_evac_saved_head( int pid ) {
+	return gc_evac_saved_pages[pid];
+}

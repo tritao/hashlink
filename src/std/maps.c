@@ -89,7 +89,7 @@ static unsigned int hl_map_header_mark_bits[1] = {
 	(1u << (offsetof(hl_map_header,values) / sizeof(void*))) |
 	(1u << (offsetof(hl_map_header,walk) / sizeof(void*)))
 };
-static hl_type hlt_map = { .kind = HABSTRACT, .abs_name = USTR("hl_map"), .mark_bits = hl_map_header_mark_bits };
+hl_type hlt_map = { .kind = HABSTRACT, .abs_name = USTR("hl_map"), .mark_bits = hl_map_header_mark_bits };
 
 HL_PRIM hl_map_walk *hl_map_walk_alloc() {
 	hl_map_walk *w = (hl_map_walk*)hl_gc_alloc_gen(&hlt_map_walk,sizeof(hl_map_walk),MEM_KIND_DYNAMIC | MEM_ZERO);

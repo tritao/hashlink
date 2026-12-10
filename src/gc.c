@@ -2221,6 +2221,7 @@ static void gc_mark() {
 	gc_measure_after_mark();
 	gc_cards_after_mark();
 	gc_young_after_full_mark();
+	if( gc_move_stress && !gc_cards_verify ) gc_move_stress_collect();
 	gc_allocator_after_mark();
 	gc_move_after_full_mark();
 }
@@ -2848,6 +2849,7 @@ static void hl_gc_init() {
 	gc_measure_init();
 	gc_cards_init();
 	gc_young_init();
+	gc_move_init();
 #if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
 	const char *mark_serial = getenv("HL_GC_MARK_SERIAL");
 	gc_mark_serial = mark_serial && strcmp(mark_serial,"1") == 0;

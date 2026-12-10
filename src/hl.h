@@ -996,6 +996,8 @@ HL_API void hl_gc_unpin( void *ptr );
 HL_API bool hl_gc_is_pinned( void *ptr );
 /** Whether the GC heap block containing `ptr` is eligible to move during evacuation. */
 HL_API bool hl_gc_can_move( void *ptr );
+/** Total blocks moved by HL_GC_MOVE_STRESS=1 so far in this process. */
+HL_API int64 hl_gc_move_stress_moved_count( void );
 
 HL_API void hl_blocking( bool b );
 HL_API bool hl_is_blocking( void );
