@@ -598,14 +598,48 @@ static void *gc_allocator_alloc_line_run( int oc, int kind, int min_units, int w
 
 static void *gc_alloc_var( int oc, int part, int size, int kind ) {
 	int pid = GC_PID(oc,part,kind);
-	// Line pages keep gc_free_pages[pid] for small TLAB hole reuse and gc_short_pages[pid] as the medium/overflow cursor.
+	// Line pages use gc_short_pages[pid] as a single O(1) Immix overflow page so medium blocks never linearly scan the full page list.
 	gc_pheader **cursor = part == GC_LINES_PART ? &gc_short_pages[pid] : &gc_free_pages[pid];
 	gc_pheader *ph = *cursor;
 	gc_allocator_page_data *p = NULL;
 	unsigned char *ptr;
 	fl_cursor nblocks = (fl_cursor)(size >> GC_SBITS[part]);
 	int bid = -1;
-	while( ph ) {
+	if( part == GC_LINES_PART ) {
+		if( ph ) {
+			p = &ph->alloc;
+			if( p->need_flush )
+				flush_free_list(ph);
+			gc_freelist *fl = &p->free;
+			for(int k=fl->current;k<fl->count;k++) {
+				gc_fl *c = GET_FL(fl,k);
+				if( c->count >= nblocks ) {
+					bid = c->pos;
+					freelist_take(fl,k,nblocks);
+					goto alloc_var;
+				}
+			}
+		}
+		// Probe up to 16 pages from the recycle cursor for a reusable hole before opening a fresh 64 KB overflow page.
+		// Keep gc_short_pages[pid] pointing to the current overflow page so its remaining space is not abandoned.
+		gc_pheader *probe = gc_free_pages[pid];
+		for(int tries=0;probe && tries<16;tries++,probe=probe->next_page) {
+			p = &probe->alloc;
+			if( p->need_flush )
+				flush_free_list(probe);
+			gc_freelist *fl = &p->free;
+			for(int k=fl->current;k<fl->count;k++) {
+				gc_fl *c = GET_FL(fl,k);
+				if( c->count >= nblocks ) {
+					ph = probe;
+					bid = c->pos;
+					freelist_take(fl,k,nblocks);
+					goto alloc_var_keep_cursor;
+				}
+			}
+		}
+		ph = NULL;
+	} else while( ph ) {
 		p = &ph->alloc;
 		if( p->need_flush )
 			flush_free_list(ph);
@@ -631,6 +665,8 @@ static void *gc_alloc_var( int oc, int part, int size, int kind ) {
 		freelist_take(&p->free,p->free.current,nblocks);
 	}
 alloc_var:
+	*cursor = ph;
+alloc_var_keep_cursor:
 	ptr = ph->base + bid * p->block_size;
 #	ifdef GC_DEBUG
 	{
@@ -664,7 +700,6 @@ alloc_var:
 		if( nblocks > 1 ) MZERO(p->sizes + bid, nblocks);
 		p->sizes[bid] = (unsigned char)nblocks;
 	}
-	*cursor = ph;
 	if( gc_young_enabled && kind == MEM_KIND_FINALIZER ) gc_young_add_finalizer(ptr);
 	return ptr;
 }
@@ -999,7 +1034,7 @@ static void gc_allocator_before_mark( void ) {
 	for(pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_pheader *p = gc_pages[pid];
 		gc_free_pages[pid] = p;
-		gc_short_pages[pid] = p;
+		gc_short_pages[pid] = GC_PID_PART(pid) == GC_LINES_PART ? NULL : p;
 		while( p ) {
 			p->bmp = p->mark_bmp;
 			if( !p->released )
@@ -1204,7 +1239,7 @@ static void gc_allocator_pages_settled( void ) {
 static void gc_allocator_before_young_mark( void ) {
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_free_pages[pid] = gc_pages[pid];
-		gc_short_pages[pid] = gc_pages[pid];
+		gc_short_pages[pid] = GC_PID_PART(pid) == GC_LINES_PART ? NULL : gc_pages[pid];
 		for(gc_pheader *ph=gc_pages[pid];ph;ph=ph->next_page)
 			if( ph->alloc.allocated ) ph->alloc.need_flush = true;
 	}
@@ -1398,9 +1433,12 @@ static int gc_allocator_free_block( gc_pheader *ph, int bid ) {
 	if( p->sizes ) p->sizes[bid] = 0;
 	if( p->starts ) gc_lines_clear_units(ph,bid,count);
 	// Allocation looks for room from its cursor on, and pages are prepended: a page newer than the cursor's lies before it,
-	// where allocation would not look until the next collection.
-	if( !*cursor || p->serial > (*cursor)->alloc.serial ) *cursor = ph;
-	if( p->part == GC_LINES_PART && (!gc_short_pages[pid] || p->serial > gc_short_pages[pid]->alloc.serial) )
-		gc_short_pages[pid] = ph;
+	// where allocation would not look until the next collection. On line pages, update only the O(1) overflow page
+	// so gc_free_pages[pid] does not re-scan exhausted pages.
+	if( p->part == GC_LINES_PART ) {
+		if( !gc_short_pages[pid] ) gc_short_pages[pid] = ph;
+	} else if( !*cursor || p->serial > (*cursor)->alloc.serial ) {
+		*cursor = ph;
+	}
 	return bytes;
 }

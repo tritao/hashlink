@@ -167,31 +167,31 @@ static void gc_lines_flush( gc_pheader *ph, gc_freelist *fl ) {
 		if( !bmp ) {
 			MZERO(p->starts,bytes * 2);
 		} else {
-			unsigned char new_starts[GC_LINES_BITMAP_BYTES];
 			unsigned char new_ends[GC_LINES_BITMAP_BYTES];
-			MZERO(new_starts,bytes);
 			MZERO(new_ends,bytes);
 			int words = count >> 6;
-			for(int w=first>>6;w<words;w++) {
-				uint64_t m;
+			int first_word = first >> 6;
+			if( first_word > 0 ) MZERO(p->starts,first_word << 3);
+			for(int w=first_word;w<words;w++) {
+				uint64_t m, st;
 				memcpy(&m,bmp + (w << 3),8);
-				if( !m ) continue;
+				memcpy(&st,p->starts + (w << 3),8);
+				m &= st;
 				int base_bid = w << 6;
-				if( base_bid < first ) {
-					m &= ~((1ULL << (first - base_bid)) - 1);
-					if( !m ) continue;
-				}
+				if( base_bid < first ) m &= ~((1ULL << (first - base_bid)) - 1);
+				memcpy(p->starts + (w << 3),&m,8);
 				while( m ) {
 					int bid = base_bid + gc_ctz64(m);
 					m &= m - 1;
-					if( !gc_bit_get(p->starts,bid) ) continue;
 					int end = bid + gc_lines_units_fast(ph,bid) - 1;
-					gc_bit_set(new_starts,bid);
 					gc_bit_set(new_ends,end);
-					for(int line=bid / GC_LINE_GRANULES;line<=end / GC_LINE_GRANULES;line++) gc_bit_set(live,line);
+					int l0 = bid / GC_LINE_GRANULES, l1 = end / GC_LINE_GRANULES;
+					gc_bit_set(live,l0);
+					if( l1 != l0 ) {
+						for(int line=l0 + 1;line<=l1;line++) gc_bit_set(live,line);
+					}
 				}
 			}
-			memcpy(p->starts,new_starts,bytes);
 			memcpy(p->ends,new_ends,bytes);
 		}
 	} else {
@@ -210,15 +210,37 @@ static void gc_lines_flush( gc_pheader *ph, gc_freelist *fl ) {
 			bid = next;
 		}
 	}
+	int first_line = first / GC_LINE_GRANULES;
 	int run = -1;
-	for(int line=first / GC_LINE_GRANULES;line<=lines;line++) {
-		bool free = line < lines && !gc_bit_get(live,line);
+	int line = first_line;
+	while( line < lines ) {
+		if( (line & 63) == 0 && line + 64 <= lines ) {
+			uint64_t w;
+			memcpy(&w,live + (line >> 3),8);
+			if( w == 0 ) {
+				if( run < 0 ) run = line;
+				line += 64;
+				continue;
+			}
+			if( w == ~0ULL ) {
+				if( run >= 0 ) {
+					freelist_append(fl,run * GC_LINE_GRANULES,(line - run) * GC_LINE_GRANULES);
+					run = -1;
+				}
+				line += 64;
+				continue;
+			}
+		}
+		bool free = !gc_bit_get(live,line);
 		if( free && run < 0 ) run = line;
 		else if( !free && run >= 0 ) {
 			freelist_append(fl,run * GC_LINE_GRANULES,(line - run) * GC_LINE_GRANULES);
 			run = -1;
 		}
+		line++;
 	}
+	if( run >= 0 )
+		freelist_append(fl,run * GC_LINE_GRANULES,(lines - run) * GC_LINE_GRANULES);
 	if( !gc_lines_verify ) return;
 	// the ends left are those of the blocks left, a mark lies only on a block's start, and the free runs hold no block
 	int starts = 0, ends = 0;
