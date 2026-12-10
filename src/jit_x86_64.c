@@ -1148,6 +1148,38 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			if( d != out ) emit_mov(ctx,out,d,mode);
 		}
 		return;
+	case OJitStringCharCodeAt:
+		{
+			// Matches haxeon_runtime@__string_char_code_at: returns -1 if value == NULL
+			// or (uint32)index >= (uint32)value->length, else (int)(uint16)value->bytes[index].
+			ereg str = a, index = b;
+			bool save_index = !IS_REG(index);
+			ereg index_tmp = out == R(RAX) ? R(RCX) : R(RAX);
+			if( !IS_REG(str) || save_index ) { emit_mov(ctx,RTMP,str,M_PTR); str = RTMP; }
+			if( save_index ) {
+				EMIT(_PUSH,index_tmp,UNUSED,M_PTR);
+				emit_mov(ctx,index_tmp,index,M_I32); index = index_tmp;
+			}
+			ereg d = IS_REG(out) ? out : get_tmp(M_I32);
+			EMIT(_TEST,str,str,M_PTR);
+			int jnull = jump_near(ctx,JEq);
+			EMIT(_CMP,index,MK_ADDR(REG_REG(str),(int)offsetof(vstring,length)),M_I32);
+			int joob = jump_near(ctx,JUGte);
+			emit_mov(ctx,RTMP,MK_ADDR(REG_REG(str),(int)offsetof(vstring,bytes)),M_PTR);
+			int reg = REG_REG(d);
+			int idx = REG_REG(index);
+			B(0x41 | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0));
+			B(0x0F); B(0xB7);
+			MOD_RM(0,reg,4); SIB(2,idx,R11);
+			int jdone = jump_near(ctx,JAlways);
+			patch_jump_near(ctx,jnull);
+			patch_jump_near(ctx,joob);
+			emit_mov(ctx,d,MK_CONST(-1),M_I32);
+			patch_jump_near(ctx,jdone);
+			if( save_index ) EMIT(_POP,index_tmp,UNUSED,M_PTR);
+			if( d != out ) emit_mov(ctx,out,d,M_I32);
+		}
+		return;
 	case OJitAbs:
 		{
 			// Packed SSE masks need 16-byte alignment, including when AVX is disabled.
