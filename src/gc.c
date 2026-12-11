@@ -2208,7 +2208,7 @@ static int64 gc_count_marked_bytes( bool allocated_only ) {
 	int64 total = 0;
 	GC_EACH_PAGE(ph) {
 		if( allocated_only && !gc_allocator_page_allocated(ph) ) continue;
-		if( !ph->bmp ) continue;
+		if( !ph->bmp || ph->released ) continue;
 		total += gc_allocator_marked_bytes(ph);
 	}
 	return total;
@@ -2571,6 +2571,15 @@ HL_API void hl_gc_major() {
 	gc_global_lock(false);
 	// the pause gave the empty pages back already; malloc's free memory goes back off this thread when there is one
 	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
+}
+
+// Unmaps all currently empty GC pages (including any retained empty-page pool) and trims C malloc memory.
+HL_API void hl_gc_trim() {
+	gc_global_lock(true);
+	gc_free_batch_flush_own();
+	gc_allocator_trim_empty_pages();
+	gc_global_lock(false);
+	gc_return_malloc_memory();
 }
 
 /*
@@ -4339,6 +4348,7 @@ HL_API vdynamic *hl_debug_call( int mode, vdynamic *v ) {
 DEFINE_PRIM(_VOID, gc_major, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_free_block, _BYTES);
 DEFINE_PRIM(_VOID, gc_collect, _NO_ARG);
+DEFINE_PRIM(_VOID, gc_trim, _NO_ARG);
 DEFINE_PRIM(_F64, gc_trigger_bytes, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_enable, _BOOL);
 DEFINE_PRIM(_VOID, gc_profile, _BOOL);

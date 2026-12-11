@@ -423,12 +423,16 @@ HL_API void hl_gc_census( vbyte *label ) {
 	cs_wipe_stack();
 	gc_global_lock(true);
 	cs_inside = true;
+	bool prev_sweep = gc_sweep_in_pause;
+	gc_sweep_in_pause = true;
 	gc_major();
+	gc_sweep_in_pause = prev_sweep;
 	cs_inside = false;
 	gc_stop_world(true);
 	gc_census_walk(name);
 	gc_stop_world(false);
 	gc_global_lock(false);
+	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
 }
 
 DEFINE_PRIM(_VOID, gc_census, _BYTES);

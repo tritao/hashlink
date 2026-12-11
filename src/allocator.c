@@ -866,6 +866,11 @@ static void gc_empty_sweep_begin(void) {
 	gc_empty_pid = 0;
 	gc_empty_link = NULL;
 }
+static void gc_allocator_reclaim_page( int pid, gc_pheader *ph ) {
+	gc_allocator_unlink_page(pid,ph);
+	free_freelist(&ph->alloc.free);
+	gc_free_page(ph);
+}
 static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 	while( gc_empty_link || gc_empty_pid < GC_PAGE_SLOTS ) {
 		if( deferred && hl_sys_time() >= deadline ) return false;
@@ -885,10 +890,8 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 					gc_measure_release += gc_measure_now() - release_started;
 				}
 			} else {
-				gc_allocator_unlink_page(gc_empty_pid-1,ph);
-				free_freelist(&p->free);
 				double release_started = gc_measure_now();
-				gc_free_page(ph);
+				gc_allocator_reclaim_page(gc_empty_pid-1,ph);
 				gc_measure_release += gc_measure_now() - release_started;
 				continue;
 			}
@@ -896,6 +899,23 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 		gc_empty_link = &ph->next_page;
 	}
 	return true;
+}
+// Reclaims every currently empty page that has not been flushed to mutators, ignoring the retained-page budget.
+static void gc_allocator_trim_empty_pages( void ) {
+	gc_empty_sweep_cancel();
+	double release_started = gc_measure_now();
+	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
+		gc_pheader **link = &gc_pages[pid];
+		while( *link ) {
+			gc_pheader *ph = *link;
+			gc_allocator_page_data *p = &ph->alloc;
+			if( p->need_flush && (!gc_young_collecting || p->allocated) && gc_page_is_empty(ph) )
+				gc_allocator_reclaim_page(pid,ph);
+			else
+				link = &ph->next_page;
+		}
+	}
+	gc_measure_release += gc_measure_now() - release_started;
 }
 static void gc_flush_empty_pages(void) {
 	gc_empty_sweep_begin();
@@ -959,11 +979,9 @@ static void gc_allocator_release_empty_pages( int oc ) {
 		gc_pheader **link = &gc_pages[pid];
 		while( *link ) {
 			gc_pheader *ph = *link;
-			if( gc_page_is_empty(ph) ) {
-				gc_allocator_unlink_page(pid,ph);
-				free_freelist(&ph->alloc.free);
-				gc_free_page(ph);
-			} else
+			if( gc_page_is_empty(ph) )
+				gc_allocator_reclaim_page(pid,ph);
+			else
 				link = &ph->next_page;
 		}
 	}
@@ -992,6 +1010,8 @@ static int64 gc_allocator_private_memory() {
 
 static int gc_allocator_free_bytes( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
+	if( ph->released || (p->need_flush && gc_page_is_empty(ph)) )
+		return (ph->block_count - p->first_block) * p->block_size;
 	if( p->need_flush )
 		flush_free_list(ph);
 	gc_freelist *fl = &p->free;

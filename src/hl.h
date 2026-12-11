@@ -965,6 +965,7 @@ HL_API void hl_gc_major( void );
 // Frees a block whose only reference the caller holds and drops, without a collection (gc.c).
 HL_API void hl_gc_free_block( void *block );
 HL_API void hl_gc_collect( void );
+HL_API void hl_gc_trim( void );
 /**
  * Live objects of any of `types` (object types), after a full mark. The array is pinned: every collection marks the
  * objects in it, from the moment the world restarts, until `hl_gc_live_instances_release` frees it.
