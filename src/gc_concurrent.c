@@ -123,7 +123,8 @@ static void gc_cm_sync_init( void ) {}
 static gc_cm_chunk *gc_cm_work = NULL;
 static gc_cm_chunk *gc_cm_barrier_chunk = NULL;
 static gc_cm_chunk *gc_cm_spare = NULL;
-static int gc_cm_idle = 0;
+// Written under the mark's lock; a busy worker reads it without, to share its stack with the idle ones (gc_cm_process).
+static volatile int gc_cm_idle = 0;
 // Whether workers may take work: off while the collector pauses or abandons a mark.
 static volatile int gc_cm_run = 0;
 // Every worker idle with no work left: the remark can run.
@@ -246,7 +247,8 @@ static bool gc_cm_clear_later( void ) {
 
 // Waits until the old marks are cleared: before a mark starts or a page is freed.
 static void gc_cm_wait_cleared( void ) {
-	if( !gc_cm_clear_state ) return;
+	// read without the mark's lock: when the worker is done, the bits it zeroed come with its state
+	if( !gc_load_acquire(&gc_cm_clear_state) ) return;
 	gc_cm_lock();
 	// the remark wakes the workers for it after its pause: freeing a page within it (a finalizer can) wakes them first
 	if( gc_cm_clear_state == GC_CM_CLEAR_PENDING ) gc_cm_wake_workers();
@@ -382,7 +384,7 @@ static void gc_cm_mark_roots( gc_cm_local *l ) {
 	for(int i=0;i<gc_threads.count;i++) {
 		hl_thread_info *t = gc_threads.threads[i];
 		gc_cm_mark_range(l,t->stack_cur,t->stack_top);
-		gc_cm_mark_range(l,&t->gc_regs,(void**)&t->gc_regs + (sizeof(jmp_buf) / sizeof(void*) - 1));
+		gc_cm_mark_range(l,&t->gc_regs,(void**)&t->gc_regs + (sizeof(jmp_buf) / (sizeof(void*)) - 1));
 		gc_cm_mark_range(l,&t->extra_stack_data,(void**)&t->extra_stack_data + t->extra_stack_size);
 	}
 }

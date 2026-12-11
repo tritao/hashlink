@@ -921,7 +921,7 @@ static void gc_allocator_reclaim_page( int pid, gc_pheader *ph ) {
 static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 	// A concurrent mark reads pages without the lock: none goes away before its remark, nor while its old marks are
 	// cleared, after which the clearing worker wakes the sweeper again.
-	if( gc_cm_marking || gc_cm_clear_state ) return true;
+	if( gc_cm_marking || gc_load_acquire(&gc_cm_clear_state) ) return true;
 	while( gc_empty_link || gc_empty_pid < GC_PAGE_SLOTS ) {
 		if( deferred && hl_sys_time() >= deadline ) return false;
 		if( !gc_empty_link ) gc_empty_link = &gc_pages[gc_empty_pid++];

@@ -58,7 +58,7 @@ HL_API double hl_sys_time( void );
 #define DRAM_PREFETCH(addr) _mm_prefetch((const char*)(addr), 1)
 #elif defined(HL_CLANG) || defined (HL_GCC)
 #define DRAM_PREFETCH(addr) __builtin_prefetch(addr)
-#elif
+#else
 #define DRAM_PREFETCH(addr)
 #endif
 
@@ -265,6 +265,37 @@ static int64 gc_total_allocated_bytes( void );
 static void gc_page_attach( gc_pheader *ph );
 static void gc_page_detach( gc_pheader *ph );
 
+/*
+	Fences for the handshakes between threads that take no lock: a thread blocking or resuming against a collector stopping
+	the world, the page map read by the concurrent mark's workers, the old marks' clearing. A release fence orders the
+	writes before it ahead of a later flag store, an acquire fence the reads after it behind an earlier flag load, and a
+	full fence also a flag store ahead of a later flag load (gc_stop_world and hl_blocking each store theirs, then read the
+	other's). x86 orders all but the last in hardware, so MSVC's x64 needs only the compiler barrier there; ARM64 needs the
+	instruction.
+*/
+#if defined(__GNUC__)
+#	define gc_release_fence() __atomic_thread_fence(__ATOMIC_RELEASE)
+#	define gc_acquire_fence() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#	define gc_full_fence() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#elif defined(HL_VCC) && defined(_M_ARM64)
+#	define gc_release_fence() __dmb(_ARM64_BARRIER_ISH)
+#	define gc_acquire_fence() __dmb(_ARM64_BARRIER_ISH)
+#	define gc_full_fence() __dmb(_ARM64_BARRIER_ISH)
+#elif defined(HL_VCC)
+#	define gc_release_fence() _ReadWriteBarrier()
+#	define gc_acquire_fence() _ReadWriteBarrier()
+#	define gc_full_fence() MemoryBarrier()
+#else
+#	error "gc.c needs memory fences for this compiler"
+#endif
+
+// Reads a flag another thread sets without the reader's lock, with what that thread wrote before it.
+static HL_INLINE int gc_load_acquire( volatile int *flag ) {
+	int value = *flag;
+	gc_acquire_fence();
+	return value;
+}
+
 #include "allocator.c"
 // The allocator's state is its own: past here, only its interface (the end of allocator.c) reaches it.
 #define alloc			alloc_is_private_to_allocator_c
@@ -363,14 +394,6 @@ static void gc_tlab_unused( hl_thread_info *t, int64 *bytes, int64 *count ) {
 #endif
 	}
 }
-#endif
-
-// Publishes this thread's earlier writes before the collector can see it blocked (the collector then clears the
-// thread's allocation buffers).
-#if defined(__GNUC__)
-#	define gc_release_fence() __atomic_thread_fence(__ATOMIC_RELEASE)
-#else
-#	define gc_release_fence()
 #endif
 
 // Owner classes. The table is written under the global lock and read without it: an entry only ever says "this owner
@@ -868,6 +891,9 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 		// the collecting thread publishes its own context here: gc_global_lock does not on the uncontended path
 		if( current_thread ) gc_save_context(current_thread,GC_CALLER_FRAME(&b));
 		gc_threads.stopping_world = true;
+		// The flag is stored before a thread's count is read, as hl_blocking stores the count before it reads the flag:
+		// then one of the two sees the other's store, and no thread leaves a blocking section unseen.
+		gc_full_fence();
 		for(i=0;i<gc_threads.count;i++) {
 			hl_thread_info *t = gc_threads.threads[i];
 			// A thread notices the stop only when it allocates or blocks, which code that does neither can put off for
@@ -881,6 +907,9 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 				}
 			}
 		}
+		// What each thread wrote before it blocked (its saved context, its objects) is read from here, by this thread and
+		// the concurrent mark's workers.
+		gc_acquire_fence();
 #		ifdef GC_TLAB
 		// The blocks reserved in allocation buffers and not handed out are unmarked, so the sweep frees them. The
 		// buffers must be empty before that, or they would hand out blocks the free lists have again.
@@ -899,7 +928,9 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 		gc_tlab_epoch++; // and every stash with them
 #		endif
 	} else {
-		// releasing global lock will release all threads; a collection inside an exclusive section leaves them stopped
+		// releasing global lock will release all threads; a collection inside an exclusive section leaves them stopped. A
+		// thread leaving a blocking section reads the flag without the lock: what the pause wrote is published first.
+		gc_release_fence();
 		if( gc_exclusive_depth == 0 ) gc_threads.stopping_world = false;
 		// The caller releases the lock right after; only GC_PROFILE output, a debug build's, can wait in between.
 		hl_prof_no_wait(false);
@@ -1025,15 +1056,19 @@ static void gc_page_attach( gc_pheader *p ) {
 		if( GC_GET_LEVEL1(ptr) == gc_level1_null ) {
 			gc_pheader **level = (gc_pheader**)malloc(sizeof(void*) * (1<<GC_LEVEL1_BITS));
 			MZERO(level,sizeof(void*) * (1<<GC_LEVEL1_BITS));
-			#if defined(__GNUC__)
+			// the concurrent mark's workers read the page map without the lock: the table, then the page, are published
+			// after what they hold
+#if defined(__GNUC__)
 			__atomic_store_n(&GC_GET_LEVEL1(ptr),level,__ATOMIC_RELEASE);
 #else
+			gc_release_fence();
 			GC_GET_LEVEL1(ptr) = level;
 #endif
 		}
-		#if defined(__GNUC__)
+#if defined(__GNUC__)
 		__atomic_store_n(&GC_GET_PAGE(ptr),p,__ATOMIC_RELEASE);
 #else
+		gc_release_fence();
 		GC_GET_PAGE(ptr) = p;
 #endif
 	}
@@ -1331,7 +1366,11 @@ static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 	if( size <= GC_SIZES[GC_FIXED_PARTS-1] && (flags & PAGE_KIND_MASK) != MEM_KIND_FINALIZER ) {
 #endif
 		hl_thread_info *th = current_thread;
+		// While a collection stops the world, a thread that allocates blocks on the slow path's lock, as compiled code's
+		// inline allocation does on the same flag, rather than at its next buffer refill. The collecting thread holds the
+		// lock and keeps its buffers.
 		if( th && th->gc_tlab GC_TLAB_POLICY(GC_TLAB_ALLOWED)
+			&& (!gc_threads.stopping_world || th->gc_blocking)
 		) return th;
 	}
 	return NULL;
@@ -3197,12 +3236,33 @@ HL_API void hl_blocking( bool b ) {
 		t->gc_blocking++;
 	} else if( t->gc_blocking == 0 )
 		hl_error("Unblocked thread");
-	else {
+	else if( t->gc_blocking > 1 )
 		t->gc_blocking--;
-		if( t->gc_blocking == 0 && gc_threads.stopping_world ) {
-			gc_global_lock(true);
-			gc_global_lock(false);
+	else {
+		/*
+			Leaving the last blocking section. While a collection stops the world the thread stays blocked, waiting for the
+			global lock, so the collector reads the context hl_blocking(true) saved and nothing else: the thread has run
+			no code of the program since. A stop can begin as the count drops: gc_stop_world stores its flag, then reads
+			the count, and this thread the other way round, so with a full fence on each side one of them sees the other's
+			store. A thread that sees the stop takes its count back before it does anything else.
+		*/
+		while( true ) {
+			if( gc_threads.stopping_world ) {
+#				ifdef HL_THREADS
+				gc_lock_waiters_add(1);
+				hl_mutex_acquire(gc_threads.global_lock);
+				gc_lock_waiters_add(-1);
+				hl_mutex_release(gc_threads.global_lock);
+#				endif
+				continue;
+			}
+			t->gc_blocking = 0;
+			gc_full_fence();
+			if( !gc_threads.stopping_world ) break;
+			t->gc_blocking = 1;
 		}
+		// what the last pause wrote of this thread's state, its allocation buffers cleared
+		gc_acquire_fence();
 	}
 }
 
