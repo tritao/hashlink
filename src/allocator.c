@@ -768,7 +768,8 @@ alloc_var_keep_cursor:
 	}
 #	endif
 	// A variable block is born marked, except with young collections, where unmarked is what young means, for the
-	// evacuating mark, which marks its copies itself, and during a concurrent mark, which logs it (gc_allocator_taken).
+	// evacuating mark, which marks its copies itself, and during a concurrent mark, which marks it in its own bits as it
+	// is handed out (gc_allocator_taken).
 	if( ph->bmp && !gc_young_enabled && !gc_alloc_for_evacuation && !gc_cm_marking ) {
 #		ifdef GC_DEBUG
 		int i;

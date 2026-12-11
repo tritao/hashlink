@@ -9,8 +9,9 @@
  *   - before a pointer slot is overwritten, the value it held is shaded (marked and queued for the workers): compiled
  *     code loads the old value before its store, gc_write.h's helpers read the slots before they write them;
  *   - a store the C runtime records after the fact (hl_gc_record_write) shades the values it stored.
- * What is allocated during the mark is live for this collection ("black"): the runs handed out are logged as they are
- * taken and marked at the remark, so the allocation fast paths, inline and buffered, are unchanged. The workers do not
+ * What is allocated during the mark is live for this collection ("black"): the runs handed out are marked in cm_bmp as
+ * they are taken, in the allocator's slow path, so the allocation fast paths, inline and buffered, are unchanged and the
+ * remark has no list of them to go through. The workers do not
  * follow a block allocated during the mark: its slots held nothing at the snapshot, and what it is given later is reached
  * otherwise or allocated after the snapshot. The page bits the allocator keeps (bmp) tell them apart: with concurrent
  * marking every run is marked in bmp as it is handed out between two marks, so a block whose bmp bit is set was allocated
@@ -19,8 +20,8 @@
  * writing, are never read.
  *
  * Remark (pause): the roots and stacks are marked again, the workers drain what is left (the barrier's queue, a final
- * pass over the roots), the runs allocated during the mark are marked, and cm_bmp becomes the page's marks: the
- * allocator then sweeps lazily from them as after a stop-the-world mark. Finalizers run, the empty pages go back.
+ * pass over the roots), the allocation buffers' blocks not handed out are unmarked, and cm_bmp becomes the page's marks:
+ * the allocator then sweeps lazily from them as after a stop-the-world mark. Finalizers run, the empty pages go back.
  * Nothing in the pause walks the heap's pages block by block: the live bytes a trigger set by hl_gc_set_live_ratio
  * reads are counted as blocks are marked (gc_cm_marked_bytes), not by sweeping each page to count its free bytes.
  *
@@ -127,9 +128,9 @@ static int gc_cm_idle = 0;
 static volatile int gc_cm_run = 0;
 // Every worker idle with no work left: the remark can run.
 static volatile int gc_cm_drained = 0;
-// The runs handed out since the initial mark (under the global lock).
-static gc_cm_run_taken *gc_cm_taken_runs = NULL;
-static int gc_cm_taken_count = 0, gc_cm_taken_max = 0;
+// The runs handed out since the initial mark, and their bytes (under the global lock).
+static int gc_cm_taken_count = 0;
+static int64 gc_cm_taken_bytes = 0;
 // The allocation buffers' blocks not handed out at the remark: taken, but not allocated.
 static gc_cm_run_taken *gc_cm_unused_runs = NULL;
 static int gc_cm_unused_count = 0, gc_cm_unused_max = 0;
@@ -327,8 +328,8 @@ static HL_INLINE bool gc_cm_has_work_locked( void ) {
 	return gc_cm_work != NULL || (gc_cm_barrier_chunk && gc_cm_barrier_chunk->count);
 }
 
-/* Whether block `bid` was allocated at the snapshot. A block that was not is either allocated during the mark, which the
- * remark marks with the runs it logged, or free: neither is marked or followed here. bmp does not change during a mark. */
+/* Whether block `bid` was allocated at the snapshot. A block that was not is either allocated during the mark, marked as
+ * it is handed out (gc_cm_taken), or free: neither is marked or followed here. bmp does not change during a mark. */
 static HL_INLINE bool gc_cm_snapshot_block( gc_pheader *page, int bid ) {
 	return (page->bmp[bid >> 3] & (1 << (bid & 7))) != 0;
 }
@@ -632,36 +633,67 @@ static void gc_cm_record( void *address, size_t bytes ) {
 	hl_gc_write_barrier_pre(address,bytes);
 }
 
+// ORs `bits` into a byte of cm_bmp, whose other bits the workers may be setting.
+static HL_INLINE void gc_cm_or_byte( unsigned char *a, unsigned char bits ) {
+	if( (*(volatile unsigned char*)a & bits) == bits ) return;
+#	if defined(HL_VCC)
+	InterlockedOr8((char*)a,(char)bits);
+#	else
+	__sync_fetch_and_or(a,bits);
+#	endif
+}
+
+/*
+	Marks a run handed out during a mark in cm_bmp: each block of a fixed-size run, the first unit of a variable-size block.
+	The workers set bits of other blocks in the same bytes (gc_cm_bit_set), so a byte the run covers in part is ORed
+	atomically; one it covers whole is stored, all ones, which drops no bit another thread sets.
+*/
+static void gc_cm_mark_taken( gc_pheader *ph, int bid, int count ) {
+	unsigned char *bits = ph->cm_bmp;
+	int to = bid + (gc_allocator_fixed_blocks(ph) ? count : 1);
+	if( bid & 7 ) {
+		int end = (bid | 7) + 1;
+		if( end > to ) end = to;
+		gc_cm_or_byte(bits + (bid >> 3),(unsigned char)(((1 << (end - bid)) - 1) << (bid & 7)));
+		bid = end;
+	}
+	for(;to - bid >= 8;bid += 8) {
+#		if defined(HL_VCC)
+		*(volatile unsigned char*)(bits + (bid >> 3)) = 0xFF;
+#		else
+		__atomic_store_n(bits + (bid >> 3),(unsigned char)0xFF,__ATOMIC_RELAXED);
+#		endif
+	}
+	if( bid < to ) gc_cm_or_byte(bits + (bid >> 3),(unsigned char)((1 << (to - bid)) - 1));
+}
+
 /*
 	Allocation outside a mark marks each run in bmp as it is handed out, the "allocated" the workers check; during a mark
-	the runs are logged instead, to be marked in cm_bmp at the remark. Called under the global lock.
+	in cm_bmp, as live for it, and counts its bytes. Called under the global lock.
 */
 static void gc_cm_taken( gc_pheader *ph, int bid, int count ) {
 	if( !gc_cm_marking ) {
 		gc_allocator_mark_run(ph,ph->bmp,bid,count);
 		return;
 	}
-	if( gc_cm_taken_count == gc_cm_taken_max ) {
-		gc_cm_taken_max = gc_cm_taken_max ? gc_cm_taken_max * 2 : 4096;
-		gc_cm_taken_runs = (gc_cm_run_taken*)realloc(gc_cm_taken_runs,sizeof(gc_cm_run_taken) * gc_cm_taken_max);
-		if( !gc_cm_taken_runs ) out_of_memory("concurrent mark log");
-	}
-	gc_cm_run_taken *r = &gc_cm_taken_runs[gc_cm_taken_count++];
-	r->page = ph;
-	r->bid = bid;
-	r->count = count;
+	gc_cm_mark_taken(ph,bid,count);
+	gc_cm_taken_count++;
+	gc_cm_taken_bytes += gc_allocator_run_bytes(ph,count);
 }
 
-// Marks the logged runs in each page's `cm` bits, counting their bytes (the remark), or its bmp (an abandoned mark).
-static void gc_cm_apply_taken( bool cm ) {
-	int64 bytes = 0;
-	for(int i=0;i<gc_cm_taken_count;i++) {
-		gc_cm_run_taken *r = &gc_cm_taken_runs[i];
-		gc_allocator_mark_run(r->page,cm ? r->page->cm_bmp : r->page->bmp,r->bid,r->count);
-		bytes += gc_allocator_run_bytes(r->page,r->count);
+/*
+	An abandoned mark: what was allocated during it counts as allocated for the next mark, in bmp, and cm_bmp is cleared.
+	cm_bmp holds those blocks and others allocated at the snapshot, which bmp marks already: ORed in whole, it adds the
+	former.
+*/
+static void gc_cm_fold_bits( void ) {
+	GC_EACH_PAGE(ph) {
+		if( !ph->cm_bmp ) continue;
+		int bytes = (ph->block_count + 7) >> 3;
+		if( ph->bmp )
+			for(int i=0;i<bytes;i++) ph->bmp[i] |= ph->cm_bmp[i];
+		MZERO(ph->cm_bmp,bytes);
 	}
-	gc_cm_taken_count = 0;
-	if( cm ) gc_cm_marked_bytes += bytes;
 }
 
 // The remark: unmarks the blocks the allocation buffers took and did not hand out, which are free, and uncounts them.
@@ -742,6 +774,7 @@ static void gc_cm_start( void ) {
 	gc_cm_mark_roots(&l);
 	gc_cm_marked_bytes = l.marked;
 	gc_cm_taken_count = 0;
+	gc_cm_taken_bytes = 0;
 	gc_cm_unused_count = 0;
 	gc_cm_barrier_shades = 0;
 	gc_cm_barrier(true);
@@ -849,7 +882,7 @@ static void gc_cm_finish( bool forced ) {
 	gc_cm_discard_work();
 	double drained = hl_sys_time();
 	int taken_runs = gc_cm_taken_count;
-	gc_cm_apply_taken(true);
+	gc_cm_marked_bytes += gc_cm_taken_bytes;
 	gc_cm_unmark_unused();
 	if( gc_cm_verify ) gc_cm_verify_marks();
 	gc_cm_unused_count = 0;
@@ -892,9 +925,8 @@ static void gc_cm_abort( void ) {
 	gc_cm_pause_workers();
 	gc_cm_barrier(false);
 	gc_cm_discard_work();
-	gc_cm_apply_taken(false);
 	gc_cm_unused_count = 0;
-	gc_cm_clear_bits();
+	gc_cm_fold_bits();
 	gc_cm_free_deferred();
 	gc_cm_lock();
 	gc_cm_notify();
