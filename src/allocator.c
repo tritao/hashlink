@@ -485,6 +485,20 @@ static int gc_run_to_take( gc_freelist *fl, int want, bool shorts_too ) {
 	return -1;
 }
 
+/*
+	Set while the evacuating mark allocates a copy's destination, under its lock: the page is a fresh one, whose mark bits
+	are clear but for the copies', which the mark threads set atomically, while a plain read-modify-write of a byte of
+	them here could drop one. The allocation leaves the marks alone then.
+*/
+static bool gc_alloc_for_evacuation = false;
+
+// A run of blocks handed out: the young collections' and the card checker's bookkeeping.
+static HL_INLINE void gc_allocator_taken( gc_pheader *ph, int bid, int count ) {
+	if( gc_alloc_for_evacuation ) return;
+	gc_young_taken(ph,bid,count);
+	gc_cards_taken(ph,bid,count);
+}
+
 static void *gc_allocator_alloc_run( int oc, int part, int kind, int want, int *got, bool new_page ) {
 	int pid = GC_PID(oc,part,kind);
 	gc_pheader *ph;
@@ -538,8 +552,7 @@ static void *gc_allocator_alloc_run( int oc, int part, int kind, int want, int *
 	}
 #	endif
 	ph->alloc.allocated = 1;
-	gc_young_taken(ph,bid,taken);
-	gc_cards_taken(ph,bid,taken);
+	gc_allocator_taken(ph,bid,taken);
 	return ptr;
 }
 
@@ -568,8 +581,7 @@ static int gc_allocator_alloc_line_runs( int oc, int kind, int min_units, int wa
 				int taken = fa < want_units ? fa : want_units;
 				freelist_take(ffl, ffl->current, fs + taken);
 				fp->allocated = 1;
-				gc_young_taken(fresh, bid, taken);
-				gc_cards_taken(fresh, bid, taken);
+				gc_allocator_taken(fresh, bid, taken);
 				unsigned char *base = fresh->base + (size_t)bid * GC_ALIGN;
 				starts[0] = base;
 				ends[0] = base + ((size_t)taken << GC_ALIGN_BITS);
@@ -602,8 +614,7 @@ static int gc_allocator_alloc_line_runs( int oc, int kind, int min_units, int wa
 			int taken = a < rem ? a : rem;
 			freelist_take(fl,i,s + taken);
 			p->allocated = 1;
-			gc_young_taken(ph,bid,taken);
-			gc_cards_taken(ph,bid,taken);
+			gc_allocator_taken(ph,bid,taken);
 			unsigned char *base = ph->base + (size_t)bid * GC_ALIGN;
 			starts[nruns] = base;
 			ends[nruns] = base + ((size_t)taken << GC_ALIGN_BITS);
@@ -633,8 +644,7 @@ static int gc_allocator_alloc_line_runs( int oc, int kind, int min_units, int wa
 		int taken = avail < want_units ? avail : want_units;
 		freelist_take(&p->free,k,taken);
 		p->allocated = 1;
-		gc_young_taken(ph,bid,taken);
-		gc_cards_taken(ph,bid,taken);
+		gc_allocator_taken(ph,bid,taken);
 		unsigned char *base = ph->base + (size_t)bid * GC_ALIGN;
 		starts[0] = base;
 		ends[0] = base + ((size_t)taken << GC_ALIGN_BITS);
@@ -730,8 +740,9 @@ alloc_var_keep_cursor:
 				ptr[i] = 0xCD;
 	}
 #	endif
-	// A variable block is born marked, except with young collections, where unmarked is what young means.
-	if( ph->bmp && !gc_young_enabled ) {
+	// A variable block is born marked, except with young collections, where unmarked is what young means, and for the
+	// evacuating mark, which marks its copies itself.
+	if( ph->bmp && !gc_young_enabled && !gc_alloc_for_evacuation ) {
 #		ifdef GC_DEBUG
 		int i;
 		for(i=0;i<nblocks;i++) {
@@ -742,8 +753,7 @@ alloc_var_keep_cursor:
 		ph->bmp[bid>>3] |= 1<<(bid&7);
 	}
 	ph->alloc.allocated = 1;
-	gc_young_taken(ph,bid,nblocks);
-	gc_cards_taken(ph,bid,nblocks);
+	gc_allocator_taken(ph,bid,nblocks);
 	if( p->starts )
 		gc_lines_set_units(ph,bid,nblocks);
 	else {
@@ -1656,7 +1666,9 @@ static HL_INLINE void *gc_allocator_alloc_evac_tid( int tid, int *size, int page
 	}
 #endif
 	lock_fn();
+	gc_alloc_for_evacuation = true;
 	void *ptr = gc_allocator_alloc(size, page_kind, oc);
+	gc_alloc_for_evacuation = false;
 	if( ptr ) {
 		gc_pheader *dp = GC_GET_PAGE(ptr);
 		*out_page = dp;
