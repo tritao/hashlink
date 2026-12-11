@@ -1274,7 +1274,7 @@ static int gc_flush_mark_evac( gc_mstack *stack, int tid ) {
 					GC_PUSH_GEN(push_ptr, push_page);
 				}
 			} else {
-				int bid = gc_allocator_mark_bid(page, p, precise_slots);
+				int bid = gc_allocator_mark_bid(page, p);
 				if( bid >= 0 ) {
 					if( atomic_bit_set(&page->bmp[bid >> 3], 1 << (bid & 7)) ) {
 						if( MEM_HAS_PTR(page->page_kind) ) DRAM_PREFETCH(p);

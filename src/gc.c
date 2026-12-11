@@ -2010,7 +2010,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			GC_STACK_RESUME();
 		}
 		int size;
-		bool precise_slots = false;
 #		ifdef GC_PRECISE
 		if( page->page_kind == MEM_KIND_DYNAMIC ) {
 			hl_type *t = *(hl_type**)block;
@@ -2025,7 +2024,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 				continue; // skip not allocated block
 			if( t->mark_bits && t->kind != HFUN ) {
 				mark_bits = t->mark_bits;
-				precise_slots = true;
 				if( t->kind == HOBJ || t->kind == HSTRUCT ) {
 					size = t->obj->rt ? t->obj->rt->size : gc_allocator_fast_block_size(page, block);
 					if( hl_gc_card_table ) gc_young_note_old(block,size);
@@ -2053,7 +2051,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 					pos++;
 				}
 			} else if( t == &hlt_array_storage ) {
-				precise_slots = true;
 				size = gc_allocator_fast_block_size(page, block);
 				if( hl_gc_card_table ) gc_young_note_old(block,size);
 				nwords = size / HL_WSIZE;
@@ -2063,7 +2060,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 				vclosure *cl = (vclosure*)block;
 				if( !cl->hasValue ) continue;
 				mark_bits = cl->hasValue == 2 ? gc_closure_wrap_mark_bits : gc_closure_val_mark_bits;
-				precise_slots = true;
 				size = cl->hasValue == 2 ? (int)sizeof(vclosure_wrapper) : (int)sizeof(vclosure);
 				if( hl_gc_card_table ) gc_young_note_old(block,size);
 				nwords = size / HL_WSIZE;
@@ -2071,7 +2067,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 				pos++;
 			} else if( t->kind == HBYTES || t->kind == HDYN || t->kind == HTYPE || t->kind == HREF || t->kind == HABSTRACT || t->kind == HNULL || t->kind == HMETHOD ) {
 				mark_bits = gc_box_mark_bits;
-				precise_slots = true;
 				size = (int)sizeof(vdynamic);
 				if( hl_gc_card_table ) gc_young_note_old(block,size);
 				nwords = (int)(sizeof(vdynamic) / HL_WSIZE);
@@ -2104,7 +2099,7 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			if( !p ) continue;
 			page = GC_GET_PAGE(p);
 			if( !page || !INPAGE(p,page) ) continue;
-			int bid = gc_allocator_mark_bid(page,p,precise_slots);
+			int bid = gc_allocator_mark_bid(page,p);
 			if( bid >= 0 ) {
 				if( atomic_bit_set(&page->bmp[bid>>3],1<<(bid&7)) ) {
 					if( MEM_HAS_PTR(page->page_kind) ) DRAM_PREFETCH(p);

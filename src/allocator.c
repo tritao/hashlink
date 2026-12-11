@@ -1176,9 +1176,14 @@ static int gc_allocator_get_block_id( gc_pheader *page, void *block ) {
 	return bid;
 }
 
-// Mark-loop fast path: on a line page, checks `bmp` before `starts` so already-marked pointers (~80%)
-// never touch the `starts` bitmap. Returns the block id to claim (>= 0), or -1 if invalid or already marked.
-static HL_INLINE int gc_allocator_mark_bid( gc_pheader *page, void *block, bool precise ) {
+/*
+	Mark-loop fast path: on a line page, checks `bmp` before `starts` so already-marked pointers (~80%) never touch the
+	`starts` bitmap. Returns the block id to claim (>= 0), or -1 if invalid or already marked.
+	A typed slot needs the start check as much as a conservative word: the mark also scans dead blocks, which a
+	conservative word revives on a page not swept since they died, and their slots point at blocks freed since, whose
+	lines may be free or hold other blocks by now.
+*/
+static HL_INLINE int gc_allocator_mark_bid( gc_pheader *page, void *block ) {
 #ifdef HL_GC_LINES
 	if( page->alloc.starts ) {
 		int offset = (int)((unsigned char*)block - page->base);
@@ -1186,12 +1191,11 @@ static HL_INLINE int gc_allocator_mark_bid( gc_pheader *page, void *block, bool 
 		int bid = offset >> GC_ALIGN_BITS;
 		if( bid < page->alloc.first_block || bid >= page->block_count ) return -1;
 		if( (*(volatile unsigned char*)&page->bmp[bid >> 3] & (1u << (bid & 7))) != 0 ) return -1;
-		if( (!precise || page->page_kind != MEM_KIND_DYNAMIC) && !gc_lines_has_start(page,bid) )
+		if( !gc_lines_has_start(page,bid) )
 			return page->page_kind == MEM_KIND_NOPTR ? -2 : -1;
 		return bid;
 	}
 #endif
-	(void)precise;
 	return gc_allocator_get_block_id(page,block);
 }
 
