@@ -1037,6 +1037,7 @@ static void gc_page_detach( gc_pheader *ph ) {
 	gc_stats.pages_count--;
 	gc_stats.pages_blocks -= ph->block_count;
 	gc_stats.pages_total_memory -= ph->page_size;
+	gc_allocator_block_space -= gc_allocator_page_block_bytes(ph);
 	gc_stats.mark_bytes -= (ph->block_count + 7) >> 3;
 	free(ph->mark_bmp);
 	ph->mark_bmp = NULL;

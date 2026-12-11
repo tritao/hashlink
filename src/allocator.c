@@ -185,6 +185,14 @@ static HL_INLINE int gc_allocator_units( gc_pheader *ph, int bid ) {
 
 static int64 gc_page_serial = 0;
 
+// The bytes of a page its blocks can take: all of it but the header area before its first block and the tail no block fits.
+static HL_INLINE int64 gc_allocator_page_block_bytes( gc_pheader *ph ) {
+	return (int64)(ph->block_count - ph->alloc.first_block) * ph->alloc.block_size;
+}
+// The pages' block bytes, summed (gc_allocator_page_block_bytes), kept as pages come and go: the heap less it is what its
+// pages keep for themselves, which a page's free bytes never count, so that a mark's live bytes need no page walk.
+static int64 gc_allocator_block_space = 0;
+
 // How a new page keeps its blocks' sizes: one size, a size per block, or extent bitmaps (allocator_lines.c).
 #define GC_LAYOUT_FIXED	0
 #define GC_LAYOUT_VAR	1
@@ -246,6 +254,7 @@ static gc_pheader *gc_allocator_new_page( int pid, int block, int size, int kind
 	int fl_bits = 1;
 	while( fl_bits < 8 && (1<<fl_bits) < (ph->block_count>>3) ) fl_bits++;
 	p->first_block = start_pos / block;
+	gc_allocator_block_space += gc_allocator_page_block_bytes(ph);
 	alloc_freelist(&p->free,fl_bits);
 	freelist_append(&p->free,p->first_block, ph->block_count - p->first_block);
 	p->need_flush = false;
@@ -1384,6 +1393,11 @@ static HL_INLINE unsigned char *gc_allocator_block( gc_pheader *ph, int bid ) {
 // The bytes of the block starting at `bid`; 0 on a variable page where no block starts there.
 static HL_INLINE int gc_allocator_block_bytes( gc_pheader *ph, int bid ) {
 	return gc_allocator_units(ph,bid) * ph->alloc.block_size;
+}
+
+// The bytes of a run of `count` blocks as gc_allocator_taken reports it: blocks of a fixed size, or the units of one block.
+static HL_INLINE int64 gc_allocator_run_bytes( gc_pheader *ph, int count ) {
+	return (int64)count * ph->alloc.block_size;
 }
 
 // Whether blocks were handed out from the page since gc_allocator_pages_settled.

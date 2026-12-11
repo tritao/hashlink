@@ -21,6 +21,8 @@
  * Remark (pause): the roots and stacks are marked again, the workers drain what is left (the barrier's queue, a final
  * pass over the roots), the runs allocated during the mark are marked, and cm_bmp becomes the page's marks: the
  * allocator then sweeps lazily from them as after a stop-the-world mark. Finalizers run, the empty pages go back.
+ * Nothing in the pause walks the heap's pages block by block: the live bytes a trigger set by hl_gc_set_live_ratio
+ * reads are counted as blocks are marked (gc_cm_marked_bytes), not by sweeping each page to count its free bytes.
  *
  * During a mark nothing is freed (hl_gc_free_block's blocks wait for its end, the empty-page sweeper for the next
  * collection), so no block the workers may read is handed out again and no page goes away under them. hl_gc_major runs a
@@ -48,11 +50,12 @@ typedef struct gc_cm_chunk {
 	void *items[GC_CM_CHUNK];
 } gc_cm_chunk;
 
-// A worker's own stack of blocks to scan, or the pausing thread's.
+// A worker's own stack of blocks to scan, or the pausing thread's, and the bytes of the blocks it marked.
 typedef struct {
 	void **items;
 	int count;
 	int size;
+	int64 marked;
 } gc_cm_local;
 
 typedef struct {
@@ -135,6 +138,22 @@ static FILE *gc_cm_log = NULL;
 static int gc_cm_cycles = 0;
 static double gc_cm_started_at, gc_cm_initial_ms, gc_cm_drained_at;
 static int64 gc_cm_barrier_shades = 0;
+/*
+	The bytes of the blocks marked in cm_bmp, counted as they are marked: by the workers and the pausing thread in their
+	gc_cm_local, added here when they stop, by the barrier at once, and by the remark for the runs allocated during the mark
+	(less what the allocation buffers did not hand out). At the remark it is the bytes of every block cm_bmp holds, which with
+	the pages' own space (gc_allocator_block_space) gives the live bytes without a page walk (gc_cm_finish).
+	HL_GC_CONCURRENT_VERIFY checks it against the marks.
+*/
+static int64 gc_cm_marked_bytes = 0;
+static HL_INLINE void gc_cm_add_marked( int64 bytes ) {
+	if( !bytes ) return;
+#	if defined(HL_VCC)
+	InterlockedExchangeAdd64(&gc_cm_marked_bytes,bytes);
+#	else
+	__sync_fetch_and_add(&gc_cm_marked_bytes,bytes);
+#	endif
+}
 // HL_GC_CONCURRENT_VERIFY: checks each remark against a mark from scratch (gc_cm_verify_marks).
 static int gc_cm_verify = 0;
 static int64 gc_cm_verify_misses = 0;
@@ -163,7 +182,15 @@ static void gc_cm_defer_free( void *block ) {
 static void gc_cm_free_deferred( void ) {
 	int count = gc_cm_freed_count;
 	gc_cm_freed_count = 0;
-	for(int i=0;i<count;i++) gc_free_now(gc_cm_freed[i]);
+	for(int i=0;i<count;i++) {
+		void *block = gc_cm_freed[i];
+		// after a remark the pages' marks are its own: a freed block it found is no longer live (an abandoned mark's count
+		// is not read)
+		gc_pheader *ph = GC_GET_PAGE(block);
+		int bid = ph && INPAGE(block,ph) && ph->bmp ? gc_allocator_get_block_id(ph,block) : -1;
+		if( bid >= 0 && (ph->bmp[bid >> 3] & (1 << (bid & 7))) ) gc_cm_marked_bytes -= gc_allocator_block_bytes(ph,bid);
+		gc_free_now(block);
+	}
 }
 
 static void gc_cm_clear_bits( void ) {
@@ -316,8 +343,9 @@ static HL_INLINE void gc_cm_mark_word( gc_cm_local *l, void *p, bool interior ) 
 #	else
 	int bid = gc_allocator_get_block_id(page,p);
 #	endif
-	if( bid >= 0 && gc_cm_snapshot_block(page,bid) && gc_cm_bit_set(page,bid) && MEM_HAS_PTR(page->page_kind) )
-		gc_cm_local_push(l,p);
+	if( bid < 0 || !gc_cm_snapshot_block(page,bid) || !gc_cm_bit_set(page,bid) ) return;
+	l->marked += gc_allocator_block_bytes(page,bid);
+	if( MEM_HAS_PTR(page->page_kind) ) gc_cm_local_push(l,p);
 }
 
 ASAN_DISABLE
@@ -495,6 +523,9 @@ static void gc_cm_worker_main( void *param ) {
 		gc_cm_spare = c;
 		gc_cm_unlock();
 		gc_cm_process(&local);
+		// before it can go idle, which the remark waits for before it reads the count
+		gc_cm_add_marked(local.marked);
+		local.marked = 0;
 		gc_cm_lock();
 	}
 }
@@ -558,7 +589,9 @@ static HL_INLINE void gc_cm_shade( void *p ) {
 	gc_pheader *page = GC_GET_PAGE(p);
 	if( !page || !INPAGE(p,page) || !page->cm_bmp ) return;
 	int bid = gc_allocator_get_block_id(page,p);
-	if( bid < 0 || !gc_cm_snapshot_block(page,bid) || !gc_cm_bit_set(page,bid) || !MEM_HAS_PTR(page->page_kind) ) return;
+	if( bid < 0 || !gc_cm_snapshot_block(page,bid) || !gc_cm_bit_set(page,bid) ) return;
+	gc_cm_add_marked(gc_allocator_block_bytes(page,bid));
+	if( !MEM_HAS_PTR(page->page_kind) ) return;
 	gc_cm_lock();
 	gc_cm_chunk *c = gc_cm_barrier_chunk;
 	if( !c ) c = gc_cm_barrier_chunk = gc_cm_chunk_alloc_locked();
@@ -619,13 +652,28 @@ static void gc_cm_taken( gc_pheader *ph, int bid, int count ) {
 	r->count = count;
 }
 
-// Marks the logged runs in each page's `cm` bits (the remark) or its bmp (an abandoned mark).
+// Marks the logged runs in each page's `cm` bits, counting their bytes (the remark), or its bmp (an abandoned mark).
 static void gc_cm_apply_taken( bool cm ) {
+	int64 bytes = 0;
 	for(int i=0;i<gc_cm_taken_count;i++) {
 		gc_cm_run_taken *r = &gc_cm_taken_runs[i];
 		gc_allocator_mark_run(r->page,cm ? r->page->cm_bmp : r->page->bmp,r->bid,r->count);
+		bytes += gc_allocator_run_bytes(r->page,r->count);
 	}
 	gc_cm_taken_count = 0;
+	if( cm ) gc_cm_marked_bytes += bytes;
+}
+
+// The remark: unmarks the blocks the allocation buffers took and did not hand out, which are free, and uncounts them.
+static void gc_cm_unmark_unused( void ) {
+	for(int i=0;i<gc_cm_unused_count;i++) {
+		gc_cm_run_taken *r = &gc_cm_unused_runs[i];
+		int marked = 0;
+		for(int bid=r->bid;bid<r->bid + r->count;bid++)
+			if( r->page->cm_bmp[bid >> 3] & (1 << (bid & 7)) ) marked++;
+		gc_cm_marked_bytes -= gc_allocator_run_bytes(r->page,marked);
+		gc_bits_clear(r->page->cm_bmp,r->bid,r->count);
+	}
 }
 
 // With the world stopping for the remark: the blocks of `t`'s buffers that were taken during the mark and not handed out.
@@ -692,6 +740,7 @@ static void gc_cm_start( void ) {
 	gc_empty_sweep_cancel();
 	gc_cm_local l = {0};
 	gc_cm_mark_roots(&l);
+	gc_cm_marked_bytes = l.marked;
 	gc_cm_taken_count = 0;
 	gc_cm_unused_count = 0;
 	gc_cm_barrier_shades = 0;
@@ -745,13 +794,14 @@ static void gc_cm_verify_marks( void ) {
 	GC_EACH_PAGE_INDEXED(ph,i) memcpy(ph->bmp,free_bits[i],(ph->block_count + 7) >> 3);
 	gc_mark_from_roots();
 	gc_mark_drain();
-	int64 misses = 0, floating = 0;
+	int64 misses = 0, floating = 0, marked_bytes = 0;
 	i = 0;
 	GC_EACH_PAGE_INDEXED(ph,i) {
 		unsigned char *fb = free_bits[i];
 		for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
 			int byte = bid >> 3, bit = 1 << (bid & 7);
 			bool reached = (ph->bmp[byte] & bit) != 0, marked = (ph->cm_bmp[byte] & bit) != 0;
+			if( marked ) marked_bytes += gc_allocator_block_bytes(ph,bid);
 			if( marked && !reached ) floating++;
 			if( !reached || marked || (fb[byte] & bit) ) continue;
 			misses++;
@@ -766,11 +816,19 @@ static void gc_cm_verify_marks( void ) {
 	free(free_bits);
 	gc_cm_verify_misses += misses;
 	if( gc_cm_log ) {
-		fprintf(gc_cm_log,"GC-CM-VERIFY,cycle=%d,misses=%lld,floating=%lld\n",gc_cm_cycles + 1,(long long)misses,(long long)floating);
+		fprintf(gc_cm_log,"GC-CM-VERIFY,cycle=%d,misses=%lld,floating=%lld,marked_bytes=%lld,counted_bytes=%lld\n",gc_cm_cycles + 1,
+			(long long)misses,(long long)floating,(long long)marked_bytes,(long long)gc_cm_marked_bytes);
 		fflush(gc_cm_log);
 	}
 	if( misses ) fflush(stderr);
 	if( misses && gc_cm_verify >= 2 ) hl_fatal("A concurrent mark missed a reachable block (GC-CM-MISS)");
+	// the live bytes the trigger reads come from the count
+	if( marked_bytes != gc_cm_marked_bytes ) {
+		fprintf(stderr,"GC-CM-COUNT,cycle=%d,marked_bytes=%lld,counted_bytes=%lld\n",gc_cm_cycles + 1,(long long)marked_bytes,
+			(long long)gc_cm_marked_bytes);
+		fflush(stderr);
+		if( gc_cm_verify >= 2 ) hl_fatal("A concurrent mark counted other bytes than it marked (GC-CM-COUNT)");
+	}
 }
 
 // The remark and the end of the collection. The caller holds the global lock.
@@ -786,15 +844,13 @@ static void gc_cm_finish( bool forced ) {
 	gc_cm_drain_stopped(&l);
 	gc_cm_pause_workers();
 	free(l.items);
+	gc_cm_marked_bytes += l.marked;
 	gc_cm_barrier(false);
 	gc_cm_discard_work();
 	double drained = hl_sys_time();
 	int taken_runs = gc_cm_taken_count;
 	gc_cm_apply_taken(true);
-	for(int i=0;i<gc_cm_unused_count;i++) {
-		gc_cm_run_taken *r = &gc_cm_unused_runs[i];
-		gc_bits_clear(r->page->cm_bmp,r->bid,r->count);
-	}
+	gc_cm_unmark_unused();
 	if( gc_cm_verify ) gc_cm_verify_marks();
 	gc_cm_unused_count = 0;
 	gc_allocator_cm_swap_marks();
@@ -812,19 +868,18 @@ static void gc_cm_finish( bool forced ) {
 	gc_stats.mark_count++;
 	gc_stats.last_mark = gc_stats.total_allocated;
 	gc_stats.last_mark_allocs = gc_stats.allocation_count;
-	if( gc_live_ratio > 0 ) {
-		gc_stats.free_memory = 0;
-		gc_iter_pages(count_free_memory);
-		gc_live_bytes = gc_stats.pages_total_memory - gc_stats.free_memory;
-	}
+	// What a sweep would leave allocated: the marked blocks and the pages' own space. Counted from the pages' free bytes, it
+	// would sweep every page in the pause, which the allocator otherwise does lazily, a page at a time, after it.
+	gc_live_bytes = gc_stats.pages_total_memory - gc_allocator_block_space + gc_cm_marked_bytes;
 	gc_stop_world(false);
 	double ended = hl_sys_time();
 	double remark_ms = (ended - started) * 1000.0;
 	gc_cm_record_pause(remark_ms);
 	if( gc_cm_log ) {
 		gc_cm_log_line(forced,remark_ms,(started - gc_cm_started_at) * 1000.0,allocated);
-		fprintf(gc_cm_log,"GC-CM-REMARK,cycle=%d,stop_ms=%.3f,drain_ms=%.3f,marks_ms=%.3f,after_ms=%.3f,taken_runs=%d\n",gc_cm_cycles,
-			(stopped - started) * 1000.0,(drained - stopped) * 1000.0,(swapped - drained) * 1000.0,(ended - swapped) * 1000.0,taken_runs);
+		fprintf(gc_cm_log,"GC-CM-REMARK,cycle=%d,stop_ms=%.3f,drain_ms=%.3f,marks_ms=%.3f,after_ms=%.3f,taken_runs=%d,live=%lld\n",
+			gc_cm_cycles,(stopped - started) * 1000.0,(drained - stopped) * 1000.0,(swapped - drained) * 1000.0,(ended - swapped) * 1000.0,
+			taken_runs,(long long)gc_live_bytes);
 		fflush(gc_cm_log);
 	}
 }
