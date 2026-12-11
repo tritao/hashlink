@@ -219,11 +219,14 @@ static void gc_cm_clear_listed( void ) {
 	gc_cm_clear_count = 0;
 }
 
-// In the pause: lists the pages for the worker, or clears them now without a sweeper thread to wait for them.
-static void gc_cm_clear_later( void ) {
+/*
+	In the pause: lists the pages for a worker, or clears them now without a sweeper thread to wait for them. Returns
+	whether the workers are to be woken for it, which the caller does once the world runs again (as gc_cm_start does).
+*/
+static bool gc_cm_clear_later( void ) {
 	if( !gc_sweeper_ready ) {
 		gc_cm_clear_bits();
-		return;
+		return false;
 	}
 	gc_cm_clear_count = 0;
 	GC_EACH_PAGE(ph) {
@@ -237,14 +240,16 @@ static void gc_cm_clear_later( void ) {
 	}
 	gc_cm_lock();
 	gc_cm_clear_state = GC_CM_CLEAR_PENDING;
-	gc_cm_wake_workers();
 	gc_cm_unlock();
+	return true;
 }
 
 // Waits until the old marks are cleared: before a mark starts or a page is freed.
 static void gc_cm_wait_cleared( void ) {
 	if( !gc_cm_clear_state ) return;
 	gc_cm_lock();
+	// the remark wakes the workers for it after its pause: freeing a page within it (a finalizer can) wakes them first
+	if( gc_cm_clear_state == GC_CM_CLEAR_PENDING ) gc_cm_wake_workers();
 	while( gc_cm_clear_state != GC_CM_CLEAR_NONE ) gc_cm_wait();
 	gc_cm_unlock();
 }
@@ -559,11 +564,14 @@ static void gc_cm_drain_stopped( gc_cm_local *l ) {
 	}
 }
 
-// Stops the workers taking work and waits until each is idle, its stack given back.
+/*
+	Stops the workers taking work and waits until each is idle, its stack given back. Called in a pause, it wakes none: a
+	busy worker sees gc_cm_run as it scans, an idle one when it next wakes, and waking the idle ones would only let them
+	take the pausing thread's core.
+*/
 static void gc_cm_pause_workers( void ) {
 	gc_cm_lock();
 	gc_cm_run = 0;
-	gc_cm_wake_workers();
 	while( gc_cm_idle != gc_cm_nworkers )
 		gc_cm_wait();
 	gc_cm_unlock();
@@ -782,7 +790,6 @@ static void gc_cm_start( void ) {
 	gc_cm_give_locked(&l);
 	gc_cm_drained = 0;
 	gc_cm_run = 1;
-	gc_cm_wake_workers();
 	gc_cm_unlock();
 	free(l.items);
 	gc_stop_world(false);
@@ -790,6 +797,9 @@ static void gc_cm_start( void ) {
 	gc_cm_initial_ms = (gc_cm_started_at - started) * 1000.0;
 	gc_cm_drained_at = 0;
 	gc_cm_record_pause(gc_cm_initial_ms);
+	// Woken after the pause: a woken worker can take the collecting thread's core at once, which in the pause would hold
+	// every other thread stopped. What it is woken for was set under the mark's lock, so one not waiting yet sees it anyway.
+	gc_cm_wake_workers();
 }
 
 /*
@@ -888,7 +898,7 @@ static void gc_cm_finish( bool forced ) {
 	gc_cm_unused_count = 0;
 	gc_allocator_cm_swap_marks();
 	gc_cm_free_deferred();
-	gc_cm_clear_later();
+	bool wake = gc_cm_clear_later();
 	double swapped = hl_sys_time();
 	gc_allocator_after_mark();
 	gc_move_after_full_mark();
@@ -906,6 +916,7 @@ static void gc_cm_finish( bool forced ) {
 	gc_live_bytes = gc_stats.pages_total_memory - gc_allocator_block_space + gc_cm_marked_bytes;
 	gc_stop_world(false);
 	double ended = hl_sys_time();
+	if( wake ) gc_cm_wake_workers();
 	double remark_ms = (ended - started) * 1000.0;
 	gc_cm_record_pause(remark_ms);
 	if( gc_cm_log ) {
