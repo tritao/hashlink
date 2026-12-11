@@ -157,6 +157,8 @@ struct _gc_pheader {
 	void *cards;
 	// HL_GC_YOUNG_VERIFY's: a bit per block that a stale word marked while it was free
 	unsigned char *young_revived;
+	// HL_GC_YOUNG_VERIFY's: a bit per block free before the mark under way
+	unsigned char *young_free;
 	// Lazy 2-bit per-block identity-hash state (gc_move.c); NULL until a block on this page is hashed.
 	unsigned char *id_hash_state;
 	// Transient 2-bit per-block evacuation state (gc_move.c); allocated only for candidate pages during evacuating mark.

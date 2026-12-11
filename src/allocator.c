@@ -1611,6 +1611,7 @@ static gc_pheader *gc_allocator_evac_open_line_page_locked( int oc, int page_kin
 		ph->owner_class = oc;
 		ph->evac_cand = 0;
 		ph->has_unrewritable = 0;
+		gc_young_free_page(ph); // its blocks are copies now, none was free before the mark
 		ph->alloc.need_flush = true;
 		ph->alloc.allocated = 0;
 		ph->alloc.live_lines = GC_LIVE_LINES_UNKNOWN;

@@ -54,6 +54,8 @@ static unsigned char *gc_young_card( gc_pheader *ph, size_t card ) {
 static void gc_young_free_page( gc_pheader *ph ) {
 	free(ph->young_revived);
 	ph->young_revived = NULL;
+	free(ph->young_free);
+	ph->young_free = NULL;
 }
 
 static void gc_young_init( void ) {
@@ -283,28 +285,26 @@ static void gc_young_trace_referrers( unsigned char **young_marks ) {
 	fflush(out);
 }
 
-/* For the check, per page in gc_pages order: the free blocks, taken before the young mark. A conservative word can mark a
- * free block, and a mark then follows its stale words to other free or reused blocks: what only free blocks reach is
- * garbage either way, so the check leaves free blocks out. The free blocks are those on the free list, and on a page not
- * allocated from since the last sweep (its free list not rebuilt yet), also every unmarked block. */
-static unsigned char **gc_young_free_maps( void ) {
-	int pages = 0, i = 0;
-	GC_EACH_PAGE(ph) pages++;
-	unsigned char **maps = (unsigned char**)malloc(sizeof(unsigned char*) * (pages ? pages : 1));
-	if( !maps ) out_of_memory("young check");
+/* For the check, on each page (young_free): the free blocks, taken before the mark. A conservative word can mark a free
+ * block, and a mark then follows its stale words to other free or reused blocks: what only free blocks reach is garbage
+ * either way, so the check leaves free blocks out. The free blocks are those on the free list, and on a page not
+ * allocated from since the last sweep (its free list not rebuilt yet), also every unmarked block.
+ * They are kept on the page, not by its place in the page lists: a full mark that evacuates takes empty pages out of the
+ * lists, frees some and adds others. A page added during the mark has none. */
+static void gc_young_take_free_bits( void ) {
 	GC_EACH_PAGE(ph) {
-		maps[i] = (unsigned char*)calloc((ph->block_count + 7) >> 3,1);
-		if( !maps[i] ) out_of_memory("young check");
-		gc_allocator_free_bits(ph,maps[i]);
-		i++;
+		free(ph->young_free);
+		ph->young_free = (unsigned char*)calloc((ph->block_count + 7) >> 3,1);
+		if( !ph->young_free ) out_of_memory("young check");
+		gc_allocator_free_bits(ph,ph->young_free);
 	}
-	return maps;
 }
 
-static void gc_young_free_maps_release( unsigned char **maps ) {
-	int i = 0;
-	GC_EACH_PAGE(ph) free(maps[i++]);
-	free(maps);
+static void gc_young_drop_free_bits( void ) {
+	GC_EACH_PAGE(ph) {
+		free(ph->young_free);
+		ph->young_free = NULL;
+	}
 }
 
 /* A mark that a conservative word leads to a free block follows that block's stale words, to blocks freed since and
@@ -313,25 +313,21 @@ static void gc_young_free_maps_release( unsigned char **maps ) {
  * young blocks that no barrier recorded, and a later check reaching it through the same stale word would report those.
  * After each mark, the revived blocks are the marked ones that were free before it, or revived already; the check leaves
  * them out as it does free blocks. Only blocks with pointers can lead anywhere. */
-static void gc_young_note_revived( unsigned char **free_maps ) {
-	int i = 0;
-	GC_EACH_PAGE_INDEXED(ph,i) {
-		if( !MEM_HAS_PTR(ph->page_kind) ) continue;
+static void gc_young_note_revived( void ) {
+	GC_EACH_PAGE(ph) {
+		if( !MEM_HAS_PTR(ph->page_kind) || !ph->young_free ) continue;
 		int bytes = (ph->block_count + 7) >> 3;
 		if( !ph->young_revived ) {
 			ph->young_revived = (unsigned char*)calloc(bytes,1);
 			if( !ph->young_revived ) out_of_memory("young check");
 		}
-		for(int b=0;b<bytes;b++) ph->young_revived[b] = (ph->young_revived[b] | free_maps[i][b]) & ph->bmp[b];
+		for(int b=0;b<bytes;b++) ph->young_revived[b] = (ph->young_revived[b] | ph->young_free[b]) & ph->bmp[b];
 	}
 }
 
-// The free blocks before a full mark, for gc_young_after_full_mark.
-static unsigned char **gc_young_full_free_maps;
-
 static void gc_young_before_full_mark( void ) {
 	if( !gc_young_enabled ) return;
-	if( gc_young_verify ) gc_young_full_free_maps = gc_young_free_maps();
+	if( gc_young_verify ) gc_young_take_free_bits();
 	// the mark sets the cards of the blocks it finds live again
 	gc_young_mask_cards(0);
 }
@@ -339,10 +335,9 @@ static void gc_young_before_full_mark( void ) {
 /* After any full mark, the collection's or one a tool asked for: every live block is old and no card is dirty. */
 static void gc_young_after_full_mark( void ) {
 	if( !gc_young_enabled ) return;
-	if( gc_young_full_free_maps ) {
-		gc_young_note_revived(gc_young_full_free_maps);
-		gc_young_free_maps_release(gc_young_full_free_maps);
-		gc_young_full_free_maps = NULL;
+	if( gc_young_verify ) {
+		gc_young_note_revived();
+		gc_young_drop_free_bits();
 	}
 	gc_young_clear_cards();
 	gc_allocator_pages_settled(); // a full collection flushes and sweeps every page
@@ -352,7 +347,7 @@ static void gc_young_after_full_mark( void ) {
 }
 
 // With the young marks made, marks from scratch and reports each block that mark reaches and the young one did not.
-static void gc_young_check( unsigned char **free_maps ) {
+static void gc_young_check( void ) {
 	int pages = 0, i = 0;
 	GC_EACH_PAGE(ph) pages++;
 	unsigned char **saved = (unsigned char**)malloc(sizeof(unsigned char*) * (pages ? pages : 1));
@@ -366,18 +361,20 @@ static void gc_young_check( unsigned char **free_maps ) {
 		i++;
 	}
 	// free and revived blocks count as marked, so the mark does not follow them, and are unmarked after
-	i = 0;
-	GC_EACH_PAGE_INDEXED(ph,i)
+	GC_EACH_PAGE(ph) {
+		if( !ph->young_free ) continue;
 		for(int b=0;b<(ph->block_count + 7) >> 3;b++) {
-			if( ph->young_revived ) free_maps[i][b] |= ph->young_revived[b];
-			ph->bmp[b] |= free_maps[i][b];
-			}
+			if( ph->young_revived ) ph->young_free[b] |= ph->young_revived[b];
+			ph->bmp[b] |= ph->young_free[b];
+		}
+	}
 	int64 marked = gc_marked_bytes;
 	gc_mark_from_roots();
 	gc_mark_drain();
-	i = 0;
-	GC_EACH_PAGE_INDEXED(ph,i)
-		for(int b=0;b<(ph->block_count + 7) >> 3;b++) ph->bmp[b] &= ~free_maps[i][b];
+	GC_EACH_PAGE(ph) {
+		if( !ph->young_free ) continue;
+		for(int b=0;b<(ph->block_count + 7) >> 3;b++) ph->bmp[b] &= ~ph->young_free[b];
+	}
 	int64 misses = gc_young_misses;
 	gc_young_missed_count = 0;
 	i = 0;
@@ -400,8 +397,8 @@ static void gc_young_check( unsigned char **free_maps ) {
 		i++;
 	}
 	free(saved);
-	gc_young_note_revived(free_maps);
-	gc_young_free_maps_release(free_maps);
+	gc_young_note_revived();
+	gc_young_drop_free_bits();
 	gc_marked_bytes = marked;
 	if( gc_young_verify >= 2 && gc_young_misses > misses ) hl_fatal("A young collection left a live block unmarked (GC-YOUNG-MISS)");
 }
@@ -435,7 +432,7 @@ static void gc_young_collect( void ) {
 	// counted, flushed and swept as it was.
 	gc_young_collecting = true;
 	int64 marked_before = gc_count_marked_bytes(true);
-	unsigned char **free_maps = gc_young_verify ? gc_young_free_maps() : NULL;
+	if( gc_young_verify ) gc_young_take_free_bits();
 	gc_allocator_before_young_mark();
 	gc_young_dirty_cards = gc_young_card_blocks = gc_young_card_bytes = gc_young_card_large_bytes = 0;
 	double prepared = hl_sys_time();
@@ -447,7 +444,7 @@ static void gc_young_collect( void ) {
 	double drained = hl_sys_time();
 	gc_young_marked = gc_count_marked_bytes(true) - marked_before;
 	gc_young_old_growth += gc_young_marked;
-	if( free_maps ) gc_young_check(free_maps);
+	if( gc_young_verify ) gc_young_check();
 	double checked = hl_sys_time();
 	gc_young_clear_cards();
 	gc_allocator_after_mark();
