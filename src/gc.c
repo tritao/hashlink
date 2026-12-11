@@ -541,6 +541,16 @@ static void gc_save_context(hl_thread_info *t, void *prev_stack ) {
 #ifndef HL_THREADS
 #	define gc_global_lock(_)
 #else
+// The threads waiting for the global lock: the sweeper lets them have it between its slices (gc_sweeper_main).
+static volatile int gc_lock_waiters = 0;
+static HL_INLINE void gc_lock_waiters_add( int n ) {
+#	ifdef HL_VCC
+	InterlockedExchangeAdd((volatile LONG*)&gc_lock_waiters,n);
+#	else
+	__atomic_add_fetch(&gc_lock_waiters,n,__ATOMIC_RELAXED);
+#	endif
+}
+
 static void gc_global_lock( bool lock ) {
 	hl_thread_info *t = current_thread;
 	bool mt = (gc_flags & GC_NO_THREADS) == 0;
@@ -555,7 +565,9 @@ static void gc_global_lock( bool lock ) {
 			gc_save_context(t,&lock);
 			gc_release_fence();
 			t->gc_blocking++;
+			gc_lock_waiters_add(1);
 			hl_mutex_acquire(gc_threads.global_lock);
+			gc_lock_waiters_add(-1);
 			return;
 		}
 		t->gc_blocking++;
@@ -2634,8 +2646,10 @@ HL_API void hl_gc_trim() {
 	gc_cm_complete();
 	gc_cm_abort_now();
 	gc_free_batch_flush_own();
-	gc_allocator_trim_empty_pages();
+	bool flush = gc_allocator_trim_empty_pages();
 	gc_global_lock(false);
+	// what the collection left to flush still is, off this thread
+	if( flush && gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready);
 	gc_return_malloc_memory();
 }
 
@@ -3012,6 +3026,9 @@ static void gc_sweeper_main( void *param ) {
 			hl_mutex_acquire(gc_threads.global_lock);
 			done = gc_allocator_sweep_slice(hl_sys_time() + 0.0002,true);
 			hl_mutex_release(gc_threads.global_lock);
+			// The mutex does not hand itself over: retaken at once, a sweep that flushes every page (gc_empty_sweep_flushes)
+			// could keep a thread waiting for it through many slices.
+			while( !done && gc_lock_waiters ) gc_stop_yield();
 		}
 		gc_return_malloc_memory();
 	}

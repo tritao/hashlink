@@ -854,6 +854,13 @@ static bool gc_page_is_empty( gc_pheader *ph ) {
 static int gc_empty_pid;
 static gc_pheader **gc_empty_link;
 static int64 gc_empty_budget, gc_empty_retained;
+/*
+	Whether the deferred sweep under way also flushes the pages it passes that hold live blocks, on the sweeper's thread: with
+	concurrent marking, whose remark leaves every page to flush as a stop-the-world mark does. Left to the allocator, each
+	page is flushed by the first allocation that takes from it, on the program's thread, in the next task or request where
+	the stop-the-world collector's count of free bytes flushed them all after its pause. Cleared when the sweep is done.
+*/
+static bool gc_empty_sweep_flushes = false;
 static void gc_empty_sweep_cancel(void) { gc_empty_link = NULL; gc_empty_pid = GC_PAGE_SLOTS; }
 
 // Takes ph out of the list pid, keeping the allocation cursor and the empty-page sweep's place valid.
@@ -904,6 +911,7 @@ static void gc_empty_sweep_begin(void) {
 	gc_empty_retained = 0;
 	gc_empty_pid = 0;
 	gc_empty_link = NULL;
+	gc_empty_sweep_flushes = gc_cm_enabled;
 }
 static void gc_allocator_reclaim_page( int pid, gc_pheader *ph ) {
 	gc_allocator_unlink_page(pid,ph);
@@ -937,13 +945,18 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 				gc_measure_release += gc_measure_now() - release_started;
 				continue;
 			}
-		}
+		} else if( deferred && gc_empty_sweep_flushes && p->need_flush )
+			flush_free_list(ph);
 		gc_empty_link = &ph->next_page;
 	}
+	gc_empty_sweep_flushes = false;
 	return true;
 }
-// Reclaims every currently empty page that has not been flushed to mutators, ignoring the retained-page budget.
-static void gc_allocator_trim_empty_pages( void ) {
+/*
+	Reclaims every currently empty page that has not been flushed to mutators, ignoring the retained-page budget. Returns
+	whether pages are left for the sweeper to flush (gc_empty_sweep_flushes), whose walk it starts over.
+*/
+static bool gc_allocator_trim_empty_pages( void ) {
 	gc_empty_sweep_cancel();
 	double release_started = gc_measure_now();
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
@@ -958,6 +971,10 @@ static void gc_allocator_trim_empty_pages( void ) {
 		}
 	}
 	gc_measure_release += gc_measure_now() - release_started;
+	if( !gc_empty_sweep_flushes ) return false;
+	gc_empty_pid = 0;
+	gc_empty_link = NULL;
+	return true;
 }
 static void gc_flush_empty_pages(void) {
 	gc_empty_sweep_begin();
