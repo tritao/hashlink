@@ -817,7 +817,25 @@ static void gc_stop_yield() {
 }
 #endif
 
-static void gc_stop_world( bool b ) {
+/*
+	Where the collecting thread's stack scan starts: the frame of gc_stop_world's caller. gc_stop_world's own frame is dead
+	once it returns and the collector's next calls reuse it, so a mark scanning it would read their words as roots, and
+	two marks in one pause (a young collection and its check) different ones. Its words, with the caller's registers it
+	saved, are copied with gc_save_context's frame below it. Not inlined, so that frame is gc_stop_world's alone.
+*/
+#if defined(HL_VCC)
+#	include <intrin.h>
+#	define GC_STOP_NOINLINE __declspec(noinline)
+#	define GC_CALLER_FRAME(local) ((void*)_AddressOfReturnAddress())
+#elif defined(HL_GCC) || defined(HL_CLANG)
+#	define GC_STOP_NOINLINE __attribute__((noinline))
+#	define GC_CALLER_FRAME(local) __builtin_frame_address(0)
+#else
+#	define GC_STOP_NOINLINE
+#	define GC_CALLER_FRAME(local) ((void*)(local))
+#endif
+
+static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 	if( b ) gc_timeline_mark('S');
 #	ifdef HL_THREADS
 	if( b ) {
@@ -825,7 +843,7 @@ static void gc_stop_world( bool b ) {
 		// The profiler's consumer can be waiting for the GC lock: a collection holding it must not wait for the consumer.
 		hl_prof_no_wait(true);
 		// the collecting thread publishes its own context here: gc_global_lock does not on the uncontended path
-		if( current_thread ) gc_save_context(current_thread,&b);
+		if( current_thread ) gc_save_context(current_thread,GC_CALLER_FRAME(&b));
 		gc_threads.stopping_world = true;
 		for(i=0;i<gc_threads.count;i++) {
 			hl_thread_info *t = gc_threads.threads[i];
@@ -863,7 +881,7 @@ static void gc_stop_world( bool b ) {
 		hl_prof_no_wait(false);
 	}
 #	else
-	if( b ) gc_save_context(current_thread,&b);
+	if( b ) gc_save_context(current_thread,GC_CALLER_FRAME(&b));
 #	endif
 	if( !b ) gc_timeline_mark('s');
 }
