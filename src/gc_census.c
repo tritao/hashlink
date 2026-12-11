@@ -409,9 +409,17 @@ static void gc_census_pages( const char *label ) {
 }
 
 // The census's own mark must not find stale pointers that earlier, deeper calls left below the caller's frame.
+// The buffer is dead after the wipe, so a plain memset is a dead store the compiler drops, and with it the call:
+// GCC and Clang keep it behind a compiler barrier that reads the buffer, other compilers write through volatile.
 static GC_ALLOC_NOINLINE void cs_wipe_stack() {
-	volatile char buffer[1 << 16];
-	memset((char*)buffer,0,sizeof(buffer));
+	unsigned char buffer[1 << 16];
+#if defined(HL_GCC) || defined(HL_CLANG)
+	memset(buffer,0,sizeof(buffer));
+	__asm__ __volatile__("" : : "r"(buffer) : "memory");
+#else
+	volatile unsigned char *p = buffer;
+	for(int i=0;i<(int)sizeof(buffer);i++) p[i] = 0;
+#endif
 }
 
 HL_API void hl_gc_census( vbyte *label ) {
