@@ -1021,12 +1021,39 @@ static void emit_managed_barrier(emit_ctx *ctx, ereg dst, int offset, int bytes,
 	split_block(ctx); // Join both the skipped and called paths before reading variables.
 	patch_jump(ctx,skip);
 }
+/* Concurrent marking (gc_concurrent.c): while a mark runs, the value a pointer store overwrites is shaded, so what
+ * the mark's snapshot reached stays marked. The old value is loaded before the store and passed after it, which keeps
+ * the call out of the store's way; the process decides once, before any code is compiled, whether to emit it. */
+static void emit_satb_shade(emit_ctx *ctx, ereg old) {
+	emit_test(ctx,LOAD_MEM(LOAD_CONST_PTR(&hl_gc_satb_active),0,&hlt_i32),OJFalse);
+	int skip = emit_jump(ctx,true);
+	emit_native_call(ctx,hl_gc_satb_shade,&old,1,&hlt_void);
+	split_block(ctx);
+	patch_jump(ctx,skip);
+}
 static void emit_managed_store(emit_ctx *ctx, ereg dst, int offset, ereg value, hl_type *type, const char *family) {
+	if( hl_is_ptr(type) && hl_gc_satb_enabled() ) {
+		ereg old = LOAD_MEM_PTR(dst,offset);
+		STORE_MEM(dst,offset,value);
+		emit_satb_shade(ctx,old);
+		return;
+	}
 	STORE_MEM(dst,offset,value);
 	if( hl_is_ptr(type) ) emit_managed_barrier(ctx,dst,offset,hl_type_size(type),family);
 }
 static void emit_managed_copy(emit_ctx *ctx, ereg dst, int dst_offset, ereg src, int src_offset, int bytes, hl_type *layout, bool packed, const char *family) {
 	(void)layout; (void)packed;
+	if( hl_gc_satb_enabled() ) {
+		// several words: the call shades them in place before the copy
+		emit_test(ctx,LOAD_MEM(LOAD_CONST_PTR(&hl_gc_satb_active),0,&hlt_i32),OJFalse);
+		int skip = emit_jump(ctx,true);
+		ereg args[2] = { OFFSET(dst,UNUSED,0,dst_offset), LOAD_CONST(bytes,HL_WSIZE == 8 ? &hlt_i64 : &hlt_i32) };
+		emit_native_call(ctx,hl_gc_write_barrier_pre,args,2,&hlt_void);
+		split_block(ctx);
+		patch_jump(ctx,skip);
+		emit_store_size(ctx,dst,dst_offset,src,src_offset,bytes);
+		return;
+	}
 	emit_store_size(ctx,dst,dst_offset,src,src_offset,bytes);
 	emit_managed_barrier(ctx,dst,dst_offset,bytes,family);
 }

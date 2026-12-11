@@ -153,6 +153,8 @@ struct _gc_pheader {
 	unsigned char *bmp;
 	// the page's mark bits, kept from one collection to the next
 	unsigned char *mark_bmp;
+	// The marks of a concurrent mark under way (gc_concurrent.c), which become mark_bmp at its remark; NULL without it.
+	unsigned char *cm_bmp;
 	void *measure;
 	void *cards;
 	// HL_GC_YOUNG_VERIFY's: a bit per block that a stale word marked while it was free
@@ -230,6 +232,14 @@ static void gc_young_after_full_mark( void );
 static void gc_young_init( void );
 // gc_move.c: stable identity hash, native pin table, and movability classification.
 static void gc_move_free_page( gc_pheader *ph );
+// Concurrent marking (gc_concurrent.c): on for the process, and a mark under way.
+static bool gc_cm_enabled = false;
+static volatile int gc_cm_marking = 0;
+// The old marks are being cleared after a remark: no page may be freed (gc_cm_wait_cleared).
+static volatile int gc_cm_clear_state = 0;
+static void gc_cm_wait_cleared( void );
+static void gc_cm_taken( gc_pheader *ph, int bid, int count );
+static bool gc_is_active_now( void );
 static bool gc_young_collecting;
 // allocation between two young collections when HL_GC_YOUNG_TRIGGER sets it; 0: at the collector's own trigger
 static int64 gc_young_trigger = 0;
@@ -803,6 +813,7 @@ static void gc_timeline_mark( char kind ) {
 
 // Depth of `hl_gc_exclusive_begin` sections; only the thread holding the global lock changes it.
 static int gc_exclusive_depth = 0;
+static void gc_cm_note_unused( hl_thread_info *t );
 
 #ifdef HL_THREADS
 // Spins a stopping collector makes on a thread before it gives up its core.
@@ -865,6 +876,7 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 			hl_thread_info *t = gc_threads.threads[i];
 			int64 unused_bytes, unused_count;
 			gc_tlab_unused(t,&unused_bytes,&unused_count);
+			gc_cm_note_unused(t);
 			gc_stats.discarded_bytes += unused_bytes;
 			gc_stats.discarded_count += unused_count;
 			if( t->gc_tlab ) {
@@ -983,6 +995,10 @@ static void gc_page_attach( gc_pheader *p ) {
 	p->mark_bmp = (unsigned char*)calloc((block_count + 7) >> 3,1);
 	if( !p->mark_bmp ) out_of_memory("mark bits");
 	p->bmp = p->mark_bmp;
+	if( gc_cm_enabled ) {
+		p->cm_bmp = (unsigned char*)calloc((block_count + 7) >> 3,1);
+		if( !p->cm_bmp ) out_of_memory("mark bits");
+	}
 
 	// update stats
 	gc_stats.pages_count++;
@@ -1025,6 +1041,8 @@ static void gc_page_detach( gc_pheader *ph ) {
 	free(ph->mark_bmp);
 	ph->mark_bmp = NULL;
 	ph->bmp = NULL;
+	free(ph->cm_bmp);
+	ph->cm_bmp = NULL;
 	gc_young_free_page(ph);
 	// a page that leaves the heap holds no old block when it comes back
 	gc_cards_free_page(ph);
@@ -1032,6 +1050,7 @@ static void gc_page_detach( gc_pheader *ph ) {
 }
 
 static void gc_free_page( gc_pheader *ph ) {
+	gc_cm_wait_cleared();
 	gc_page_detach(ph);
 	gc_free_page_memory(ph->base,ph->page_size);
 	gc_measure_free_page(ph);
@@ -2163,6 +2182,7 @@ static void gc_mark_stack( void *start, void *end ) {
 	the flag changes only with mutators suspended.
 */
 int hl_gc_write_barrier_active = 0;
+static void gc_cm_record( void *address, size_t bytes );
 HL_API void hl_gc_write_barrier( void *address, size_t bytes ) {
 	hl_gc_write_barrier_of(address,bytes,NULL);
 }
@@ -2170,6 +2190,7 @@ HL_API void hl_gc_write_barrier( void *address, size_t bytes ) {
 HL_API void hl_gc_write_barrier_of( void *address, size_t bytes, const char *family ) {
 	if( !bytes ) return;
 	if( gc_young_enabled ) gc_young_record(address,bytes);
+	else if( gc_cm_enabled ) gc_cm_record(address,bytes);
 	else if( gc_cards_enabled ) { if( !hl_gc_write_barrier_dropped(family) ) gc_cards_record(address,bytes); }
 	else if( gc_measure_level >= 2 ) gc_measure_store(address,bytes);
 }
@@ -2358,6 +2379,7 @@ static void count_free_memory( gc_pheader *page, int size ) {
 }
 
 #include "gc_young.c"
+#include "gc_concurrent.c"
 
 // gc_census.c: the census HL_GC_CENSUS_AT asks for, after a collection's mark.
 static void gc_census_after_mark( int collection );
@@ -2401,6 +2423,8 @@ static void gc_major() {
 	MZERO(gc_class_allocations,sizeof(gc_class_allocations));
 	gc_measure_stamps[0] = gc_measure_now();
 	gc_stop_world(true);
+	// a concurrent mark under way is dropped: this one marks from scratch
+	gc_cm_abort();
 	gc_measure_stamps[1] = gc_measure_now();
 	gc_mark();
 	gc_census_after_mark(gc_stats.mark_count + 1);
@@ -2447,13 +2471,19 @@ HL_API void hl_gc_collect() {
 	gc_global_lock(true);
 	if( gc_young_enabled && !gc_young_full_due() )
 		gc_young_collect();
-	else
+	else if( gc_cm_enabled ) {
+		// with concurrent marking, the next step of its cycle: start a mark, or finish one the workers are done with
+		if( !gc_cm_marking ) gc_cm_start();
+		else if( gc_cm_drained ) gc_cm_finish(false);
+	} else
 		gc_major();
 	gc_global_lock(false);
 }
 
 // hl_gc_free_block's work, under the global lock.
 static void gc_free_now( void *block ) {
+	// During a concurrent mark nothing is handed out again that the mark may read: the next collection frees it.
+	if( gc_cm_marking ) return;
 	gc_pheader *ph = GC_GET_PAGE(block);
 	int bid = ph && INPAGE(block,ph) ? gc_allocator_get_block_id(ph,block) : -1;
 	if( bid < 0 ) {
@@ -2515,7 +2545,7 @@ static void gc_free_batch_flush( hl_thread_info *t ) {
 	verification, which need a freed block's bits cleared under the lock. False for a block it does not take.
 */
 static bool gc_tlab_take_back( hl_thread_info *t, unsigned char *block ) {
-	if( gc_young_enabled || gc_cards_verify ) return false;
+	if( gc_young_enabled || gc_cards_verify || gc_cm_marking ) return false;
 	gc_pheader *ph = GC_GET_PAGE(block);
 	if( !ph || !INPAGE(block,ph) || ph->owner_class > GC_OWNER_CLASSES || ph->page_kind == MEM_KIND_FINALIZER ) return false;
 	int part = gc_allocator_page_part(ph);
@@ -2580,6 +2610,10 @@ HL_API void hl_gc_free_block( void *block ) {
 
 HL_API void hl_gc_major() {
 	gc_global_lock(true);
+	if( gc_cm_major() ) {
+		gc_global_lock(false);
+		return;
+	}
 	gc_sweep_in_pause = true;
 	gc_major();
 	gc_sweep_in_pause = false;
@@ -2591,6 +2625,7 @@ HL_API void hl_gc_major() {
 // Unmaps all currently empty GC pages (including any retained empty-page pool) and trims C malloc memory.
 HL_API void hl_gc_trim() {
 	gc_global_lock(true);
+	gc_cm_abort_now();
 	gc_free_batch_flush_own();
 	gc_allocator_trim_empty_pages();
 	gc_global_lock(false);
@@ -2908,6 +2943,7 @@ HL_API int hl_gc_get_memsize( void *ptr ) {
 
 
 static bool gc_is_active = true;
+static bool gc_is_active_now( void ) { return gc_is_active; }
 
 static void gc_check_mark() {
 	int64 m = gc_stats.total_allocated - gc_stats.last_mark;
@@ -2922,6 +2958,10 @@ static void gc_check_mark() {
 	if( bytes_limit < gc_min_trigger_bytes ) bytes_limit = gc_min_trigger_bytes;
 	// the same floor for the block count, assuming the smallest blocks are 16 bytes
 	if( blocks_limit < gc_min_trigger_bytes / 16 ) blocks_limit = gc_min_trigger_bytes / 16;
+	if( gc_cm_enabled ) {
+		gc_cm_check(gc_is_active && (m > bytes_limit || b > blocks_limit || (gc_flags & GC_FORCE_MAJOR)),m,bytes_limit);
+		return;
+	}
 	if( gc_young_enabled ) {
 		// at the points the default collector would collect, each collection costing what is young
 		bool due = gc_young_trigger ? m > gc_young_trigger : m > bytes_limit || b > blocks_limit;
@@ -3049,6 +3089,8 @@ static void hl_gc_init() {
 			gc_mark_threshold = (float)fraction;
 	}
 #	endif
+	// before anything is allocated: with concurrent marking every run is marked as it is handed out
+	gc_cm_init();
 	gc_stats.mark_bytes = 4; // prevent reading out of bmp
 	memset(&gc_threads,0,sizeof(gc_threads));
 #	ifdef HL_THREADS
@@ -3084,6 +3126,7 @@ static void hl_gc_init() {
 		hl_thread_start(gc_sweeper_main, NULL, false);
 	}
 #	endif
+	gc_cm_start_workers();
 	// Pre-allocate and root an immortal "Stack overflow" exception so low-stack throws never allocate or take GC locks.
 	{
 		bool active = gc_is_active;

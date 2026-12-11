@@ -330,8 +330,7 @@ HL_PRIM void _MNAME(clear)( t_map *m ) {
 #ifndef _MNO_ENTRIES
 		memset(m->entries,0,m->maxentries * sizeof(t_entry));
 #endif
-		memset(_MVAL_ARR(m),0,m->maxentries * sizeof(t_value));
-		hl_gc_record_write(_MVAL_ARR(m),m->maxentries * sizeof(t_value));
+		hl_gc_clear_values(_MVAL_ARR(m),m->maxentries * sizeof(t_value),&hlt_bytes);
 		m->nentries = 0;
 		m->nused = 0;
 		return;

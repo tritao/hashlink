@@ -319,6 +319,23 @@ static void gc_bits_clear( unsigned char *bits, int from, int count ) {
 	}
 }
 
+// Sets the bits [from, from + count) of a bitmap, whole bytes at once.
+static void gc_bits_set( unsigned char *bits, int from, int count ) {
+	int to = from + count;
+	while( from < to && (from & 7) ) {
+		bits[from>>3] |= 1<<(from&7);
+		from++;
+	}
+	if( to - from >= 8 ) {
+		memset(bits + (from>>3),0xFF,(size_t)((to - from) >> 3));
+		from += (to - from) & ~7;
+	}
+	while( from < to ) {
+		bits[from>>3] |= 1<<(from&7);
+		from++;
+	}
+}
+
 static void flush_free_list( gc_pheader *ph ) {
 	gc_allocator_page_data *p = &ph->alloc;
 	double measure_started = gc_measure_now();
@@ -497,6 +514,7 @@ static HL_INLINE void gc_allocator_taken( gc_pheader *ph, int bid, int count ) {
 	if( gc_alloc_for_evacuation ) return;
 	gc_young_taken(ph,bid,count);
 	gc_cards_taken(ph,bid,count);
+	if( gc_cm_enabled ) gc_cm_taken(ph,bid,count);
 }
 
 static void *gc_allocator_alloc_run( int oc, int part, int kind, int want, int *got, bool new_page ) {
@@ -740,9 +758,9 @@ alloc_var_keep_cursor:
 				ptr[i] = 0xCD;
 	}
 #	endif
-	// A variable block is born marked, except with young collections, where unmarked is what young means, and for the
-	// evacuating mark, which marks its copies itself.
-	if( ph->bmp && !gc_young_enabled && !gc_alloc_for_evacuation ) {
+	// A variable block is born marked, except with young collections, where unmarked is what young means, for the
+	// evacuating mark, which marks its copies itself, and during a concurrent mark, which logs it (gc_allocator_taken).
+	if( ph->bmp && !gc_young_enabled && !gc_alloc_for_evacuation && !gc_cm_marking ) {
 #		ifdef GC_DEBUG
 		int i;
 		for(i=0;i<nblocks;i++) {
@@ -776,6 +794,7 @@ static void *gc_allocator_alloc( int *size, int page_kind, int oc ) {
 		gc_freelist *fl = &ph->alloc.free;
 		freelist_take(fl,fl->current,GET_FL(fl,fl->current)->count);
 		ph->alloc.allocated = 1;
+		if( gc_cm_enabled ) gc_cm_taken(ph,0,1);
 		return ph->base;
 	}
 #	ifdef HL_GC_LINES
@@ -882,6 +901,9 @@ static void gc_allocator_reclaim_page( int pid, gc_pheader *ph ) {
 	gc_free_page(ph);
 }
 static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
+	// A concurrent mark reads pages without the lock: none goes away before its remark, nor while its old marks are
+	// cleared, after which the clearing worker wakes the sweeper again.
+	if( gc_cm_marking || gc_cm_clear_state ) return true;
 	while( gc_empty_link || gc_empty_pid < GC_PAGE_SLOTS ) {
 		if( deferred && hl_sys_time() >= deadline ) return false;
 		if( !gc_empty_link ) gc_empty_link = &gc_pages[gc_empty_pid++];
@@ -1143,6 +1165,39 @@ static void gc_allocator_before_mark( void ) {
 			p = p->next_page;
 		}
 	}
+}
+
+/*
+	The remark of a concurrent mark (gc_concurrent.c): its bits become the pages' marks, and allocation starts over from
+	them as after gc_allocator_before_mark and a mark. The old marks become the next concurrent mark's bits, which the
+	caller clears.
+*/
+static void gc_allocator_cm_swap_marks( void ) {
+	int pid;
+	for(pid=0;pid<GC_PAGE_SLOTS;pid++) {
+		gc_pheader *p = gc_pages[pid];
+		gc_free_pages[pid] = p;
+		gc_short_pages[pid] = GC_PID_PART(pid) == GC_LINES_PART ? NULL : p;
+		while( p ) {
+			unsigned char *marks = p->cm_bmp;
+			p->cm_bmp = p->mark_bmp;
+			p->mark_bmp = marks;
+			p->bmp = marks;
+			p->alloc.need_flush = true;
+			p = p->next_page;
+		}
+	}
+}
+
+// Marks in `bits` a run of blocks handed out: each block of a fixed-size run, the first unit of a variable-size block.
+static void gc_allocator_mark_run( gc_pheader *ph, unsigned char *bits, int bid, int count ) {
+	if( ph->alloc.sizes || ph->alloc.starts ) bits[bid>>3] |= 1<<(bid&7);
+	else gc_bits_set(bits,bid,count);
+}
+
+// Whether the page's blocks all have one size, so that a run of them is that many blocks.
+static HL_INLINE bool gc_allocator_fixed_blocks( gc_pheader *ph ) {
+	return !ph->alloc.sizes && !ph->alloc.starts;
 }
 
 // The bytes of the block starting at `block`, which is a valid block of `page`.
