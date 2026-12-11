@@ -2482,8 +2482,11 @@ HL_API void hl_gc_collect() {
 
 // hl_gc_free_block's work, under the global lock.
 static void gc_free_now( void *block ) {
-	// During a concurrent mark nothing is handed out again that the mark may read: the next collection frees it.
-	if( gc_cm_marking ) return;
+	// During a concurrent mark nothing is handed out again that the mark may read: the block is freed once it ends.
+	if( gc_cm_marking ) {
+		gc_cm_defer_free(block);
+		return;
+	}
 	gc_pheader *ph = GC_GET_PAGE(block);
 	int bid = ph && INPAGE(block,ph) ? gc_allocator_get_block_id(ph,block) : -1;
 	if( bid < 0 ) {
@@ -2622,9 +2625,12 @@ HL_API void hl_gc_major() {
 	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
 }
 
-// Unmaps all currently empty GC pages (including any retained empty-page pool) and trims C malloc memory.
+// Unmaps all currently empty GC pages (including any retained empty-page pool) and trims C malloc memory. A concurrent mark
+// under way is finished first: no page may go while it runs, and its collection is what a caller collecting then trimming
+// asked for. A mark another thread starts meanwhile is dropped.
 HL_API void hl_gc_trim() {
 	gc_global_lock(true);
+	gc_cm_complete();
 	gc_cm_abort_now();
 	gc_free_batch_flush_own();
 	gc_allocator_trim_empty_pages();
@@ -4430,6 +4436,8 @@ DEFINE_PRIM(_VOID, gc_set_evacuation_budget, _F64);
 DEFINE_PRIM(_F64, gc_get_evacuation_budget, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_set_evacuation_sparsity, _F64);
 DEFINE_PRIM(_F64, gc_get_evacuation_sparsity, _NO_ARG);
+DEFINE_PRIM(_BOOL, gc_set_concurrent_mark, _BOOL);
+DEFINE_PRIM(_BOOL, gc_get_concurrent_mark, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_detailed_stats, _REF(_F64) _REF(_F64) _REF(_F64) _REF(_F64));
 DEFINE_PRIM(_VOID, gc_dump_memory, _BYTES);
 DEFINE_PRIM(_VOID, gc_census_start, _I32);

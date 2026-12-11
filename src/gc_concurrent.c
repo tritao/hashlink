@@ -22,13 +22,20 @@
  * pass over the roots), the runs allocated during the mark are marked, and cm_bmp becomes the page's marks: the
  * allocator then sweeps lazily from them as after a stop-the-world mark. Finalizers run, the empty pages go back.
  *
- * During a mark nothing is freed (hl_gc_free_block leaves its block to the next collection, the empty-page sweeper
- * waits), so no block the workers may read is handed out again and no page goes away under them. hl_gc_major runs a
+ * During a mark nothing is freed (hl_gc_free_block's blocks wait for its end, the empty-page sweeper for the next
+ * collection), so no block the workers may read is handed out again and no page goes away under them. hl_gc_major runs a
  * whole concurrent mark, which its caller waits for blocked (HL_GC_CONCURRENT_EXPLICIT=0: a stop-the-world collection
- * instead); the owner and census calls that collect, and hl_gc_trim, abandon a mark under way and collect with the world
- * stopped. HL_GC_CONCURRENT_VERIFY checks each remark against a mark from scratch (gc_cm_verify_marks).
+ * instead); hl_gc_trim waits for a mark under way to finish the same way, so a host that collects and trims between two
+ * tasks (hl_gc_collect starting the mark) gets that collection before the next task starts; the owner and census calls
+ * that collect abandon a mark under way and collect with the world stopped. HL_GC_CONCURRENT_VERIFY checks each remark
+ * against a mark from scratch (gc_cm_verify_marks).
  * Young collections, the card checker, HL_GC_MEASURE, HL_GC_STRESS, HL_GC_FREE_VERIFY, evacuation and line pages keep
  * concurrent marking off. HL_GC_CONCURRENT_LOG=<file> (or 1 for stderr) writes a line per collection.
+ *
+ * HL_GC_CONCURRENT_MARK=1 turns it on before anything is allocated; hl_gc_set_concurrent_mark turns it on or off later.
+ * Turning it on then collects once with the world stopped, so that every block allocated before has its bmp bit as if
+ * it had been on from the start: what that collection found alive is marked, and nothing is handed out before the
+ * allocator marks runs as it hands them out. Code compiled before keeps its barrier (hl_gc_satb_enabled).
  */
 
 #define GC_CM_CHUNK 1024
@@ -134,6 +141,31 @@ static int64 gc_cm_verify_misses = 0;
 // HL_GC_CONCURRENT_TEST_DROP=1: the barrier shades nothing, so a test can show the verifier and the program notice.
 static bool gc_cm_test_drop = false;
 
+/*
+	The blocks hl_gc_free_block frees during a mark, freed once it ends (gc_cm_free_deferred) with the workers stopped.
+	Left to the next collection instead, a block a stale word still reaches, such as an array's storage before it grew,
+	would stay allocated as long as that word does, where outside a mark it is free at once.
+*/
+static void gc_free_now( void *block );
+static void **gc_cm_freed = NULL;
+static int gc_cm_freed_count = 0, gc_cm_freed_max = 0;
+
+static void gc_cm_defer_free( void *block ) {
+	if( gc_cm_freed_count == gc_cm_freed_max ) {
+		gc_cm_freed_max = gc_cm_freed_max ? gc_cm_freed_max * 2 : 4096;
+		gc_cm_freed = (void**)realloc(gc_cm_freed,sizeof(void*) * gc_cm_freed_max);
+		if( !gc_cm_freed ) out_of_memory("concurrent mark frees");
+	}
+	gc_cm_freed[gc_cm_freed_count++] = block;
+}
+
+// With the mark over, before the pages are listed for clearing: freeing a large block frees its page.
+static void gc_cm_free_deferred( void ) {
+	int count = gc_cm_freed_count;
+	gc_cm_freed_count = 0;
+	for(int i=0;i<count;i++) gc_free_now(gc_cm_freed[i]);
+}
+
 static void gc_cm_clear_bits( void ) {
 	GC_EACH_PAGE(ph) {
 		if( ph->cm_bmp ) MZERO(ph->cm_bmp,(ph->block_count + 7) >> 3);
@@ -189,8 +221,17 @@ static void gc_cm_wait_cleared( void ) {
 	gc_cm_unlock();
 }
 
+/*
+	Whether compiled code shades the value a store overwrites (jit_emit.c), decided once, before any code is compiled:
+	concurrent marking on from the start. Code compiled without it calls hl_gc_write_barrier after its pointer stores,
+	which during a mark shades the values stored; with the remark marking the roots and stacks again, that keeps a mark
+	complete too. Turning concurrent marking on later (hl_gc_set_concurrent_mark) leaves the choice alone, so all compiled
+	code keeps one of the two barriers: a store shading only what it overwrites and another shading only what it stores
+	could together hide a block moved from one to the other.
+*/
+static bool gc_cm_satb_code = false;
 HL_API bool hl_gc_satb_enabled( void ) {
-	return gc_cm_enabled;
+	return gc_cm_satb_code;
 }
 
 static HL_INLINE bool gc_cm_bit_set( gc_pheader *page, int bid ) {
@@ -757,6 +798,7 @@ static void gc_cm_finish( bool forced ) {
 	if( gc_cm_verify ) gc_cm_verify_marks();
 	gc_cm_unused_count = 0;
 	gc_allocator_cm_swap_marks();
+	gc_cm_free_deferred();
 	gc_cm_clear_later();
 	double swapped = hl_sys_time();
 	gc_allocator_after_mark();
@@ -798,6 +840,7 @@ static void gc_cm_abort( void ) {
 	gc_cm_apply_taken(false);
 	gc_cm_unused_count = 0;
 	gc_cm_clear_bits();
+	gc_cm_free_deferred();
 	gc_cm_lock();
 	gc_cm_notify();
 	gc_cm_unlock();
@@ -827,16 +870,11 @@ static void gc_cm_check( bool due, int64 since_start, int64 bytes_limit ) {
 }
 
 /*
-	hl_gc_major with concurrent marking: a full collection, a mark from a snapshot taken now, whose two pauses are short
-	while the caller waits for the workers. The caller is blocked meanwhile, so the other threads run on and can collect.
-	HL_GC_CONCURRENT_EXPLICIT=0 collects with the world stopped instead. The caller holds the global lock.
+	With a mark under way: waits for the workers to drain it, blocked, then finishes it. The caller holds the global lock,
+	which it gives up meanwhile, so the other threads run on and can collect.
 */
-static bool gc_cm_explicit = true;
-static bool gc_cm_major( void ) {
-	if( !gc_cm_enabled || !gc_cm_explicit || !gc_is_active_now() ) return false;
-	gc_cm_abort_now();
-	double started = hl_sys_time();
-	gc_cm_start();
+static void gc_cm_complete( void ) {
+	if( !gc_cm_marking ) return;
 	int cycle = gc_cm_cycles;
 	gc_global_lock(false);
 	hl_blocking(true);
@@ -847,6 +885,20 @@ static bool gc_cm_major( void ) {
 	hl_blocking(false);
 	gc_global_lock(true);
 	if( gc_cm_marking && gc_cm_cycles == cycle ) gc_cm_finish(false);
+}
+
+/*
+	hl_gc_major with concurrent marking: a full collection, a mark from a snapshot taken now, whose two pauses are short
+	while the caller waits for the workers. HL_GC_CONCURRENT_EXPLICIT=0 collects with the world stopped instead. The caller
+	holds the global lock.
+*/
+static bool gc_cm_explicit = true;
+static bool gc_cm_major( void ) {
+	if( !gc_cm_enabled || !gc_cm_explicit || !gc_is_active_now() ) return false;
+	gc_cm_abort_now();
+	double started = hl_sys_time();
+	gc_cm_start();
+	gc_cm_complete();
 	if( gc_cm_log ) {
 		fprintf(gc_cm_log,"GC-CM-EXPLICIT,cycle=%d,waited_ms=%.1f\n",gc_cm_cycles,(hl_sys_time() - started) * 1000.0);
 		fflush(gc_cm_log);
@@ -854,26 +906,42 @@ static bool gc_cm_major( void ) {
 	return true;
 }
 
-static void gc_cm_init( void ) {
-	const char *on = getenv("HL_GC_CONCURRENT_MARK");
-	if( !on || strcmp(on,"1") != 0 ) return;
-	const char *off = NULL;
+// What keeps concurrent marking off in this process, or NULL.
+static const char *gc_cm_unavailable( void ) {
 #	ifndef HL_THREADS
-	off = "a build without threads";
+	return "a build without threads";
 #	endif
 #	ifdef HL_GC_LINES
-	off = "line pages";
+	return "line pages";
 #	endif
-	if( gc_young_enabled ) off = "HL_GC_YOUNG";
-	else if( gc_cards_enabled ) off = "HL_GC_CARDS";
-	else if( gc_measure_level ) off = "HL_GC_MEASURE";
-	else if( gc_flags & GC_STRESS ) off = "HL_GC_STRESS";
-	else if( gc_free_verify ) off = "HL_GC_FREE_VERIFY";
-	else if( gc_move_stress || gc_evac_mode ) off = "evacuation";
-	if( off ) {
-		fprintf(stderr,"HL_GC_CONCURRENT_MARK is off with %s\n",off);
-		return;
+	if( gc_young_enabled ) return "HL_GC_YOUNG";
+	if( gc_cards_enabled ) return "HL_GC_CARDS";
+	if( gc_measure_level ) return "HL_GC_MEASURE";
+	if( gc_flags & GC_STRESS ) return "HL_GC_STRESS";
+	if( gc_free_verify ) return "HL_GC_FREE_VERIFY";
+	if( gc_move_stress || gc_evac_mode ) return "evacuation";
+	return NULL;
+}
+
+// Gives every page its second mark bits and turns concurrent marking on: before the first allocation, or once a collection
+// with the world stopped has marked everything allocated before (gc_cm_set_enabled).
+static void gc_cm_turn_on( void ) {
+	const char *log = getenv("HL_GC_CONCURRENT_LOG");
+	if( !gc_cm_log && log ) {
+		if( strcmp(log,"1") == 0 ) gc_cm_log = stderr;
+		else if( *log ) gc_cm_log = gc_cards_open(log);
+		if( gc_cm_log ) gc_cards_print_process(gc_cm_log,"GC-CM-PROCESS");
 	}
+	// pages made before now get their second bits here; later ones in gc_page_attach
+	GC_EACH_PAGE(ph) {
+		if( ph->cm_bmp ) continue;
+		ph->cm_bmp = (unsigned char*)calloc((ph->block_count + 7) >> 3,1);
+		if( !ph->cm_bmp ) out_of_memory("mark bits");
+	}
+	gc_cm_enabled = true;
+}
+
+static void gc_cm_init( void ) {
 	const char *threads = getenv("HL_GC_CONCURRENT_THREADS");
 	if( threads ) {
 		gc_cm_nworkers = atoi(threads);
@@ -886,22 +954,58 @@ static void gc_cm_init( void ) {
 	gc_cm_test_drop = drop && strcmp(drop,"1") == 0;
 	const char *explicit_mark = getenv("HL_GC_CONCURRENT_EXPLICIT");
 	if( explicit_mark && strcmp(explicit_mark,"0") == 0 ) gc_cm_explicit = false;
-	const char *log = getenv("HL_GC_CONCURRENT_LOG");
-	if( log && strcmp(log,"1") == 0 ) gc_cm_log = stderr;
-	else if( log && *log ) gc_cm_log = gc_cards_open(log);
-	if( gc_cm_log ) gc_cards_print_process(gc_cm_log,"GC-CM-PROCESS");
-	gc_cm_enabled = true;
-	// pages made before now get their second bits here; later ones in gc_page_attach
-	GC_EACH_PAGE(ph) {
-		ph->cm_bmp = (unsigned char*)calloc((ph->block_count + 7) >> 3,1);
-		if( !ph->cm_bmp ) out_of_memory("mark bits");
+	const char *on = getenv("HL_GC_CONCURRENT_MARK");
+	if( !on || strcmp(on,"1") != 0 ) return;
+	const char *off = gc_cm_unavailable();
+	if( off ) {
+		fprintf(stderr,"HL_GC_CONCURRENT_MARK is off with %s\n",off);
+		return;
 	}
+	gc_cm_turn_on();
+	gc_cm_satb_code = true;
 }
 
-// Once the collector's locks exist: the workers, which wait for the first mark.
+// The workers, which wait for the first mark: once the collector's locks exist, or when it is turned on later.
+static bool gc_cm_workers_started = false;
 static void gc_cm_start_workers( void ) {
-	if( !gc_cm_enabled ) return;
+	if( !gc_cm_enabled || gc_cm_workers_started ) return;
+	gc_cm_workers_started = true;
 	gc_cm_sync_init();
 	for(int i=0;i<gc_cm_nworkers;i++)
 		hl_thread_start(gc_cm_worker_main,(void*)(int_val)i,false);
+}
+
+/*
+	Turns concurrent marking on or off at run time, under the global lock. On: a collection with the world stopped first
+	(see the top of the file). Off: a mark under way is dropped, the second mark bits go; the idle workers stay. Returns
+	whether it is on, which this process's build or collector settings can keep off (gc_cm_unavailable).
+*/
+static bool gc_cm_set_enabled( bool on ) {
+	if( on == gc_cm_enabled ) return gc_cm_enabled;
+	if( on && gc_cm_unavailable() ) return false;
+	gc_global_lock(true);
+	if( on ) {
+		gc_major();
+		gc_cm_turn_on();
+		gc_cm_start_workers();
+	} else {
+		gc_cm_abort_now();
+		gc_cm_wait_cleared();
+		GC_EACH_PAGE(ph) {
+			free(ph->cm_bmp);
+			ph->cm_bmp = NULL;
+		}
+		gc_cm_enabled = false;
+	}
+	gc_global_lock(false);
+	return gc_cm_enabled;
+}
+
+// Whether concurrent marking is on (HL_GC_CONCURRENT_MARK=1, hl_gc_set_concurrent_mark).
+HL_PRIM bool hl_gc_get_concurrent_mark() {
+	return gc_cm_enabled;
+}
+
+HL_PRIM bool hl_gc_set_concurrent_mark( bool enabled ) {
+	return gc_cm_set_enabled(enabled);
 }

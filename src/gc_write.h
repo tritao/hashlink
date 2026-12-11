@@ -7,7 +7,8 @@ HL_API int hl_gc_write_barrier_active;
 HL_API void hl_gc_write_barrier(void *address, size_t bytes);
 /* With concurrent marking (HL_GC_CONCURRENT_MARK=1, gc_concurrent.c), set while a mark runs: a store must shade the
  * pointers it overwrites before it writes, which the helpers below do and compiled code does with the value it loads
- * before its store (hl_gc_satb_shade). hl_gc_satb_enabled says whether the process marks concurrently at all. */
+ * before its store (hl_gc_satb_shade). hl_gc_satb_enabled says whether compiled code does: concurrent marking on
+ * from the start; code compiled without it shades the values it stores instead (gc_concurrent.c). */
 HL_API int hl_gc_satb_active;
 HL_API bool hl_gc_satb_enabled(void);
 HL_API void hl_gc_satb_shade(void *old);
