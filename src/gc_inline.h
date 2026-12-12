@@ -58,21 +58,27 @@ static HL_INLINE bool hl_inline_alloc_layout( const hl_jit_alloc_data *d ) {
    The ordinary allocator and all slow exits still initialize the entire object. */
 static HL_INLINE void *hl_inline_alloc_prefix( const hl_jit_alloc_data *d, hl_type *t, size_t block, size_t initialized ) {
 #ifdef HL_TLAB_STATIC_TLS
-	if( !d->type || block != (size_t)d->block || block < HL_WSIZE || initialized > block - HL_WSIZE ) return hl_alloc_obj(t);
+#define TLAB_UNLIKELY(x) __builtin_expect(!!(x),0)
+	// Save the validated type before clearing the payload, which can alias
+	// descriptor memory from the C compiler's perspective.
+	hl_type *type = d->type;
+	if( TLAB_UNLIKELY(!type || block != (size_t)d->block || block < HL_WSIZE || initialized > block - HL_WSIZE) )
+		return hl_alloc_obj(t);
 	const hl_jit_alloc_guard *g = d->guards;
-#define CHECK_GUARD(value,bits,T) if( *(volatile T*)g->address & (bits) ) return hl_jit_alloc_slow(t); g++;
+#define CHECK_GUARD(value,bits,T) if( TLAB_UNLIKELY(*(volatile T*)g->address & (bits)) ) return hl_jit_alloc_slow(t); g++;
 	HL_TLAB_COMPILED(CHECK_GUARD)
 #undef CHECK_GUARD
-	if( !d->runtime->allocation_ready ) return hl_jit_alloc_slow(t);
+	if( TLAB_UNLIKELY(!d->runtime->allocation_ready) ) return hl_jit_alloc_slow(t);
 	hl_thread_info *th = *(hl_thread_info**)((unsigned char*)__builtin_thread_pointer() + d->tls_offset);
-	if( !th || !th->gc_tlab ) return hl_jit_alloc_slow(t);
+	if( TLAB_UNLIKELY(!th || !th->gc_tlab) ) return hl_jit_alloc_slow(t);
 	gc_tlab_slot *slot = (gc_tlab_slot*)((unsigned char*)th->gc_tlab + d->slot_offset);
-	if( !gc_tlab_fixed_available(slot) ) return hl_jit_alloc_slow(t);
+	if( TLAB_UNLIKELY(!gc_tlab_fixed_available(slot)) ) return hl_jit_alloc_slow(t);
 	unsigned char *p = slot->cur;
 	slot->cur = p + block;
 	memset(p + HL_WSIZE + initialized,0,block - HL_WSIZE - initialized);
-	*(hl_type**)p = d->type;
+	*(hl_type**)p = type;
 	return p;
+#undef TLAB_UNLIKELY
 #else
 	(void)d; (void)block; (void)initialized;
 	return hl_alloc_obj(t);
