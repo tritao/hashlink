@@ -140,8 +140,15 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 	int eoff = (csize + 7) & ~7;
 	int total = eoff + maxentries * (int)sizeof(t_entry);
 #endif
-	hl_gc_store_ref(&m->values,_MNAME(alloc_values)(maxentries,home),&hlt_bytes);
-	hl_gc_store_ref(&m->cells,hl_gc_alloc_gen_owner(&hlt_bytes,total,MEM_KIND_NOPTR,home),&hlt_bytes);
+	// Same-capacity compaction only moves entries towards the front (n <= c).
+	bool reuse = maxentries == o->maxentries;
+	if( reuse ) {
+		// A concurrent marker may still need the old contents, including the tail we clear below.
+		hl_gc_before_write(_MVAL_ARR(m),maxentries * sizeof(t_value));
+	} else {
+		hl_gc_store_ref(&m->values,_MNAME(alloc_values)(maxentries,home),&hlt_bytes);
+		hl_gc_store_ref(&m->cells,hl_gc_alloc_gen_owner(&hlt_bytes,total,MEM_KIND_NOPTR,home),&hlt_bytes);
+	}
 	m->nexts = (signed char*)m->cells + ncells * ksize;
 #ifdef _MNO_ENTRIES
 	m->entries = NULL;
@@ -159,13 +166,16 @@ static void _MNAME(rebuild)( t_map *m, int maxentries ) {
 		unsigned int hash = _MREHASH(o,c);
 		int ckey = (int)(hash & (unsigned)(ncells - 1));
 #ifndef _MNO_ENTRIES
-		memcpy((char*)m->entries + n * sizeof(t_entry),(char*)o->entries + c * sizeof(t_entry),sizeof(t_entry));
+		memmove((char*)m->entries + n * sizeof(t_entry),(char*)o->entries + c * sizeof(t_entry),sizeof(t_entry));
 #endif
 		_MVAL_ARR(m)[n] = _MVAL_ARR(o)[c];
 		_MSETNEXT(m,n,_MINDEX(m,ckey));
 		_MSETINDEX(m,ckey,n);
 		n++;
 	}
+	// Clear vacated slots so the collector does not retain stale references.
+	if( reuse )
+		memset(_MVAL_ARR(m)+n,0,(maxentries-n)*sizeof(t_value));
 	hl_gc_record_write(_MVAL_ARR(m),maxentries * sizeof(t_value));
 	m->nused = n;
 	m->nentries = n;
