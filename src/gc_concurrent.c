@@ -1008,6 +1008,9 @@ static bool gc_cm_major( void ) {
 
 // What keeps concurrent marking off in this process, or NULL.
 static const char *gc_cm_unavailable( void ) {
+#	ifdef HL_GC_LIFETIME
+	return "lifetime profiling";
+#	endif
 #	ifndef HL_THREADS
 	return "a build without threads";
 #	endif

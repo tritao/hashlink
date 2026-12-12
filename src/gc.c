@@ -168,6 +168,9 @@ struct _gc_pheader {
 	unsigned char *evac_state;
 	int page_size;
 	int page_kind;
+#ifdef HL_GC_LIFETIME
+	struct lifetime_slot *lifetime;
+#endif
 	// The owner class whose lists hold the page (see allocator.c).
 	int owner_class;
 	// The page's blocks, as many as its mark bits: the page layer's and the collector's as much as the allocator's.
@@ -311,7 +314,7 @@ static HL_INLINE int gc_load_acquire( volatile int *flag ) {
 #define gc_free_pages		gc_free_pages_is_private_to_allocator_c
 #define gc_allocator_page_data	gc_allocator_page_data_is_private_to_allocator_c
 
-#if defined(HL_THREADS) && !defined(GC_DEBUG) && !defined(GC_MEMCHK)
+#if defined(HL_THREADS) && !defined(GC_DEBUG) && !defined(GC_MEMCHK) && !defined(HL_GC_LIFETIME)
 #	define GC_TLAB
 // Allocation buffers. Each thread reserves a run of consecutive free blocks of one size class and then hands them
 // out without taking the global lock or touching shared counters. A slot is only written by its own thread while it
@@ -1107,6 +1110,9 @@ static void gc_free_page( gc_pheader *ph ) {
 	gc_page_detach(ph);
 	gc_free_page_memory(ph->base,ph->page_size);
 	gc_measure_free_page(ph);
+#ifdef HL_GC_LIFETIME
+	free(ph->lifetime);
+#endif
 	ph->next_page = gc_free_pheaders;
 	gc_free_pheaders = ph;
 }
@@ -1289,6 +1295,10 @@ static void gc_census_write_frame( FILE *f, void *addr ) {
 	}
 	gc_census_write_string(f,name);
 }
+
+#ifdef HL_GC_LIFETIME
+#include "gc_lifetime.c"
+#endif
 
 /** Writes the census as JSON: exact per-type counts and sampled stacks (symbols resolved). Counting continues afterwards. */
 HL_PRIM void hl_gc_census_dump( const char *filename ) {
@@ -1737,6 +1747,9 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 		gc_stats.total_allocated += allocated;
 		gc_class_allocations[oc]++;
 		gc_class_allocated[oc] += allocated;
+#ifdef HL_GC_LIFETIME
+		lifetime_record(ptr);
+#endif
 		if( gc_census_on ) {
 			gc_census_count(t,allocated);
 			if( gc_census_every > 0 ) {
@@ -2458,6 +2471,9 @@ static void gc_mark() {
 	gc_measure_stamps[4] = gc_measure_now();
 	gc_free_verify_after_full_mark();
 	gc_measure_after_mark();
+#ifdef HL_GC_LIFETIME
+	lifetime_after_mark();
+#endif
 	gc_cards_after_mark();
 	gc_young_after_full_mark();
 	gc_allocator_after_mark();
@@ -2610,6 +2626,9 @@ static void gc_free_now( void *block ) {
 			memset(block,0,bytes);
 		if( ph->bmp ) ph->bmp[bid>>3] |= 1<<(bid&7);
 	} else {
+#ifdef HL_GC_LIFETIME
+		if( ph->lifetime ) ph->lifetime[bid].site = NULL;
+#endif
 		bytes = gc_allocator_free_block(ph,bid);
 		if( bytes < 0 ) {
 			gc_global_lock(false);
@@ -3200,6 +3219,11 @@ static void hl_gc_init() {
 #	endif
 	// before anything is allocated: with concurrent marking every run is marked as it is handed out
 	gc_cm_init();
+#ifdef HL_GC_LIFETIME
+	if( gc_cm_enabled || gc_young_enabled || gc_move_stress || gc_evac_mode || gc_free_verify )
+		hl_fatal("Lifetime profiling requires the default nonmoving collector");
+	lifetime_init();
+#endif
 	gc_stats.mark_bytes = 4; // prevent reading out of bmp
 	memset(&gc_threads,0,sizeof(gc_threads));
 #	ifdef HL_THREADS
