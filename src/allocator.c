@@ -1526,17 +1526,30 @@ static int64 gc_allocator_marked_bytes( gc_pheader *ph, const unsigned char *bmp
 	gc_allocator_page_data *p = &ph->alloc;
 	int bytes = (ph->block_count + 7) >> 3;
 	int64 units = 0;
-	// a word of 32 blocks at a time; the bits past block_count are never set
-	for(int i=0;i<bytes;i+=4) {
-		unsigned int bits = 0;
-		memcpy(&bits,bmp + i,bytes - i < 4 ? bytes - i : 4);
-		if( !bits ) continue;
-		if( !p->sizes && !p->starts ) {
+	// Fixed-size pages need only a population count. Keep the loop free of
+	// variable-size loads and layout checks so it can be vectorized.
+	if( !p->sizes && !p->starts ) {
+		int i = 0;
+		for(;i+4<=bytes;i+=4) {
+			unsigned int bits;
+			memcpy(&bits,bmp+i,4);
 			bits = bits - ((bits >> 1) & 0x55555555);
 			bits = (bits & 0x33333333) + ((bits >> 2) & 0x33333333);
 			units += (((bits + (bits >> 4)) & 0x0F0F0F0F) * 0x01010101) >> 24;
-			continue;
 		}
+		for(;i<bytes;i++) {
+			unsigned int bits = bmp[i];
+			while( bits ) {
+				units++;
+				bits &= bits - 1;
+			}
+		}
+		return units * p->block_size;
+	}
+	// A variable-size block has a mark only on its first unit.
+	for(int i=0;i<bytes;i+=4) {
+		unsigned int bits = 0;
+		memcpy(&bits,bmp + i,bytes - i < 4 ? bytes - i : 4);
 		while( bits ) {
 			units += gc_allocator_units(ph,(i << 3) + TRAILING_ZEROES(bits));
 			bits &= bits - 1;

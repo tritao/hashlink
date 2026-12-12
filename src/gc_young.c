@@ -204,6 +204,15 @@ static void gc_young_push_cards( void ) {
 		// Replay each dirty card once, including cards of parents promoted now.
 		unsigned char *previous = gc_young_delay ? gc_young_survivors(ph) + ((ph->block_count + 7) >> 3) : NULL;
 		int count = gc_young_card_count(ph), pushed = -1;
+		// With no sticky marks there is no old source to push. First survivors
+		// can still promote during this mark, so save their writes for replay.
+		// A page straddling the card table boundary takes the ordinary path.
+		unsigned char *first = gc_young_card(ph,0);
+		if( previous && (size_t)count <= HL_GC_CARD_MASK + 1 - (size_t)(first - hl_gc_card_table)
+			&& is_zero(ph->bmp,(ph->block_count + 7) >> 3) ) {
+			memcpy(previous,first,count);
+			continue;
+		}
 		for(int card=0;card<count;card++) {
 			unsigned char *entry = gc_young_card(ph,card);
 			unsigned char dirty = *entry;
