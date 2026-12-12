@@ -12,7 +12,8 @@
  *
  * Young collections come where the default collector would collect (HL_GC_MIN_TRIGGER, the mark threshold, or live x
  * the ratio hl_gc_set_live_ratio sets), and cost what is young; HL_GC_YOUNG_TRIGGER=<bytes> sets the allocation between
- * two instead. A full collection runs instead once
+ * two instead. With no fixed trigger, HL_GC_YOUNG_TARGET_PCT=1..99 requests experimental feedback
+ * pacing based on the share of time spent in automatic young pauses. A full collection runs once
  * the bytes that young collections kept since the last full one pass max(HL_GC_MIN_TRIGGER, live x ratio), the ratio
  * being the one hl_gc_set_live_ratio sets, or 0.5.
  * HL_GC_YOUNG_VERIFY=1 checks each young collection against a full mark from scratch: a block the full mark reaches
@@ -27,6 +28,8 @@
 
 unsigned char *hl_gc_card_table = NULL;
 
+static int gc_young_target_pct;
+static double gc_young_resumed;
 static int gc_young_verify;
 static FILE *gc_young_log;
 static int64 gc_young_old_growth;
@@ -66,6 +69,12 @@ static void gc_young_init( void ) {
 		hl_fatal("HL_GC_YOUNG uses the write barrier, which HL_GC_CARDS and HL_GC_MEASURE=2 also own");
 	const char *trigger = getenv("HL_GC_YOUNG_TRIGGER");
 	if( trigger && atoll(trigger) > 0 ) gc_young_trigger = atoll(trigger);
+	const char *target = getenv("HL_GC_YOUNG_TARGET_PCT");
+	if( target && !gc_young_trigger ) {
+		char *end;
+		long pct = strtol(target,&end,10);
+		if( *end == 0 && pct > 0 && pct < 100 ) gc_young_target_pct = (int)pct;
+	}
 	const char *verify = getenv("HL_GC_YOUNG_VERIFY");
 	gc_young_verify = verify ? atoi(verify) : 0;
 	gc_young_log = gc_cards_open(getenv("HL_GC_YOUNG_LOG"));
@@ -419,8 +428,12 @@ static void gc_young_log_line( bool full, double pause ) {
 	fflush(gc_young_log);
 }
 
-static void gc_young_collect( void ) {
+// Aim for pause / (pause + mutator time) = target. Use the measured allocation rate
+// to convert that time into bytes. Leave room for at least as much garbage as survived,
+// and shrink by at most half per sample. The normal trigger remains an upper bound.
+static void gc_young_collect( bool automatic ) {
 	double started = hl_sys_time();
+	int64 allocated = gc_stats.total_allocated - gc_stats.last_mark;
 	gc_stats.last_mark = gc_stats.total_allocated;
 	gc_stats.last_mark_allocs = gc_stats.allocation_count;
 	MZERO(gc_class_allocated,sizeof(gc_class_allocated));
@@ -459,7 +472,20 @@ static void gc_young_collect( void ) {
 	gc_young_stages[3] = rooted - carded;
 	gc_young_stages[4] = drained - rooted;
 	gc_young_stages[5] = swept - checked;
-	gc_young_log_line(false,ended - started - (checked - drained));
+	double pause = ended - started - (checked - drained);
+	if( automatic && gc_young_target_pct && gc_young_resumed > 0 && started > gc_young_resumed && allocated > 0 ) {
+		double rate = allocated / (started - gc_young_resumed);
+		double target = rate * pause * (100 - gc_young_target_pct) / gc_young_target_pct;
+		if( target < 2.0 * gc_young_marked ) target = 2.0 * gc_young_marked;
+		if( target < allocated / 2 ) target = allocated / 2;
+		if( target < GC_PAGE_SIZE ) target = GC_PAGE_SIZE;
+		gc_young_budget = target >= (double)INT64_MAX ? 0 : (int64)target;
+		if( gc_young_log )
+			fprintf(gc_young_log,"GC-YOUNG-PACING,allocated=%lld,survived=%lld,mutator_ms=%.4f,limit=%.0f\n",
+				(long long)allocated,(long long)gc_young_marked,1000 * (started - gc_young_resumed),hl_gc_trigger_bytes());
+	}
+	gc_young_resumed = ended;
+	gc_young_log_line(false,pause);
 }
 
 /* The native library that turned young collections off for the rest of the process: one that does not declare, with
@@ -472,6 +498,7 @@ HL_API void hl_gc_native_library( const char *name, bool barrier_stores ) {
 	gc_global_lock(true);
 	if( !gc_young_off_by ) {
 		gc_young_off_by = strdup(name);
+		gc_young_budget = 0;
 		gc_young_trigger = 0; // collect at the default collector's points, as it would
 		fprintf(stderr,"HL: young collections are off: the native library %s does not declare that its stores go through the write barrier (HL_GC_BARRIER_STORES)\n",name);
 	}

@@ -244,7 +244,9 @@ static bool gc_is_active_now( void );
 static bool gc_young_collecting;
 // allocation between two young collections when HL_GC_YOUNG_TRIGGER sets it; 0: at the collector's own trigger
 static int64 gc_young_trigger = 0;
-static void gc_young_collect( void );
+// An optional, measured young allocation limit. Zero leaves the normal triggers alone.
+static int64 gc_young_budget;
+static void gc_young_collect( bool automatic );
 static bool gc_young_full_due( void );
 static void gc_young_add_finalizer( void *block );
 static void gc_young_call_finalizers( void );
@@ -2252,7 +2254,9 @@ HL_API double hl_gc_trigger_bytes( void ) {
 	double trigger = gc_stats.pages_total_memory * gc_mark_threshold;
 	if( gc_live_ratio > 0 )
 		trigger = (double)gc_live_bytes * gc_live_ratio;
-	return trigger < gc_min_trigger_bytes ? (double)gc_min_trigger_bytes : trigger;
+	if( trigger < gc_min_trigger_bytes ) trigger = (double)gc_min_trigger_bytes;
+	if( gc_young_budget && gc_young_budget < trigger ) return (double)gc_young_budget;
+	return trigger;
 }
 
 // Marks what the roots, the pinned lists and the threads' stacks and registers reach, and everything reachable from
@@ -2514,6 +2518,8 @@ static void gc_major() {
 	gc_measure_report();
 	if( gc_young_enabled ) {
 		gc_young_full_count++;
+		gc_young_budget = 0;
+		gc_young_resumed = hl_sys_time();
 		gc_young_log_line(true,mark_ms / 1000.0);
 	}
 }
@@ -2524,7 +2530,7 @@ static void gc_major() {
 HL_API void hl_gc_collect() {
 	gc_global_lock(true);
 	if( gc_young_enabled && !gc_young_full_due() )
-		gc_young_collect();
+		gc_young_collect(false);
 	else if( gc_cm_enabled ) {
 		// with concurrent marking, the next step of its cycle: start a mark, or finish one the workers are done with
 		if( !gc_cm_marking ) gc_cm_start();
@@ -3026,13 +3032,14 @@ static void gc_check_mark() {
 	}
 	if( gc_young_enabled ) {
 		// at the points the default collector would collect, each collection costing what is young
+		if( gc_young_budget && gc_young_budget < bytes_limit ) bytes_limit = gc_young_budget;
 		bool due = gc_young_trigger ? m > gc_young_trigger : m > bytes_limit || b > blocks_limit;
 		if( gc_is_active && (due || gc_stress_due() || (gc_flags & GC_FORCE_MAJOR)) ) {
 			gc_allocation_triggered = due && !gc_young_off_by && !(gc_flags & (GC_FORCE_MAJOR|GC_STRESS));
 			if( (gc_flags & GC_FORCE_MAJOR) || gc_young_full_due() )
 				gc_major();
 			else
-				gc_young_collect();
+				gc_young_collect(gc_allocation_triggered);
 			gc_allocation_triggered = false;
 		}
 		return;
