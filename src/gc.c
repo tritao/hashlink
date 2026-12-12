@@ -3173,6 +3173,17 @@ static void hl_gc_init() {
 	gc_threads.exclusive_lock = hl_mutex_alloc(false);
 #	ifdef HL_THREADS
 	char *nthreads = getenv("HL_GC_THREADS");
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && defined(CPU_COUNT) && !defined(HL_ANDROID)
+	// Mark workers inherit this thread's affinity. On one CPU they can only time-slice the same work.
+	// Keep explicit worker and bitmap settings independent, and retain the defaults if affinity is unknown.
+	if( !nthreads ) {
+		cpu_set_t cpus;
+		if( sched_getaffinity(0,sizeof(cpus),&cpus) == 0 && CPU_COUNT(&cpus) == 1 ) {
+			gc_mark_threads = 1;
+			if( !mark_serial ) gc_mark_serial = true;
+		}
+	}
+#endif
 	if( nthreads ) {
 		gc_mark_threads = atoi(nthreads);
 		if( gc_mark_threads < 1 ) gc_mark_threads = 1;
