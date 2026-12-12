@@ -2073,6 +2073,14 @@ static int gc_flush_mark( gc_mstack *stack ) {
 	 * The mark stack supplies roots and overflow when the queue has room. */
 	struct { void *block; gc_pheader *page; } ahead[GC_MARK_AHEAD];
 	int ahead_first = 0, ahead_count = 0;
+#	ifdef GC_PRECISE
+	// A worker drains this queue while the world is stopped. Consecutive instances
+	// of the same class share a layout. Cache only sizes from runtime metadata:
+	// the allocator fallback can depend on the individual block.
+	hl_type *last_type = NULL;
+	unsigned int *last_bits = NULL;
+	int last_size = 0;
+#	endif
 	while( true ) {
 		// the stack's bottom entry is NULL
 		while( ahead_count < GC_MARK_AHEAD && __current_stack[-1] ) {
@@ -2113,15 +2121,27 @@ static int gc_flush_mark( gc_mstack *stack ) {
 #			endif
 			if( !t )
 				continue; // skip not allocated block
-			if( t->mark_bits && t->kind != HFUN ) {
+			if( t == last_type || (t->mark_bits && (t->kind == HOBJ || t->kind == HSTRUCT)) ) {
+				if( t == last_type ) {
+					mark_bits = last_bits;
+					size = last_size;
+				} else {
+					mark_bits = t->mark_bits;
+					if( t->obj->rt ) {
+						size = t->obj->rt->size;
+						last_type = t;
+						last_bits = mark_bits;
+						last_size = size;
+					} else
+						size = gc_allocator_fast_block_size(page, block);
+				}
+				if( hl_gc_card_table ) gc_young_note_old(block,size);
+				nwords = (size + HL_WSIZE - 1) / HL_WSIZE;
+				block++;
+				pos++;
+			} else if( t->mark_bits && t->kind != HFUN ) {
 				mark_bits = t->mark_bits;
-				if( t->kind == HOBJ || t->kind == HSTRUCT ) {
-					size = t->obj->rt ? t->obj->rt->size : gc_allocator_fast_block_size(page, block);
-					if( hl_gc_card_table ) gc_young_note_old(block,size);
-					nwords = (size + HL_WSIZE - 1) / HL_WSIZE;
-					block++;
-					pos++;
-				} else if( t->kind == HENUM ) {
+				if( t->kind == HENUM ) {
 					int idx = ((venum*)block)->index;
 					size = t->tenum->constructs[idx].size;
 					if( hl_gc_card_table ) gc_young_note_old(block,size);
