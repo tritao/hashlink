@@ -1312,29 +1312,32 @@ vdynamic *hl_module_build_constant( hl_module *m, hl_code *code, hl_constant *c 
 		// Fields the constant does not list (a String's cached hash) start at zero, as in an allocated object.
 		memset(v,0,rt->size);
 		v->t = t;
-		for(int i=0;i<c->nfields;i++) {
-			int idx = c->fields[i];
-			hl_type *ft = t->obj->fields[i].t;
-			void *addr = (char*)v + rt->fields_indexes[i];
-			switch (ft->kind) {
-			case HI32:
-				*(int*)addr = code->ints[idx];
-				break;
-			case HBOOL:
-				*(bool*)addr = idx != 0;
-				break;
-			case HF64:
-				*(double*)addr = code->floats[idx];
-				break;
-			case HBYTES:
-				*(const void**)addr = hl_get_ustring(code, idx);
-				break;
-			case HTYPE:
-				*(hl_type**)addr = code->types + idx;
-				break;
-			default:
-				*(void**)addr = *(void**)(m->globals_data + m->globals_indexes[idx]);
-				break;
+		{
+			bool utf8_string = hl_is_string_type(t) && t->obj->nfields == 4;
+			for(int i=0;i<c->nfields;i++) {
+				int idx = c->fields[i];
+				hl_type *ft = t->obj->fields[i].t;
+				void *addr = (char*)v + rt->fields_indexes[i];
+				switch (ft->kind) {
+				case HI32:
+					*(int*)addr = code->ints[idx];
+					break;
+				case HBOOL:
+					*(bool*)addr = idx != 0;
+					break;
+				case HF64:
+					*(double*)addr = code->floats[idx];
+					break;
+				case HBYTES:
+					*(const void**)addr = (utf8_string && i == 0) ? (const void*)code->strings[idx] : (const void*)hl_get_ustring(code, idx);
+					break;
+				case HTYPE:
+					*(hl_type**)addr = code->types + idx;
+					break;
+				default:
+					*(void**)addr = *(void**)(m->globals_data + m->globals_indexes[idx]);
+					break;
+				}
 			}
 		}
 		break;

@@ -34,11 +34,8 @@ static inline unsigned int hl_mix32( unsigned int x ) {
 	return x;
 }
 
-static inline bool hl_ustr_eq( const uchar *a, const uchar *b, int len ) {
-	if( a == b || len == 0 ) return true;
-	size_t n = (size_t)len * sizeof(uchar);
-	const unsigned char *pa = (const unsigned char*)a;
-	const unsigned char *pb = (const unsigned char*)b;
+static inline bool hl_bytes_eq( const unsigned char *pa, const unsigned char *pb, size_t n ) {
+	if( pa == pb || n == 0 ) return true;
 	if( n <= 8 ) {
 		if( n >= 4 ) {
 			uint32_t a0, b0, a1, b1;
@@ -46,7 +43,13 @@ static inline bool hl_ustr_eq( const uchar *a, const uchar *b, int len ) {
 			memcpy(&a1, pa + n - 4, 4); memcpy(&b1, pb + n - 4, 4);
 			return ((a0 ^ b0) | (a1 ^ b1)) == 0;
 		}
-		return a[0] == b[0];
+		if( n >= 2 ) {
+			uint16_t a0, b0, a1, b1;
+			memcpy(&a0, pa, 2); memcpy(&b0, pb, 2);
+			memcpy(&a1, pa + n - 2, 2); memcpy(&b1, pb + n - 2, 2);
+			return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+		}
+		return pa[0] == pb[0];
 	}
 	if( n <= 16 ) {
 		uint64_t a0, b0, a1, b1;
@@ -68,6 +71,10 @@ static inline bool hl_ustr_eq( const uchar *a, const uchar *b, int len ) {
 	memcpy(&a1, pa + n - 8, 8); memcpy(&b1, pb + n - 8, 8);
 	if( ((a0 ^ b0) | (a1 ^ b1)) != 0 ) return false;
 	return memcmp(pa + 8, pb + 8, n - 16) == 0;
+}
+
+static inline bool hl_ustr_eq( const uchar *a, const uchar *b, int len ) {
+	return hl_bytes_eq((const unsigned char*)a, (const unsigned char*)b, (size_t)len * sizeof(uchar));
 }
 
 #define _MVAL_TYPE vdynamic*
@@ -268,6 +275,12 @@ static inline HB_NO_ASAN size_t hb_ulen( const uchar *s ) {
 #endif
 }
 
+static unsigned hl_hbhash_bytes( const void *key, int len ) {
+	if( len < 0 ) return 0u;
+	uint64_t h = rapidhash(key,(size_t)len);
+	return (unsigned)(h ^ (h >> 32));
+}
+
 static unsigned hl_hbhash_n( const uchar *key, int len ) {
 	if( len < 0 ) return 0u;
 	uint64_t h = rapidhash(key,(size_t)len * sizeof(uchar));
@@ -295,21 +308,28 @@ static unsigned hl_hbhash_n( const uchar *key, int len ) {
 */
 static inline unsigned hl_hshash( vstring *s ) {
 	if( s == NULL ) return 0u;
-	if( s->t == hl_string_type && hl_string_type->obj->nfields == 3 ) {
+	if( s->t == hl_string_type && hl_string_type->obj->nfields >= 3 ) {
 		unsigned h = (unsigned)s->hash;
 		if( h == 0u ) {
-			h = hl_hbhash_n(s->bytes,s->length);
+			h = hl_string_type->obj->nfields == 4
+				? hl_hbhash_bytes(s->bytes,s->byte_length)
+				: hl_hbhash_n(s->bytes,s->length);
 			if( h == 0u ) h = 1u;
 			s->hash = (int)h;
 		}
 		return h;
 	}
+	if( s->t != NULL && s->t->kind == HOBJ && s->t->obj->nfields == 4 )
+		return hl_hbhash_bytes(s->bytes,s->byte_length);
 	return hl_hbhash_n(s->bytes,s->length);
 }
 
-// Another String with the same code units; a null key only matches itself.
+// Another String with the same text; a null key only matches itself.
 static inline bool hl_hs_same_text( vstring *a, vstring *b ) {
-	return a != NULL && b != NULL && a->length == b->length && hl_ustr_eq(a->bytes,b->bytes,a->length);
+	if( a == NULL || b == NULL ) return false;
+	if( hl_string_is_utf8() )
+		return a->byte_length == b->byte_length && hl_bytes_eq((const unsigned char*)a->bytes,(const unsigned char*)b->bytes,(size_t)a->byte_length);
+	return a->length == b->length && hl_ustr_eq(a->bytes,b->bytes,a->length);
 }
 
 typedef struct {

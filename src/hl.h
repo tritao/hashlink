@@ -1145,15 +1145,20 @@ typedef struct {
 	// The hash string maps use, 0 until one computes it. Only a String type that declares it, as a third field without a
 	// name, has it (hl_string_hashes); stock String types end at `length`.
 	int hash;
+	// UTF-8 byte count (fourth unnamed field). Present only when hl_string_is_utf8() is true.
+	int byte_length;
 } vstring;
 
 /* The first loaded module's `String` object type; strings from any module share its layout. */
 HL_API hl_type *hl_string_type;
 HL_API bool hl_is_string_type( hl_type *t );
 HL_API bool hl_string_hashes( void );
+HL_API bool hl_string_is_utf8( void );
 HL_API void hl_register_string_type( hl_type *t );
 /* Wraps UTF-16 data (not copied) in a String object; NULL when no String type is registered. */
 HL_API vstring *hl_alloc_string( uchar *bytes, int length );
+/* Wraps UTF-8 data (not copied) in a 4-field String object; NULL when no UTF-8 String type is registered. */
+HL_API vstring *hl_alloc_string_utf8( vbyte *bytes, int byte_length, int utf16_length );
 
 #if defined(HL_GCC) && !defined(HL_CONSOLE)
 #	ifdef HL_CLANG

@@ -498,6 +498,12 @@ HL_PRIM int hl_dyn_compare( vdynamic *a, vdynamic *b ) {
 	case TK2(HOBJ,HOBJ):
 		if( hl_is_string_type(a->t) && hl_is_string_type(b->t) ) {
 			vstring *x = (vstring*)a, *y = (vstring*)b;
+			if( a->t->obj->nfields == 4 && b->t->obj->nfields == 4 ) {
+				int length = x->byte_length < y->byte_length ? x->byte_length : y->byte_length;
+				int cmp = length > 0 ? memcmp(x->bytes, y->bytes, (size_t)length) : 0;
+				if( cmp != 0 ) return cmp < 0 ? -1 : 1;
+				return x->byte_length == y->byte_length ? 0 : (x->byte_length < y->byte_length ? -1 : 1);
+			}
 			int length = x->length < y->length ? x->length : y->length;
 			for(int i=0;i<length;i++)
 				if( x->bytes[i] != y->bytes[i] ) return x->bytes[i] < y->bytes[i] ? -1 : 1;

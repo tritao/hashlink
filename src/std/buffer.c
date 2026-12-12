@@ -150,10 +150,26 @@ typedef struct vlist {
 
 static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack );
 
-static const uchar *hl_obj_to_ustring( hl_runtime_obj *rt, vdynamic *obj ) {
+static void hl_buffer_vstring( hl_buffer *b, vstring *s ) {
+	if( s == NULL || s->bytes == NULL ) return;
+	if( s->t != NULL && s->t->kind == HOBJ && s->t->obj->nfields == 4 ) {
+		hl_buffer_cstr(b, (const char*)s->bytes);
+		return;
+	}
+	hl_buffer_str_sub(b, s->bytes, s->length);
+}
+
+static void hl_buffer_obj_to_string( hl_buffer *b, hl_runtime_obj *rt, vdynamic *obj ) {
 	const uchar *s = rt->toStringFun(obj);
-	if( rt->toStringObject && s != NULL ) s = ((vstring*)s)->bytes;
-	return s;
+	if( rt->toStringObject ) {
+		vstring *vs = (vstring*)s;
+		if( vs == NULL || vs->bytes == NULL )
+			hl_buffer_str_sub(b, USTR("null"), 4);
+		else
+			hl_buffer_vstring(b, vs);
+		return;
+	}
+	hl_buffer_str(b, s);
 }
 
 static void hl_buffer_addr( hl_buffer *b, void *data, hl_type *t, vlist *stack ) {
@@ -202,7 +218,7 @@ static void hl_buffer_addr( hl_buffer *b, void *data, hl_type *t, vlist *stack )
 				hl_buffer_char(b,'@');
 				hl_buffer_str(b,o->name);
 			} else
-				hl_buffer_str(b,hl_obj_to_ustring(o->rt,*(vdynamic**)data));
+				hl_buffer_obj_to_string(b,o->rt,*(vdynamic**)data);
 		}
 		break;
 	default:
@@ -252,8 +268,7 @@ static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack ) {
 	case HOBJ:
 	case HSTRUCT:
 		if( hl_is_string_type(v->t) ) {
-			vstring *s = (vstring*)v;
-			if( s->bytes ) hl_buffer_str_sub(b,s->bytes,s->length);
+			hl_buffer_vstring(b,(vstring*)v);
 			break;
 		}
 		{
@@ -262,7 +277,7 @@ static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack ) {
 				if( v->t->kind == HSTRUCT ) hl_buffer_char(b,'@');
 				hl_buffer_str(b,o->name);
 			} else
-				hl_buffer_str(b,hl_obj_to_ustring(o->rt,v->t->kind == HSTRUCT ? (vdynamic*)v->v.ptr : v));
+				hl_buffer_obj_to_string(b,o->rt,v->t->kind == HSTRUCT ? (vdynamic*)v->v.ptr : v);
 		}
 		break;
 	case HARRAY:

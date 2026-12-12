@@ -39,7 +39,6 @@
 #define OJitSpanGetI8 0x7E13
 #define OJitSpanGetU16 0x7E14
 #define OJitSpanGetI16 0x7E15
-#define OJitStringCharCodeAt 0x7E16
 #define OJitStringLength 0x7E17
 #define OJitSqrt	0x7E00
 #define OJitAbs	0x7E01
