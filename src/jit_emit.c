@@ -93,6 +93,7 @@ struct _emit_block {
 	int end_pos;
 	int wait_nexts;
 	bool sealed;
+	bool has_inline_alloc;
 	blocks nexts;
 	blocks preds;
 	// The value of each register at the block's end so far, by register id (UNUSED when unknown): read and written on every
@@ -1167,11 +1168,44 @@ static void remap_phi_reg( emit_ctx *ctx, ereg *r ) {
 	*r = -p->final_id; // new phis
 }
 
+// ALLOC_OBJECT.size_offs records whole words written before the new object can
+// be observed. Stay in one block and follow only constants, non-trapping integer
+// arithmetic and stores into this exact SSA value. In particular a pre-write
+// barrier reads the old field (LOAD_ADDR), which ends the proof.
+static void find_initial_stores( emit_ctx *ctx, int start, int end ) {
+	int alloc = -1;
+	for(int i=start;i<end;i++) {
+		einstr *e = ctx->instrs + i;
+		if( e->op == ALLOC_OBJECT ) {
+			alloc = i;
+			continue;
+		}
+		if( alloc < 0 ) continue;
+		if( e->op == LOAD_CONST || (e->op == CONV && e->size_offs == M_I32 && e->mode == M_F64) ) continue;
+		if( e->op == BINOP && e->mode == M_I32 ) {
+			switch( e->size_offs ) {
+			case OAdd: case OSub: case OMul: case OAnd: case OOr: case OXor:
+				continue;
+			}
+		}
+		if( e->op == STORE && e->a > 0 && REG_KIND(e->a) == R_VALUE && int_arr_get(ctx->values,e->a) == alloc ) {
+			int offset = e->size_offs;
+			hl_jit_alloc_data *data = (hl_jit_alloc_data*)(int_val)ctx->instrs[alloc].value;
+			if( offset >= HL_WSIZE && offset < data->block && offset % HL_WSIZE == 0
+				&& hl_emit_mode_sizes[e->mode] == HL_WSIZE )
+				ctx->instrs[alloc].size_offs |= 1 << (offset / HL_WSIZE);
+			continue;
+		}
+		alloc = -1;
+	}
+}
+
 static void emit_write_block( emit_ctx *ctx, emit_block *b ) {
 	jit_ctx *jit = ctx->jit;
 	eblock *bl = jit->blocks + b->id;
 	bl->start_pos = b->id == 0 ? 0 : b->start_pos;
 	bl->end_pos = b->end_pos;
+	if( b->has_inline_alloc ) find_initial_stores(ctx,bl->start_pos,bl->end_pos);
 	bl->pred_count = blocks_count(b->preds);
 	bl->next_count = blocks_count(b->nexts);
 	bl->preds = (int*)hl_malloc(&jit->falloc,sizeof(int)*bl->pred_count);
@@ -2124,6 +2158,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			if(hl_jit_alloc_prepare(dst->t,&data)) {
 				hl_jit_alloc_data *saved = (hl_jit_alloc_data*)hl_malloc(&ctx->jit->galloc,sizeof(data));
 				*saved = data;
+				ctx->current_block->has_inline_alloc = true;
 				einstr *e = emit_instr(ctx,ALLOC_OBJECT);
 				e->mode = M_PTR; e->value = (uint64)(int_val)saved;
 				STORE(dst,new_value(ctx));

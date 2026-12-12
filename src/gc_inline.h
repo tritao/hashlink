@@ -48,9 +48,11 @@ static HL_INLINE bool hl_inline_alloc_layout( const hl_jit_alloc_data *d ) {
 	return i == d->nguards;
 }
 
-static HL_INLINE void *hl_inline_alloc_obj( const hl_jit_alloc_data *d, hl_type *t, size_t block ) {
+/* initialized is the contiguous payload prefix overwritten before any observation.
+   The ordinary allocator and all slow exits still initialize the entire object. */
+static HL_INLINE void *hl_inline_alloc_prefix( const hl_jit_alloc_data *d, hl_type *t, size_t block, size_t initialized ) {
 #ifdef HL_TLAB_STATIC_TLS
-	if( !d->type || block != (size_t)d->block || block < HL_WSIZE ) return hl_alloc_obj(t);
+	if( !d->type || block != (size_t)d->block || block < HL_WSIZE || initialized > block - HL_WSIZE ) return hl_alloc_obj(t);
 	const hl_jit_alloc_guard *g = d->guards;
 #define CHECK_GUARD(value,bits,T) if( *(volatile T*)g->address & (bits) ) return hl_jit_alloc_slow(t); g++;
 	HL_TLAB_COMPILED(CHECK_GUARD)
@@ -62,12 +64,16 @@ static HL_INLINE void *hl_inline_alloc_obj( const hl_jit_alloc_data *d, hl_type 
 	unsigned char *p = slot->cur;
 	if( !p || (uintptr_t)p + block > (uintptr_t)slot->end ) return hl_jit_alloc_slow(t);
 	slot->cur = p + block;
-	memset(p + HL_WSIZE,0,block - HL_WSIZE);
+	memset(p + HL_WSIZE + initialized,0,block - HL_WSIZE - initialized);
 	*(hl_type**)p = d->type;
 	return p;
 #else
-	(void)d; (void)block;
+	(void)d; (void)block; (void)initialized;
 	return hl_alloc_obj(t);
 #endif
+}
+
+static HL_INLINE void *hl_inline_alloc_obj( const hl_jit_alloc_data *d, hl_type *t, size_t block ) {
+	return hl_inline_alloc_prefix(d,t,block,0);
 }
 #endif

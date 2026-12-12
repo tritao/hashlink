@@ -1273,7 +1273,7 @@ static int alloc_branch_cond( code_ctx *ctx, ArmCondition cond ) {
 	return pos;
 }
 
-static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data ) {
+static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, int initialized ) {
 	regs_config *cfg = &ctx->jit->cfg;
 	Arm64Reg dst = REG_KIND(out) == R_REG ? gpr_id(out) : ARM_TMP3;
 	int slow[16], nslow = 0;
@@ -1348,7 +1348,8 @@ static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data )
 	}
 	// Preserve all default values, including primitive fields and scan padding.
 	for( int offset = HL_WSIZE; offset < data->block; offset += HL_WSIZE )
-		emit_ld_st(ctx, false, M_PTR, XZR, dst, offset);
+		if( !(initialized & (1 << (offset / HL_WSIZE))) )
+			emit_ld_st(ctx, false, M_PTR, XZR, dst, offset);
 	load_immediate(ctx, (int64_t)(uintptr_t)data->type, ARM_TMP1, true);
 	emit_ld_st(ctx, false, M_PTR, ARM_TMP1, dst, 0);
 	int done = byte_count(ctx->code);
@@ -1789,7 +1790,7 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 			break;
 		case ALLOC_OBJECT:
 		case ALLOC_BOXED:
-			emit_small_alloc(ctx, out, (hl_jit_alloc_data*)(int_val)e->value);
+			emit_small_alloc(ctx, out, (hl_jit_alloc_data*)(int_val)e->value, e->size_offs);
 			break;
 		case XCHG:
 			emit_xchg(ctx, e);

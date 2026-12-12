@@ -1505,7 +1505,7 @@ static void alloc_patch(code_ctx *ctx, int pos) {
 	int delta = byte_count(ctx->code) - (pos + 4);
 	memcpy(byte_addr(ctx->code,pos),&delta,4);
 }
-static void emit_small_alloc(code_ctx *ctx, ereg out, hl_jit_alloc_data *data) {
+static void emit_small_alloc(code_ctx *ctx, ereg out, hl_jit_alloc_data *data, int initialized ) {
 	ereg dst = IS_REG(out) ? out : R(RAX);
 	bool save_rax = !IS_REG(out);
 	int refs[16], nrefs = 0;
@@ -1613,7 +1613,8 @@ static void emit_small_alloc(code_ctx *ctx, ereg out, hl_jit_alloc_data *data) {
 	}
 	// Preserve all default values, including primitive fields and scan padding.
 	for(int offset=HL_WSIZE;offset<data->block;offset+=HL_WSIZE)
-		emit_mov(ctx,MK_ADDR(REG_REG(dst),offset),MK_CONST(0),M_PTR);
+		if( !(initialized & (1 << (offset / HL_WSIZE))) )
+			emit_mov(ctx,MK_ADDR(REG_REG(dst),offset),MK_CONST(0),M_PTR);
 	emit_ext(ctx,_MOV,RTMP,VAL_CONST,M_PTR,(int_val)data->type);
 	emit_mov(ctx,MK_ADDR(REG_REG(dst),0),RTMP,M_PTR);
 	int done = alloc_branch(ctx,JAlways);
@@ -1844,7 +1845,7 @@ void hl_codegen_function( jit_ctx *jit ) {
 			break;
 		case ALLOC_OBJECT:
 		case ALLOC_BOXED:
-			emit_small_alloc(ctx,out,(hl_jit_alloc_data*)(int_val)e->value);
+			emit_small_alloc(ctx,out,(hl_jit_alloc_data*)(int_val)e->value,e->size_offs);
 			break;
 		case CALL_FUN:
 			B(0xE8);

@@ -49,7 +49,7 @@
 typedef enum {
 	LOAD_ADDR,
 	LOAD_CONST,
-	ALLOC_OBJECT, // x86-64 atomic allocation expansion; no hot-path call clobber.
+	ALLOC_OBJECT, // Inline allocation. size_offs is a mask of words initialized by following stores.
 	ALLOC_BOXED, // Same expansion for a fixed primitive box.
 	LOAD_ARG,
 	LOAD_FUN,
