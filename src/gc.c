@@ -2180,8 +2180,16 @@ static int gc_flush_mark( gc_mstack *stack ) {
 			p = *block++;
 			pos++;
 			if( !p ) continue;
-			page = GC_GET_PAGE(p);
-			if( !page || !INPAGE(p,page) ) continue;
+#ifdef HL_64
+			// A reference into the same allocation page needs no page-map lookup.
+			if( (uintptr_t)p - (uintptr_t)src_page->base < (uintptr_t)src_page->page_size )
+				page = src_page;
+			else
+#endif
+			{
+				page = GC_GET_PAGE(p);
+				if( !page || !INPAGE(p,page) ) continue;
+			}
 			int bid = gc_allocator_mark_bid(page,p);
 			if( bid >= 0 ) {
 				if( atomic_bit_set(&page->bmp[bid>>3],1<<(bid&7)) ) {
