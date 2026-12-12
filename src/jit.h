@@ -230,6 +230,9 @@ typedef enum {
 
 #define JIT_REGOPT_CALL_SAVE 1
 #define JIT_REGOPT_LOOP_PHI 4
+#define JIT_REGOPT_NORET 16
+#define JIT_REGOPT_LOOP_CONST 32
+#define JIT_REGOPT_XMM_COPY 64
 
 typedef struct {
 	reg_config regs;

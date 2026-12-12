@@ -126,6 +126,7 @@ typedef enum {
 	MOVQ,
 	MOVSD,
 	MOVSS,
+	MOVAPS,
 	COMISD,
 	COMISS,
 	ADDSD,
@@ -259,6 +260,7 @@ static opform OP_FORMS[] = {
 	{ "MOVQ", 0x660F6E },
 	{ "MOVSD", 0xF20F10, 0xF20F11  },
 	{ "MOVSS", 0xF30F10, 0xF30F11  },
+	{ "MOVAPS", LONG_OP(0x0F28), 0 },
 	{ "COMISD", LONG_RM(0x660F2F,1) },
 	{ "COMISS", LONG_RM(0x0F2F,1) },
 	{ "ADDSD", 0xF20F58 },
@@ -463,7 +465,9 @@ static void detect_cpu_features() {
 void hl_jit_init_regs( regs_config *cfg ) {
 #if defined(HL_64) && !defined(HL_WIN_CALL)
 	const char *option = getenv("HL_JIT_REGOPT");
-	cfg->regopt = option ? (int)strtol(option,NULL,0) & (JIT_REGOPT_CALL_SAVE | JIT_REGOPT_LOOP_PHI) : (JIT_REGOPT_CALL_SAVE | JIT_REGOPT_LOOP_PHI);
+	const int supported = JIT_REGOPT_CALL_SAVE | JIT_REGOPT_LOOP_PHI |
+		JIT_REGOPT_NORET | JIT_REGOPT_LOOP_CONST | JIT_REGOPT_XMM_COPY;
+	cfg->regopt = option ? (int)strtol(option,NULL,0) & supported : supported;
 #endif
 #if defined(__linux__) && defined(__x86_64__) && !defined(HL_WIN_CALL)
 	// Small objects are allocated inline (ALLOC_OBJECT), with a cold call when the thread's run is exhausted.
@@ -885,6 +889,10 @@ static void emit_mov( code_ctx *ctx, ereg out, ereg val, emit_mode mode ) {
 	} else {
 		static CpuOp MOV_OP[] = {_MOV,MOV8,MOV16,_MOV,_MOV,MOVSD,MOVSS,_MOV,_MOV};
 		CpuOp op = MOV_OP[mode];
+		// Each XMM register holds one scalar. Copying all lanes avoids a dependency
+		// on the old upper lanes. Memory operands must keep the scalar width.
+		if( IS_FLOAT(mode) && IS_REG(out) && IS_REG(val) && (ctx->jit->cfg.regopt & JIT_REGOPT_XMM_COPY) )
+			op = MOVAPS;
 		if( (mode == M_UI8 || mode == M_UI16) && IS_REG(out) ) {
 			op++; // MOVZX
 			mode = M_PTR;

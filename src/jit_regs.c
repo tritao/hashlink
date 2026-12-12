@@ -55,6 +55,8 @@ typedef struct {
 	int tracked;
 	bool debug_loop;
 	bool save_calls;
+	bool loop_constant;
+	bool hoisted;
 	int overwrite;
 	emit_mode mode;
 	ereg pref_reg;
@@ -91,6 +93,7 @@ struct _regs_ctx {
 	bool has_direct_call;
 	bool counting_phis;
 	int_arr *call_saved;
+	bool has_loop_constants;
 	bool has_try;
 	bool register_phis[2];
 	long long *call_weights;
@@ -519,6 +522,10 @@ static void regs_compute_liveness( regs_ctx *ctx ) {
 			if( write && IS_NULL(write->pref_reg) )
 				write->pref_reg = REG_CFG(REG_MODE(e->mode))->ret;
 		} else switch( e->op ) {
+		case LOAD_CONST:
+			if( write && IS_FLOAT(e->mode) && e->value && ctx->cur_block && block_loop_depth(ctx->cur_block) )
+				ctx->has_loop_constants = write->loop_constant = true;
+			break;
 		case RET:
 			if( e->a ) {
 				value_info *v = VAL_REG(e->a);
@@ -721,6 +728,9 @@ static void regs_assign_regs( regs_ctx *ctx ) {
 			ereg *args = hl_emit_get_args(ctx->jit->emit,&e);
 			call_regs regs = {0};
 			bool will_scratch = e.mode != M_NORET;
+			// Argument moves on a terminating edge cannot affect the continuing path.
+			// flush_movs handles overlapping sources. Keep protecting indirect targets.
+			bool terminal = !will_scratch && !jit->mod->debug && !ctx->has_try && (jit->cfg.regopt & JIT_REGOPT_NORET);
 			value_info *vcall = e.op == CALL_REG ? VAL_REG(e.a) : NULL;
 			if( will_scratch ) {
 				for_iter_back(values,v2,ctx->scratch) {
@@ -736,7 +746,7 @@ static void regs_assign_regs( regs_ctx *ctx ) {
 				ereg r = get_call_reg(ctx,regs,v->mode);
 				if( !IS_NULL(r) ) {
 					value_info *cur = regs_current(ctx,r);
-					if( cur && cur != v && !cur->save_calls )
+					if( !terminal && cur && cur != v && !cur->save_calls )
 						spill(ctx,cur);
 					if( vcall && vcall->reg == r )
 						spill(ctx,vcall);
@@ -913,6 +923,37 @@ static void flush_phis( regs_ctx *ctx, eblock *b, phi_edges edges ) {
 	ctx->counting_phis = false;
 }
 
+// Use only scratch registers left unused by the entire allocation. Entry loads
+// cannot overwrite incoming arguments, and no returning call can clobber them.
+// Keep address-taken values in their assigned slots. Match literals by bits.
+static void hoist_loop_constants( regs_ctx *ctx ) {
+	jit_ctx *jit = ctx->jit;
+	if( !ctx->has_loop_constants || !(jit->cfg.regopt & JIT_REGOPT_LOOP_CONST) || jit->mod->debug || ctx->has_try ||
+		ctx->ncalls[jit->instr_count] ) return;
+	reg_config *cfg = &jit->cfg.floats;
+	bool used[128] = {false};
+	for(int i=0;i<cfg->nargs;i++) used[REG_REG(cfg->arg[i])] = true;
+	for(int i=1;i<jit->value_count + jit->phi_count;i++) {
+		ereg r = VAL(i)->reg;
+		if( IS_REG(r) ) used[REG_REG(r)] = true;
+	}
+	int first = ctx->emit_pos, next = 0;
+	for(int i=1;i<jit->value_count;i++) {
+		value_info *v = VAL(i);
+		if( !v->loop_constant || v->last_read < 0 || !IS_REG(v->reg) ) continue;
+		einstr *load = jit->instrs + v->start;
+		int k = first;
+		while( k < ctx->emit_pos && (ctx->instrs[k].mode != load->mode || ctx->instrs[k].value != load->value) ) k++;
+		if( k == ctx->emit_pos ) {
+			while( next < cfg->nscratchs && used[REG_REG(cfg->scratch[next])] ) next++;
+			if( next == cfg->nscratchs ) continue;
+			regs_write_instr(ctx,load,cfg->scratch[next++]);
+		}
+		v->reg = ctx->out_write[k];
+		v->hoisted = true;
+	}
+}
+
 static void regs_emit_instrs( regs_ctx *ctx ) {
 	jit_ctx *jit = ctx->jit;
 	eblock *cur_block = NULL;
@@ -1055,8 +1096,8 @@ static void regs_emit_instrs( regs_ctx *ctx ) {
 			cur_block = jit->blocks + e.size_offs;
 			break;
 		case LOAD_CONST:
-			// A constant nobody reads (its uses were folded into immediates) needs no register.
-			if( vout && vout->last_read < 0 ) break;
+			// Folded immediates and constants loaded at entry need no local load.
+			if( vout && (vout->last_read < 0 || vout->hoisted) ) break;
 			regs_write_instr(ctx, &e, out);
 			break;
 		case LOAD_ARG:
@@ -1098,6 +1139,7 @@ static void regs_emit_instrs( regs_ctx *ctx ) {
 						regs_emit_mov(ctx,persist_slot_addr(ctx,i),persist_reg(ctx,i),persist_mode(ctx,i));
 				} else if( stack_offset )
 					regs_emit(ctx,UNUSED,STACK_OFFS,UNUSED,UNUSED,M_PTR,-stack_offset);
+				hoist_loop_constants(ctx);
 			}
 			break;
 		case PUSH_ADDR:
@@ -1286,8 +1328,9 @@ void hl_regs_function( jit_ctx *jit ) {
 	ctx->call_weights = NULL;
 	ctx->loop_weights = NULL;
 	ctx->hot_calls = NULL;
+	ctx->has_loop_constants = false;
 	ctx->has_try = false;
-	if( (jit->cfg.regopt & (JIT_REGOPT_CALL_SAVE | JIT_REGOPT_LOOP_PHI)) && !jit->mod->debug ) {
+	if( jit->cfg.regopt && !jit->mod->debug ) {
 		for(int i=0;i<jit->fun->nops;i++) if( jit->fun->ops[i].op == OTrap || jit->fun->ops[i].op == OCleanupTrap ) ctx->has_try = true;
 	}
 	ctx->blocks_phis = (int_arr*)hl_zalloc(&jit->falloc,sizeof(int_arr) * jit->block_count);
