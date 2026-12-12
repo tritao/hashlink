@@ -225,6 +225,8 @@ static void gc_cards_free_page( gc_pheader *ph );
 static bool gc_stress_due( void );
 // gc_young.c: collections of the blocks allocated since the last one (HL_GC_YOUNG).
 static bool gc_young_enabled;
+static bool gc_young_delay;
+static size_t gc_young_history_size( gc_pheader *ph );
 static void gc_young_record( void *address, size_t bytes );
 static void gc_young_free_page( gc_pheader *ph );
 static void gc_young_note_old( void *block, int size );
@@ -1036,7 +1038,9 @@ static gc_pheader *gc_alloc_page( int size, int kind, int block_count ) {
 // Makes a page's memory part of the heap: counted, given mark bits at the next collection, found by the page map.
 static void gc_page_attach( gc_pheader *p ) {
 	int block_count = p->block_count;
-	p->mark_bmp = (unsigned char*)calloc((block_count + 7) >> 3,1);
+	size_t mark_bytes = (block_count + 7) >> 3;
+	if( gc_young_delay ) mark_bytes += gc_young_history_size(p);
+	p->mark_bmp = (unsigned char*)calloc(mark_bytes,1);
 	if( !p->mark_bmp ) out_of_memory("mark bits");
 	p->bmp = p->mark_bmp;
 	if( gc_cm_enabled ) {
@@ -2303,7 +2307,7 @@ static int64 gc_count_marked_bytes( bool allocated_only ) {
 	GC_EACH_PAGE(ph) {
 		if( allocated_only && !gc_allocator_page_allocated(ph) ) continue;
 		if( !ph->bmp || ph->released ) continue;
-		total += gc_allocator_marked_bytes(ph);
+		total += gc_allocator_marked_bytes(ph,ph->bmp);
 	}
 	return total;
 }

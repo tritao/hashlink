@@ -1428,6 +1428,11 @@ static HL_INLINE bool gc_allocator_page_allocated( gc_pheader *ph ) {
 	return ph->alloc.allocated != 0;
 }
 
+// Survivor pages can lose blocks even when no new allocations landed on them.
+static void gc_allocator_revisit_page( gc_pheader *ph ) {
+	ph->alloc.allocated = 1;
+}
+
 // Once a collection is done with the pages: none has been allocated from since.
 static void gc_allocator_pages_settled( void ) {
 	GC_EACH_PAGE(ph) ph->alloc.allocated = 0;
@@ -1516,10 +1521,9 @@ static void gc_allocator_finalize_block( gc_pheader *ph, unsigned char *ptr ) {
 		((void(*)(void *))finalizer)(ptr);
 }
 
-// The bytes of the page's marked blocks.
-static int64 gc_allocator_marked_bytes( gc_pheader *ph ) {
+// The bytes of the blocks selected by the supplied page bitmap.
+static int64 gc_allocator_marked_bytes( gc_pheader *ph, const unsigned char *bmp ) {
 	gc_allocator_page_data *p = &ph->alloc;
-	unsigned char *bmp = ph->bmp;
 	int bytes = (ph->block_count + 7) >> 3;
 	int64 units = 0;
 	// a word of 32 blocks at a time; the bits past block_count are never set

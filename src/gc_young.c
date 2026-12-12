@@ -1,9 +1,13 @@
-/* Included by gc.c, after the mark. Collections of the blocks allocated since the last collection, by sticky marks.
+/* Included by gc.c, after the mark. Young collections using sticky marks.
  *
  * HL_GC_YOUNG=1: mark bits are kept from one collection to the next, so a block allocated since the last collection is
  * the one without a mark. A young collection marks from the roots, the stacks and the old blocks on dirty cards, and
  * follows only blocks it newly marks; what stays unmarked is freed as before. Old blocks that died stay until a full
  * collection, which clears the marks first, as every collection did before.
+ *
+ * HL_GC_YOUNG_AGE=2 retraces first survivors at the next young collection. Only the second survival counts
+ * toward old growth. Finalizers promote immediately and a full collection promotes everything it keeps.
+ * The log adds GC-YOUNG-AGE,n=N,survivors=B,promoted=B with first survivors and promotions in bytes.
  *
  * The card table (hl_gc_card_table, a byte per 512 bytes) says where old blocks lie: the mark sets the cards of each
  * block it scans, and a full collection clears them all before it marks. The write barrier, compiled code inline, makes a
@@ -14,7 +18,7 @@
  * the ratio hl_gc_set_live_ratio sets), and cost what is young; HL_GC_YOUNG_TRIGGER=<bytes> sets the allocation between
  * two instead. With no fixed trigger, HL_GC_YOUNG_TARGET_PCT=1..99 requests experimental feedback
  * pacing based on the share of time spent in automatic young pauses. A full collection runs once
- * the bytes that young collections kept since the last full one pass max(HL_GC_MIN_TRIGGER, live x ratio), the ratio
+ * the bytes that young collections promoted since the last full one pass max(HL_GC_MIN_TRIGGER, live x ratio), the ratio
  * being the one hl_gc_set_live_ratio sets, or 0.5.
  * HL_GC_YOUNG_VERIFY=1 checks each young collection against a full mark from scratch: a block the full mark reaches
  * that the young one left unmarked would have been freed while live. Each is reported as
@@ -54,6 +58,51 @@ static unsigned char *gc_young_card( gc_pheader *ph, size_t card ) {
 	return hl_gc_card_table + ((((uintptr_t)ph->base >> GC_YOUNG_CARD_BITS) + card) & HL_GC_CARD_MASK);
 }
 
+// With delayed promotion, the mark allocation also holds a first-survival bitmap and,
+// on pointer pages, one byte per card for the preceding collection's dirty set.
+// A finalizer must stay in the generation tracked by its one-shot finalizer list.
+static size_t gc_young_history_size( gc_pheader *ph ) {
+	if( ph->page_kind == MEM_KIND_FINALIZER ) return 0;
+	return ((ph->block_count + 7) >> 3) + (MEM_HAS_PTR(ph->page_kind) ? gc_young_card_count(ph) : 0);
+}
+
+static unsigned char *gc_young_survivors( gc_pheader *ph ) {
+	return ph->mark_bmp + ((ph->block_count + 7) >> 3);
+}
+
+// Clear the first survivors' sticky marks so the ordinary root and card walk must
+// prove them live again. Save the pre-mark set in the same scratch space.
+static void gc_young_begin_age( void ) {
+	GC_EACH_PAGE(ph) {
+		if( ph->page_kind == MEM_KIND_FINALIZER || ph->released ) continue;
+		unsigned char *age = gc_young_survivors(ph);
+		int bytes = (ph->block_count + 7) >> 3;
+		if( !gc_allocator_page_allocated(ph) ) {
+			if( is_zero(age,bytes) ) continue;
+			gc_allocator_revisit_page(ph);
+		}
+		for(int i=0;i<bytes;i++) {
+			unsigned char prior = ph->bmp[i];
+			ph->bmp[i] = prior & ~age[i];
+			age[i] = prior;
+		}
+	}
+}
+
+// Only blocks absent before this mark are first survivors. The rest keep their
+// marks through subsequent young collections, until a full mark.
+static int64 gc_young_finish_age( void ) {
+	int64 survivors = 0;
+	GC_EACH_PAGE(ph) {
+		if( !gc_allocator_page_allocated(ph) || ph->page_kind == MEM_KIND_FINALIZER || ph->released ) continue;
+		unsigned char *age = gc_young_survivors(ph);
+		int bytes = (ph->block_count + 7) >> 3;
+		for(int i=0;i<bytes;i++) age[i] = ph->bmp[i] & ~age[i];
+		survivors += gc_allocator_marked_bytes(ph,age);
+	}
+	return survivors;
+}
+
 static void gc_young_free_page( gc_pheader *ph ) {
 	free(ph->young_revived);
 	ph->young_revived = NULL;
@@ -63,10 +112,13 @@ static void gc_young_free_page( gc_pheader *ph ) {
 
 static void gc_young_init( void ) {
 	const char *young = getenv("HL_GC_YOUNG");
+	gc_young_delay = false;
 	gc_young_enabled = young && strcmp(young,"1") == 0;
 	if( !gc_young_enabled ) return;
 	if( gc_cards_enabled || gc_measure_level >= 2 )
 		hl_fatal("HL_GC_YOUNG uses the write barrier, which HL_GC_CARDS and HL_GC_MEASURE=2 also own");
+	const char *age = getenv("HL_GC_YOUNG_AGE");
+	gc_young_delay = age && strcmp(age,"2") == 0;
 	const char *trigger = getenv("HL_GC_YOUNG_TRIGGER");
 	if( trigger && atoll(trigger) > 0 ) gc_young_trigger = atoll(trigger);
 	const char *target = getenv("HL_GC_YOUNG_TARGET_PCT");
@@ -134,7 +186,7 @@ static void gc_young_record( void *address, size_t bytes ) {
 	if( *entry == HL_GC_CARD_OLD ) *entry = HL_GC_CARD_DIRTY;
 }
 
-// Called by the mark for each block it scans, which is old from now on: its cards hold an old block.
+// Track stores into every scanned block, including first survivors that can promote at the next mark.
 static void gc_young_note_old( void *block, int size ) {
 	uintptr_t first = (uintptr_t)block >> GC_YOUNG_CARD_BITS, last = ((uintptr_t)block + size - 1) >> GC_YOUNG_CARD_BITS;
 	for(uintptr_t card=first;card<=last;card++) {
@@ -148,19 +200,32 @@ static void gc_young_push_cards( void ) {
 	GC_STACK_BEGIN(&global_mark_stack);
 	GC_EACH_PAGE(ph) {
 		if( !MEM_HAS_PTR(ph->page_kind) ) continue;
+		// An old-to-young edge may be unchanged when its target is retraced.
+		// Replay each dirty card once, including cards of parents promoted now.
+		unsigned char *previous = gc_young_delay ? gc_young_survivors(ph) + ((ph->block_count + 7) >> 3) : NULL;
 		int count = gc_young_card_count(ph), pushed = -1;
 		for(int card=0;card<count;card++) {
 			unsigned char *entry = gc_young_card(ph,card);
+			unsigned char dirty = *entry;
 			// clean cards eight at a time, where the page's entries run on
 			if( ((uintptr_t)entry & 7) == 0 && card + 8 <= count && entry + 8 <= hl_gc_card_table + HL_GC_CARD_MASK + 1 ) {
 				uint64 entries;
 				memcpy(&entries,entry,8);
+				if( previous ) {
+					uint64 saved;
+					memcpy(&saved,previous + card,8);
+					entries |= saved;
+				}
 				if( !(entries & 0x0202020202020202ULL) ) {
 					card += 7;
 					continue;
 				}
 			}
-			if( *entry != HL_GC_CARD_DIRTY ) continue;
+			if( previous ) {
+				dirty |= previous[card];
+				previous[card] = *entry;
+			}
+			if( dirty != HL_GC_CARD_DIRTY ) continue;
 			gc_young_dirty_cards++;
 			size_t from = (size_t)card << GC_YOUNG_CARD_BITS, to = from + (1 << GC_YOUNG_CARD_BITS);
 			if( to > (size_t)ph->page_size ) to = ph->page_size;
@@ -339,6 +404,12 @@ static void gc_young_before_full_mark( void ) {
 	if( gc_young_verify ) gc_young_take_free_bits();
 	// the mark sets the cards of the blocks it finds live again
 	gc_young_mask_cards(0);
+	if( gc_young_delay ) {
+		GC_EACH_PAGE(ph) {
+			if( ph->page_kind != MEM_KIND_FINALIZER )
+				memset(gc_young_survivors(ph),0,gc_young_history_size(ph));
+		}
+	}
 }
 
 /* After any full mark, the collection's or one a tool asked for: every live block is old and no card is dirty. */
@@ -441,11 +512,11 @@ static void gc_young_collect( bool automatic ) {
 	gc_stop_world(true);
 	double stopped = hl_sys_time();
 	gc_young_count++;
-	// Only the pages allocated from since the last collection hold young blocks, and only they can change: the rest is
-	// counted, flushed and swept as it was.
+	// Account for and sweep pages with allocations or first survivors. Capture free bits before clearing marks.
 	gc_young_collecting = true;
-	int64 marked_before = gc_count_marked_bytes(true);
 	if( gc_young_verify ) gc_young_take_free_bits();
+	if( gc_young_delay ) gc_young_begin_age();
+	int64 marked_before = gc_count_marked_bytes(true);
 	gc_allocator_before_young_mark();
 	gc_young_dirty_cards = gc_young_card_blocks = gc_young_card_bytes = gc_young_card_large_bytes = 0;
 	double prepared = hl_sys_time();
@@ -456,7 +527,8 @@ static void gc_young_collect( bool automatic ) {
 	gc_mark_drain();
 	double drained = hl_sys_time();
 	gc_young_marked = gc_count_marked_bytes(true) - marked_before;
-	gc_young_old_growth += gc_young_marked;
+	int64 survivors = gc_young_delay ? gc_young_finish_age() : 0;
+	gc_young_old_growth += gc_young_marked - survivors;
 	if( gc_young_verify ) gc_young_check();
 	double checked = hl_sys_time();
 	gc_young_clear_cards();
@@ -485,6 +557,9 @@ static void gc_young_collect( bool automatic ) {
 				(long long)allocated,(long long)gc_young_marked,1000 * (started - gc_young_resumed),hl_gc_trigger_bytes());
 	}
 	gc_young_resumed = ended;
+	if( gc_young_delay && gc_young_log )
+		fprintf(gc_young_log,"GC-YOUNG-AGE,n=%d,survivors=%lld,promoted=%lld\n",
+			gc_young_count + gc_young_full_count,(long long)survivors,(long long)(gc_young_marked - survivors));
 	gc_young_log_line(false,pause);
 }
 
