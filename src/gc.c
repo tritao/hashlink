@@ -1878,9 +1878,9 @@ typedef struct {
 
 static float gc_mark_threshold = 0.2f;
 
-// A major collection also waits for at least this much allocation, so a small live heap is not re-marked after every
-// few megabytes of garbage. Large heaps are unaffected: 20% of them is already above it.
+// An explicit minimum replaces the default pacing policy, including when it is zero.
 static int64 gc_min_trigger_bytes = 64 << 20;
+static bool gc_min_trigger_set = false;
 
 // When positive, a collection starts once the bytes allocated since the last one exceed this multiple of what the last one
 // found alive, instead of a fraction of the heap. The heap keeps the pages a collection frees, so a heap-sized trigger lets
@@ -2247,12 +2247,24 @@ HL_API void hl_gc_write_barrier_of( void *address, size_t bytes, const char *fam
 	else if( gc_measure_level >= 2 ) gc_measure_store(address,bytes);
 }
 
+// Limit garbage on small heaps without repeatedly tracing a large live set. Half the mapped
+// heap, clamped to 48..64 MiB, reaches the original floor at 128 MiB. No live-byte scan is needed.
+// Other collection policies and applications with an explicit minimum keep their own floor.
+static int64 gc_trigger_floor( void ) {
+	if( gc_min_trigger_set || gc_live_ratio > 0 || gc_young_enabled || gc_cm_enabled )
+		return gc_min_trigger_bytes;
+	int64 half = gc_stats.pages_total_memory / 2;
+	if( half < (48 << 20) ) return 48 << 20;
+	return half < gc_min_trigger_bytes ? half : gc_min_trigger_bytes;
+}
+
 HL_API double hl_gc_trigger_bytes( void ) {
 	if( gc_young_enabled && gc_young_trigger ) return (double)gc_young_trigger;
 	double trigger = gc_stats.pages_total_memory * gc_mark_threshold;
 	if( gc_live_ratio > 0 )
 		trigger = (double)gc_live_bytes * gc_live_ratio;
-	return trigger < gc_min_trigger_bytes ? (double)gc_min_trigger_bytes : trigger;
+	int64 floor = gc_trigger_floor();
+	return trigger < floor ? (double)floor : trigger;
 }
 
 // Marks what the roots, the pinned lists and the threads' stacks and registers reach, and everything reachable from
@@ -3017,9 +3029,10 @@ static void gc_check_mark() {
 		bytes_limit = (int64)(gc_live_bytes * gc_live_ratio);
 		blocks_limit = INT64_MAX;
 	}
-	if( bytes_limit < gc_min_trigger_bytes ) bytes_limit = gc_min_trigger_bytes;
+	int64 floor = gc_trigger_floor();
+	if( bytes_limit < floor ) bytes_limit = floor;
 	// the same floor for the block count, assuming the smallest blocks are 16 bytes
-	if( blocks_limit < gc_min_trigger_bytes / 16 ) blocks_limit = gc_min_trigger_bytes / 16;
+	if( blocks_limit < floor / 16 ) blocks_limit = floor / 16;
 	if( gc_cm_enabled ) {
 		gc_cm_check(gc_is_active && (m > bytes_limit || b > blocks_limit || (gc_flags & GC_FORCE_MAJOR)),m,bytes_limit);
 		return;
@@ -3144,10 +3157,12 @@ static void hl_gc_init() {
 		gc_flags |= GC_DUMP_MEM;
 	const char *free_verify = getenv("HL_GC_FREE_VERIFY");
 	if( free_verify ) gc_free_verify = atoi(free_verify);
-	// HL_GC_MIN_TRIGGER=<bytes>: the least allocation between two major collections (default 64 MB).
+	// HL_GC_MIN_TRIGGER=<bytes>: the least allocation between two major collections (overrides the adaptive floor).
 	const char *min_trigger = getenv("HL_GC_MIN_TRIGGER");
-	if( min_trigger && atoll(min_trigger) >= 0 )
+	if( min_trigger && atoll(min_trigger) >= 0 ) {
+		gc_min_trigger_set = true;
 		gc_min_trigger_bytes = atoll(min_trigger);
+	}
 	// HL_GC_MARK_THRESHOLD=<fraction>: a major collection runs once the bytes allocated since the last one exceed
 	// this fraction of the heap (see gc_check_mark). The heap settles near live / (1 - fraction).
 	const char *mark_threshold = getenv("HL_GC_MARK_THRESHOLD");
@@ -3940,11 +3955,12 @@ HL_PRIM double hl_gc_get_mark_threshold() {
 // The least allocation between two major collections, in bytes (HL_GC_MIN_TRIGGER at startup). A short process with a
 // large live heap, such as a compile, collects far less often with a larger one, for that much more peak memory.
 HL_PRIM void hl_gc_set_min_trigger( double bytes ) {
+	gc_min_trigger_set = true;
 	gc_min_trigger_bytes = bytes < 0 ? 0 : (int64)bytes;
 }
 
 HL_PRIM double hl_gc_get_min_trigger() {
-	return (double)gc_min_trigger_bytes;
+	return (double)gc_trigger_floor();
 }
 
 // Collect once the bytes allocated since the last collection exceed `ratio` times what it found alive (0: the heap-sized
