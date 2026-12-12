@@ -724,7 +724,9 @@ static void gc_cm_note_unused( hl_thread_info *t ) {
 	if( !gc_cm_finishing || !t || !t->gc_tlab ) return;
 	gc_tlab_slot *slots = (gc_tlab_slot*)t->gc_tlab;
 	gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
-	for(int i=0;i<GC_TLAB_ALL_SLOTS;i++) {
+	gc_tlab_used *used = GC_TLAB_USED(t);
+	for(int u=0;u<used->count;u++) {
+		int i = used->index[u];
 		unsigned char *ranges[1 + GC_TLAB_STASH][2];
 		int n = 0;
 		if( slots[i].cur < slots[i].end ) { ranges[n][0] = slots[i].cur; ranges[n][1] = slots[i].end; n++; }

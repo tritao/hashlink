@@ -373,8 +373,42 @@ typedef struct {
 	void *blocks[GC_FREE_BATCH];
 } gc_free_batch;
 #	define GC_TLAB_FREES(th)	((gc_free_batch*)(GC_TLAB_STASHES(th) + GC_TLAB_ALL_SLOTS))
-#	define GC_TLAB_BYTES	(GC_TLAB_ALL_SLOTS * (sizeof(gc_tlab_slot) + sizeof(gc_tlab_stash*)) + sizeof(gc_free_batch))
+
+/*
+	The slots a thread has given blocks since the last collection, which emptied them all. A slot gets blocks only on a
+	refill under the lock or when a freed block is taken back, never on the bump-pointer paths, so those two record it.
+	The reserved-bytes total, the concurrent mark's unused runs and the stop's reset then visit these few slots instead
+	of every slot of every owner class. Written by the thread itself, or by the collector while the thread is stopped.
+	Follows the free batch in the thread's buffer allocation.
+*/
+typedef struct {
+	int count;
+	unsigned short index[GC_TLAB_ALL_SLOTS];
+	unsigned char listed[GC_TLAB_ALL_SLOTS];
+} gc_tlab_used;
+typedef char gc_tlab_used_index_fits[GC_TLAB_ALL_SLOTS <= 65536 ? 1 : -1];
+#	define GC_TLAB_USED(th)	((gc_tlab_used*)(GC_TLAB_FREES(th) + 1))
+#	define GC_TLAB_BYTES	(GC_TLAB_ALL_SLOTS * (sizeof(gc_tlab_slot) + sizeof(gc_tlab_stash*)) + sizeof(gc_free_batch) + sizeof(gc_tlab_used))
 static void gc_free_batch_flush( hl_thread_info *t );
+
+static HL_INLINE void gc_tlab_note_used( hl_thread_info *t, int index ) {
+	gc_tlab_used *used = GC_TLAB_USED(t);
+	if( used->listed[index] ) return;
+	used->listed[index] = 1;
+	used->index[used->count++] = (unsigned short)index;
+}
+
+// Empties every slot of thread `t`; its stashes are emptied by the caller moving to a new epoch.
+static void gc_tlab_reset( hl_thread_info *t ) {
+	gc_tlab_slot *slots = (gc_tlab_slot*)t->gc_tlab;
+	gc_tlab_used *used = GC_TLAB_USED(t);
+	for(int k=0;k<used->count;k++) {
+		int i = used->index[k];
+		slots[i].cur = slots[i].end = NULL;
+		used->listed[i] = 0;
+	}
+	used->count = 0;
+}
 
 // The blocks thread `t` has reserved in its buffers and not handed out yet. A refill counts a whole run as allocated, so
 // the totals subtract these to count only what was handed out.
@@ -384,8 +418,10 @@ static void gc_tlab_unused( hl_thread_info *t, int64 *bytes, int64 *count ) {
 	if( t == NULL || t->gc_tlab == NULL ) return;
 	gc_tlab_slot *slots = (gc_tlab_slot*)t->gc_tlab;
 	gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
-	int i, j;
-	for(i=0;i<GC_TLAB_ALL_SLOTS;i++) {
+	gc_tlab_used *used = GC_TLAB_USED(t);
+	int j;
+	for(int k=0;k<used->count;k++) {
+		int i = used->index[k];
 		int64 left = (int64)(slots[i].end - slots[i].cur);
 		gc_tlab_stash *stash = stashes[i];
 		if( stash && stash->epoch == gc_tlab_epoch )
@@ -927,7 +963,7 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 			gc_stats.discarded_bytes += unused_bytes;
 			gc_stats.discarded_count += unused_count;
 			if( t->gc_tlab ) {
-				memset(t->gc_tlab,0,GC_TLAB_ALL_SLOTS*sizeof(gc_tlab_slot));
+				gc_tlab_reset(t);
 				gc_free_batch_flush(t);
 			}
 		}
@@ -1507,6 +1543,7 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 			gc_global_lock(true);
 			if( GC_TLAB_FREES(th)->count ) gc_free_batch_flush(th);
 			gc_check_mark();
+			gc_tlab_note_used(th,index);
 			int nruns = gc_allocator_alloc_line_runs(oc,kind,min_units,want_units,GC_TLAB_STASH + 1,rstart,rend,&total_units);
 			int64 got_bytes = (int64)total_units << GC_ALIGN_BITS;
 			gc_stats.allocation_count += total_units >> 2;
@@ -1561,6 +1598,7 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 			gc_global_lock(true);
 			if( GC_TLAB_FREES(th)->count ) gc_free_batch_flush(th);
 			gc_check_mark();
+			gc_tlab_note_used(th,index);
 			run = (unsigned char*)gc_allocator_alloc_run(oc,part,kind,want,&got,true);
 			gc_stats.allocation_count += got;
 			gc_stats.total_requested += (int64)got * block;
@@ -2688,6 +2726,7 @@ static bool gc_tlab_take_back( hl_thread_info *t, unsigned char *block ) {
 	if( stash->count == GC_TLAB_STASH ) return false;
 	for(int i=stash->next;i<stash->count;i++)
 		if( block >= stash->start[i] && block < stash->end[i] ) hl_fatal("hl_gc_free_block: the block is free already");
+	gc_tlab_note_used(t,index);
 	stash->start[stash->count] = block;
 	stash->end[stash->count] = block + size;
 	stash->count++;
