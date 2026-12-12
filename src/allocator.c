@@ -854,6 +854,8 @@ static bool gc_page_is_empty( gc_pheader *ph ) {
 static int gc_empty_pid;
 static gc_pheader **gc_empty_link;
 static int64 gc_empty_budget, gc_empty_retained;
+// Captured before the sweep can be handed to the background thread.
+static bool gc_empty_lazy;
 /*
 	Whether the deferred sweep under way also flushes the pages it passes that hold live blocks, on the sweeper's thread: with
 	concurrent marking, whose remark leaves every page to flush as a stop-the-world mark does. Left to the allocator, each
@@ -907,6 +909,7 @@ static void gc_empty_sweep_begin(void) {
 		for(int index = 0; index < 4; index++) if( recent[index] > budget ) budget = recent[index];
 		if( budget > cap ) budget = cap;
 	}
+	gc_empty_lazy = gc_allocation_triggered;
 	gc_empty_budget = budget;
 	gc_empty_retained = 0;
 	gc_empty_pid = 0;
@@ -934,9 +937,10 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 		if( (!deferred || p->need_flush) && (!gc_young_collecting || p->allocated) && gc_page_is_empty(ph) ) {
 			if( GC_PID_PART(gc_empty_pid-1) != GC_LARGE_PART && ph->page_size <= gc_empty_budget-gc_empty_retained ) {
 				gc_empty_retained += ph->page_size;
-				if( !ph->released ) {
+				if( ph->released != GC_PAGE_DISCARDED ) {
 					double release_started = gc_measure_now();
-					gc_release_page_memory(ph);
+					bool lazy = gc_empty_lazy && !ph->released && p->part < GC_FIXED_PARTS;
+					gc_release_page_memory(ph,lazy);
 					gc_measure_release += gc_measure_now() - release_started;
 				}
 			} else {

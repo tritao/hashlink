@@ -171,7 +171,7 @@ struct _gc_pheader {
 	int owner_class;
 	// The page's blocks, as many as its mark bits: the page layer's and the collector's as much as the allocator's.
 	int block_count;
-	// The page's memory went back to the OS while it sat empty; cleared once it is handed out again.
+	// Zero while in use, GC_PAGE_DISCARDED or GC_PAGE_LAZY_FREE while released.
 	unsigned char released;
 	// Marked as an evacuation source page during single-pass evacuating mark / HL_GC_MOVE_STRESS (gc_move.c).
 	unsigned char evac_cand;
@@ -259,7 +259,10 @@ static void gc_free_page( gc_pheader *page );
 static hl_semaphore *gc_sweeper_ready = NULL;
 // Set by hl_gc_major: a collection asked for explicitly gives the empty pages back before it returns.
 static bool gc_sweep_in_pause = false;
-static void gc_release_page_memory( gc_pheader *ph );
+// Set under the GC lock only for a normal allocation-triggered major collection.
+static bool gc_allocation_triggered = false;
+enum { GC_PAGE_DISCARDED = 1, GC_PAGE_LAZY_FREE = 2 };
+static void gc_release_page_memory( gc_pheader *ph, bool lazy );
 static void gc_return_malloc_memory( void );
 static int64 gc_total_allocated_bytes( void );
 static void gc_page_attach( gc_pheader *ph );
@@ -3035,8 +3038,11 @@ static void gc_check_mark() {
 		}
 		return;
 	}
-	if( gc_is_active && (m > bytes_limit || b > blocks_limit || (gc_flags & GC_FORCE_MAJOR) || gc_stress_due()) )
+	if( gc_is_active && (m > bytes_limit || b > blocks_limit || (gc_flags & GC_FORCE_MAJOR) || gc_stress_due()) ) {
+		gc_allocation_triggered = m > bytes_limit || b > blocks_limit;
 		gc_major();
+		gc_allocation_triggered = false;
+	}
 }
 
 /*
@@ -3772,7 +3778,8 @@ static void gc_free_page_memory( void *ptr, int size ) {
 // mmap or page map update. The allocator zeroes or overwrites every block it hands out, and the only metadata in a page's
 // memory, the block sizes, is read on an empty page only to step over free blocks, so the page may come back zeroed, with
 // its old contents, or a mix of both.
-static void gc_release_page_memory( gc_pheader *ph ) {
+static void gc_release_page_memory( gc_pheader *ph, bool lazy ) {
+	(void)lazy;
 #if defined(GC_DEBUG)
 	// Debug builds check that free blocks keep their 0xDD fill.
 	(void)ph;
@@ -3781,14 +3788,21 @@ static void gc_release_page_memory( gc_pheader *ph ) {
 #elif defined(HL_CONSOLE) || defined(HL_EMSCRIPTEN)
 	(void)ph;
 #elif defined(__linux__)
-	// MADV_FREE would leave the pages counted as resident until the system runs short of memory; DONTNEED drops them now.
+#if defined(__x86_64__) && defined(MADV_FREE)
+	// Let Linux reclaim hot pages under pressure without forcing a fault on every reuse.
+	// An explicit collection or another sweep without reuse drops them immediately.
+	if( lazy && madvise(ph->base,ph->page_size,MADV_FREE) == 0 ) {
+		ph->released = GC_PAGE_LAZY_FREE;
+		return;
+	}
+#endif
 	madvise(ph->base,ph->page_size,MADV_DONTNEED);
 #elif defined(MADV_FREE)
 	madvise(ph->base,ph->page_size,MADV_FREE);
 #else
 	posix_madvise(ph->base,ph->page_size,POSIX_MADV_DONTNEED);
 #endif
-	ph->released = 1;
+	ph->released = GC_PAGE_DISCARDED;
 }
 
 vdynamic *hl_alloc_dynamic( hl_type *t ) {
