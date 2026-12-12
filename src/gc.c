@@ -21,6 +21,7 @@
  */
 #include "hl.h"
 #include "hlprof.h"
+#include "gc_inline.h"
 #if defined(__GLIBC__)
 #	include <malloc.h>
 #elif defined(__APPLE__)
@@ -333,11 +334,6 @@ static HL_INLINE int gc_load_acquire( volatile int *flag ) {
 # define GC_ALLOC_FAST_SUPPORTED
 static bool gc_alloc_fast = true;
 #endif
-typedef struct {
-	unsigned char *cur;
-	unsigned char *end;
-} gc_tlab_slot;
-
 /*
 	Free blocks are found in runs, and after a few collections most runs are short: one run per refill made a thread take
 	the global lock for every few allocations. A refill that gets a short run also reserves further runs of pages that
@@ -1350,16 +1346,6 @@ HL_API bool hl_jit_alloc_supported( void ) { return false; }
 HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) { (void)type; (void)data; return false; }
 #endif
 #ifdef GC_TLAB
-#ifdef HL_TRACK_ENABLE
-#define GC_TLAB_TRACK_POLICY(X) X(hl_track.flags, HL_TRACK_ALLOC, 4)
-#else
-#define GC_TLAB_TRACK_POLICY(X)
-#endif
-#define GC_TLAB_POLICY(X) \
-	X(gc_flags, GC_PROFILE|GC_FORCE_MAJOR|GC_STRESS, 4) \
-	X(gc_census_on, 1, 1) \
-	X(gc_profile_allocation_callback, ~(uint64)0, sizeof(void*)) \
-	GC_TLAB_TRACK_POLICY(X)
 #define GC_TLAB_ALLOWED(value, mask, bytes) && (((uint64)(value) & (mask)) == 0)
 // Shared policy for the ordinary allocator and its thin, ready-slot entry.
 static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
@@ -1372,7 +1358,7 @@ static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 		// While a collection stops the world, a thread that allocates blocks on the slow path's lock, as compiled code's
 		// inline allocation does on the same flag, rather than at its next buffer refill. The collecting thread holds the
 		// lock and keeps its buffers.
-		if( th && th->gc_tlab GC_TLAB_POLICY(GC_TLAB_ALLOWED)
+		if( th && th->gc_tlab HL_TLAB_POLICY(GC_TLAB_ALLOWED)
 			&& (!gc_threads.stopping_world || th->gc_blocking)
 		) return th;
 	}
@@ -1383,8 +1369,18 @@ static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 // below describe the fast path, and the JIT backend emits it. Both sides must support a target before it is listed.
 // Not Android: there the VM is a library the app loads later, so current_thread is dynamic TLS and its offset from the
 // thread pointer differs per thread; code that read it at the offset measured on one thread faulted on the others.
-#if defined(GC_TLAB) && defined(__linux__) && !defined(__ANDROID__) && defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(GC_TLAB) && defined(HL_TLAB_STATIC_TLS)
 #	define GC_JIT_INLINE_ALLOC
+#endif
+
+#ifdef GC_JIT_INLINE_ALLOC
+static void gc_tlab_describe_guards( hl_jit_alloc_data *data ) {
+#define ADD_GUARD(value,bits,T) { \
+	hl_jit_alloc_guard *g = &data->guards[data->nguards++]; \
+	g->address = (void*)&(value); g->mask = (bits); g->bytes = sizeof(T); }
+	HL_TLAB_COMPILED(ADD_GUARD)
+#undef ADD_GUARD
+}
 #endif
 
 /** Whether compiled code can allocate inline on this target (see GC_JIT_INLINE_ALLOC). */
@@ -1427,14 +1423,7 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
 #else
 	data->slot_offset = (oc * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | (rt->hasPtr ? MEM_KIND_DYNAMIC : MEM_KIND_NOPTR))) * sizeof(gc_tlab_slot);
 #endif
-#define GC_TLAB_GUARD(value, bits, width) { \
-	data->guards[data->nguards].address = (void*)&(value); \
-	data->guards[data->nguards].mask = (bits); \
-	data->guards[data->nguards++].bytes = (width); }
-	GC_TLAB_POLICY(GC_TLAB_GUARD)
-	// A pending collection must force a safepoint through the existing slow path.
-	GC_TLAB_GUARD(gc_threads.stopping_world,1,1)
-#undef GC_TLAB_GUARD
+	gc_tlab_describe_guards(data);
 	return true;
 #else
 	(void)type; (void)data;
@@ -4565,7 +4554,7 @@ DEFINE_PRIM(_VOID, set_thread_flags, _I32 _I32);
 #define GC_JIT_COLD
 #endif
 
-// They share GC_TLAB_POLICY so runtime policy and generated guards stay in sync.
+// They share HL_TLAB_POLICY so runtime policy and generated guards stay in sync.
 HL_API GC_JIT_COLD bool hl_jit_box_prepare(hl_type *type, hl_jit_alloc_data *data) {
 #ifdef GC_JIT_INLINE_ALLOC
 	if(type->kind != HI32 || type->gc_owner != NULL || sizeof(vdynamic) != 16) return false;
@@ -4580,13 +4569,7 @@ HL_API GC_JIT_COLD bool hl_jit_box_prepare(hl_type *type, hl_jit_alloc_data *dat
 #else
 	data->slot_offset = (((sizeof(vdynamic) >> GC_ALIGN_BITS)-1) << PAGE_KIND_BITS | MEM_KIND_NOPTR) * sizeof(gc_tlab_slot);
 #endif
-#define GC_BOX_GUARD(value, bits, width) \
-	data->guards[data->nguards].address = (void*)&(value); \
-	data->guards[data->nguards].mask = (bits); \
-	data->guards[data->nguards++].bytes = (width);
-	GC_TLAB_POLICY(GC_BOX_GUARD)
-	GC_BOX_GUARD(gc_threads.stopping_world,1,1)
-#undef GC_BOX_GUARD
+	gc_tlab_describe_guards(data);
 	return true;
 #else
 	(void)type; (void)data; return false;

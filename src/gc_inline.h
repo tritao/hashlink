@@ -1,0 +1,66 @@
+#ifndef HL_GC_INLINE_H
+#define HL_GC_INLINE_H
+#include "hl.h"
+#include <string.h>
+
+/* The collector, JIT descriptors and generated C share the same ordered guard list.
+   Only gc.c expands the private variable names. Compiled code also polls for a safepoint. */
+#ifdef HL_TRACK_ENABLE
+#define HL_TLAB_TRACK(X) X(hl_track.flags, HL_TRACK_ALLOC, unsigned int)
+#else
+#define HL_TLAB_TRACK(X)
+#endif
+#define HL_TLAB_POLICY(X) \
+	X(gc_flags, GC_PROFILE|GC_FORCE_MAJOR|GC_STRESS, unsigned int) \
+	X(gc_census_on, 1, unsigned char) \
+	X(gc_profile_allocation_callback, ~(uint64)0, uintptr_t) \
+	HL_TLAB_TRACK(X)
+#define HL_TLAB_COMPILED(X) HL_TLAB_POLICY(X) X(gc_threads.stopping_world, 1, unsigned char)
+
+#define COUNT_GUARD(value,bits,T) + 1
+enum { HL_TLAB_GUARD_COUNT = 0 HL_TLAB_COMPILED(COUNT_GUARD) };
+#undef COUNT_GUARD
+typedef char hl_tlab_guard_capacity[HL_TLAB_GUARD_COUNT <= sizeof(((hl_jit_alloc_data*)0)->guards) / sizeof(hl_jit_alloc_guard) ? 1 : -1];
+
+typedef struct {
+	unsigned char *cur;
+	unsigned char *end;
+} gc_tlab_slot;
+
+#if defined(__linux__) && !defined(__ANDROID__) && defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__))
+#define HL_TLAB_STATIC_TLS
+#endif
+
+/* Validate once at module startup. The C path does not update line-page bitmaps. */
+static HL_INLINE bool hl_inline_alloc_layout( const hl_jit_alloc_data *d ) {
+	int i = 0;
+	if( !d->type || !d->runtime || d->line_bitmap_bytes ) return false;
+#define CHECK_WIDTH(value,bits,T) if( i >= d->nguards || d->guards[i++].bytes != sizeof(T) ) return false;
+	HL_TLAB_COMPILED(CHECK_WIDTH)
+#undef CHECK_WIDTH
+	return i == d->nguards;
+}
+
+static HL_INLINE void *hl_inline_alloc_obj( const hl_jit_alloc_data *d, hl_type *t, size_t block ) {
+#ifdef HL_TLAB_STATIC_TLS
+	if( !d->type || block != (size_t)d->block || block < HL_WSIZE ) return hl_alloc_obj(t);
+	const hl_jit_alloc_guard *g = d->guards;
+#define CHECK_GUARD(value,bits,T) if( *(volatile T*)g->address & g->mask ) return hl_jit_alloc_slow(t); g++;
+	HL_TLAB_COMPILED(CHECK_GUARD)
+#undef CHECK_GUARD
+	if( !d->runtime->allocation_ready ) return hl_jit_alloc_slow(t);
+	hl_thread_info *th = *(hl_thread_info**)((unsigned char*)__builtin_thread_pointer() + d->tls_offset);
+	if( !th || !th->gc_tlab ) return hl_jit_alloc_slow(t);
+	gc_tlab_slot *slot = (gc_tlab_slot*)((unsigned char*)th->gc_tlab + d->slot_offset);
+	unsigned char *p = slot->cur;
+	if( !p || (uintptr_t)p + block > (uintptr_t)slot->end ) return hl_jit_alloc_slow(t);
+	slot->cur = p + block;
+	memset(p + HL_WSIZE,0,block - HL_WSIZE);
+	*(hl_type**)p = d->type;
+	return p;
+#else
+	(void)d; (void)block;
+	return hl_alloc_obj(t);
+#endif
+}
+#endif
