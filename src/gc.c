@@ -193,13 +193,13 @@ struct _gc_pheader {
 #	define INPAGE(ptr,page) true
 #endif
 
-#define GC_PROFILE		1
+#define GC_PROFILE		HL_GC_FLAG_PROFILE
 #define GC_DUMP_MEM		2
 #define GC_NO_THREADS	4
-#define GC_FORCE_MAJOR	8
+#define GC_FORCE_MAJOR	HL_GC_FLAG_FORCE_MAJOR
 #define GC_PROFILE_MEM  16
 // HL_GC_STRESS: every allocation takes the full path, where the collection it asks for is counted down.
-#define GC_STRESS		32
+#define GC_STRESS		HL_GC_FLAG_STRESS
 
 static int gc_flags = 0;
 static gc_pheader *gc_level1_null[1<<GC_LEVEL1_BITS] = {NULL};

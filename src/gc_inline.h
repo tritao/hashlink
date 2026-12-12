@@ -3,6 +3,11 @@
 #include "hl.h"
 #include <string.h>
 
+// Shared flag values let generated C test immediate masks after descriptor validation.
+#define HL_GC_FLAG_PROFILE 1
+#define HL_GC_FLAG_FORCE_MAJOR 8
+#define HL_GC_FLAG_STRESS 32
+
 /* The collector, JIT descriptors and generated C share the same ordered guard list.
    Only gc.c expands the private variable names. Compiled code also polls for a safepoint. */
 #ifdef HL_TRACK_ENABLE
@@ -11,7 +16,7 @@
 #define HL_TLAB_TRACK(X)
 #endif
 #define HL_TLAB_POLICY(X) \
-	X(gc_flags, GC_PROFILE|GC_FORCE_MAJOR|GC_STRESS, unsigned int) \
+	X(gc_flags, HL_GC_FLAG_PROFILE|HL_GC_FLAG_FORCE_MAJOR|HL_GC_FLAG_STRESS, unsigned int) \
 	X(gc_census_on, 1, unsigned char) \
 	X(gc_profile_allocation_callback, ~(uint64)0, uintptr_t) \
 	HL_TLAB_TRACK(X)
@@ -35,9 +40,11 @@ typedef struct {
 static HL_INLINE bool hl_inline_alloc_layout( const hl_jit_alloc_data *d ) {
 	int i = 0;
 	if( !d->type || !d->runtime || d->line_bitmap_bytes ) return false;
-#define CHECK_WIDTH(value,bits,T) if( i >= d->nguards || d->guards[i++].bytes != sizeof(T) ) return false;
-	HL_TLAB_COMPILED(CHECK_WIDTH)
-#undef CHECK_WIDTH
+#define CHECK_LAYOUT(value,bits,T) \
+	if( i >= d->nguards || d->guards[i].bytes != sizeof(T) || d->guards[i].mask != (uint64)(bits) ) return false; \
+	i++;
+	HL_TLAB_COMPILED(CHECK_LAYOUT)
+#undef CHECK_LAYOUT
 	return i == d->nguards;
 }
 
@@ -45,7 +52,7 @@ static HL_INLINE void *hl_inline_alloc_obj( const hl_jit_alloc_data *d, hl_type 
 #ifdef HL_TLAB_STATIC_TLS
 	if( !d->type || block != (size_t)d->block || block < HL_WSIZE ) return hl_alloc_obj(t);
 	const hl_jit_alloc_guard *g = d->guards;
-#define CHECK_GUARD(value,bits,T) if( *(volatile T*)g->address & g->mask ) return hl_jit_alloc_slow(t); g++;
+#define CHECK_GUARD(value,bits,T) if( *(volatile T*)g->address & (bits) ) return hl_jit_alloc_slow(t); g++;
 	HL_TLAB_COMPILED(CHECK_GUARD)
 #undef CHECK_GUARD
 	if( !d->runtime->allocation_ready ) return hl_jit_alloc_slow(t);
