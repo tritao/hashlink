@@ -33,6 +33,8 @@ typedef struct {
 	unsigned char allocated;
 	// The size partition of the page's list (GC_PID_PART), which the census reports by.
 	unsigned char part;
+	// Rounded-up 32-bit reciprocal for exact block-start lookup.
+	uint32_t block_reciprocal;
 	// Creation order. Lists are prepended, so a newer page lies nearer the head.
 	int64_t serial;
 	// mutable

@@ -227,8 +227,9 @@ static gc_pheader *gc_allocator_new_page( int pid, int block, int size, int kind
 	gc_allocator_page_data *p = &ph->alloc;
 
 	p->block_size = block;
+	p->block_reciprocal = UINT32_MAX / (unsigned)block + 1u;
 	p->size_bits = 0;
-	// Power-of-two blocks use shifts for exact pointer lookup.
+	// Interior lookups can shift for power-of-two blocks.
 	while( (unsigned)block > (1U << p->size_bits) )
 		p->size_bits++;
 	if( (unsigned)block != (1U << p->size_bits) )
@@ -1248,18 +1249,13 @@ static void gc_allocator_init() {
 }
 
 static int gc_allocator_get_block_id( gc_pheader *page, void *block ) {
-	int offset = (int)((unsigned char*)block - page->base);
-	int bid;
-	if( page->alloc.size_bits ) {
-		bid = offset >> page->alloc.size_bits;
-		if( bid << page->alloc.size_bits != offset )
-			return -1;
-	} else {
-		bid = offset / page->alloc.block_size;
-		if( bid * page->alloc.block_size != offset )
-			return -1;
-	}
-	if( bid >= page->block_count )
+	// For an exact start, rounding the reciprocal up changes the quotient
+	// by less than one (the offset fits in 32 bits), so the high half is exact.
+	// An interior offset can round up. Reject it by multiplying back after
+	// checking the page bound, which also excludes the incomplete last slot.
+	uint32_t offset = (uint32_t)((unsigned char*)block - page->base);
+	int bid = (int)(((uint64_t)offset * page->alloc.block_reciprocal) >> 32);
+	if( bid >= page->block_count || (uint32_t)bid * page->alloc.block_size != offset )
 		return -1;
 	if( page->alloc.sizes ) {
 		if( bid < page->alloc.first_block )
