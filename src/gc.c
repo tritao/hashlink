@@ -2250,6 +2250,8 @@ HL_API void hl_gc_write_barrier_of( void *address, size_t bytes, const char *fam
 HL_API double hl_gc_trigger_bytes( void ) {
 	if( gc_young_enabled && gc_young_trigger ) return (double)gc_young_trigger;
 	double trigger = gc_stats.pages_total_memory * gc_mark_threshold;
+	if( gc_live_ratio > 0 )
+		trigger = (double)gc_live_bytes * gc_live_ratio;
 	return trigger < gc_min_trigger_bytes ? (double)gc_min_trigger_bytes : trigger;
 }
 
