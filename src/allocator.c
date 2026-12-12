@@ -933,8 +933,9 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 		gc_allocator_page_data *p = &ph->alloc;
 		// Allocation flushes the old marks and makes need_flush false before
 		// reusing slots. Such a page can contain fresh, unmarked live objects.
-		// a young collection empties only pages allocated from since the last one: it unmarks nothing else
-		if( (!deferred || p->need_flush) && (!gc_young_collecting || p->allocated) && gc_page_is_empty(ph) ) {
+		// Only allocated pages can become empty in a young collection. Revisit released pages too:
+		// count them against the retention budget and discard lazy pages that were not reused.
+		if( (!deferred || p->need_flush) && (!gc_young_collecting || p->allocated || ph->released) && gc_page_is_empty(ph) ) {
 			if( GC_PID_PART(gc_empty_pid-1) != GC_LARGE_PART && ph->page_size <= gc_empty_budget-gc_empty_retained ) {
 				gc_empty_retained += ph->page_size;
 				if( ph->released != GC_PAGE_DISCARDED ) {

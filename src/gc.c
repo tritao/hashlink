@@ -260,7 +260,7 @@ static void gc_free_page( gc_pheader *page );
 static hl_semaphore *gc_sweeper_ready = NULL;
 // Set by hl_gc_major: a collection asked for explicitly gives the empty pages back before it returns.
 static bool gc_sweep_in_pause = false;
-// Set under the GC lock only for a normal allocation-triggered major collection.
+// Set under the GC lock for automatic collections eligible for lazy page release.
 static bool gc_allocation_triggered = false;
 enum { GC_PAGE_DISCARDED = 1, GC_PAGE_LAZY_FREE = 2 };
 static void gc_release_page_memory( gc_pheader *ph, bool lazy );
@@ -3028,10 +3028,12 @@ static void gc_check_mark() {
 		// at the points the default collector would collect, each collection costing what is young
 		bool due = gc_young_trigger ? m > gc_young_trigger : m > bytes_limit || b > blocks_limit;
 		if( gc_is_active && (due || gc_stress_due() || (gc_flags & GC_FORCE_MAJOR)) ) {
+			gc_allocation_triggered = due && !gc_young_off_by && !(gc_flags & (GC_FORCE_MAJOR|GC_STRESS));
 			if( (gc_flags & GC_FORCE_MAJOR) || gc_young_full_due() )
 				gc_major();
 			else
 				gc_young_collect();
+			gc_allocation_triggered = false;
 		}
 		return;
 	}
