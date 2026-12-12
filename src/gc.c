@@ -1534,7 +1534,7 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 	int block = GC_SIZES[part];
 	int index = oc * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | kind);
 	gc_tlab_slot *slot = (gc_tlab_slot*)th->gc_tlab + index;
-	if( slot->cur >= slot->end ) {
+	if( !gc_tlab_fixed_available(slot) ) {
 		// A buffer is refilled only once it is exactly used up (or emptied by a collection); a cursor past its end
 		// means blocks were handed out that the free lists never reserved.
 		if( slot->cur != slot->end )
@@ -1828,7 +1828,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 			int index = oc * GC_TLAB_SLOTS + ((part << PAGE_KIND_BITS) | kind);
 			gc_tlab_slot *slot = (gc_tlab_slot*)th->gc_tlab + index;
 			unsigned char *ptr = slot->cur;
-			if( ptr < slot->end ) {
+			if( gc_tlab_fixed_available(slot) ) {
 				slot->cur = ptr + block;
 				gc_tlab_clear(ptr,size,flags,block);
 				gc_note_alloc_type(ptr,t,kind);

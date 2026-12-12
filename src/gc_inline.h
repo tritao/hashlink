@@ -32,6 +32,12 @@ typedef struct {
 	unsigned char *end;
 } gc_tlab_slot;
 
+// Fixed-size runs contain whole blocks. Reset slots have cur == end == NULL.
+// Line pages can have a partial block left and must check the requested size.
+static HL_INLINE bool gc_tlab_fixed_available( const gc_tlab_slot *slot ) {
+	return (uintptr_t)slot->cur < (uintptr_t)slot->end;
+}
+
 #if defined(__linux__) && !defined(__ANDROID__) && defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__))
 #define HL_TLAB_STATIC_TLS
 #endif
@@ -61,8 +67,8 @@ static HL_INLINE void *hl_inline_alloc_prefix( const hl_jit_alloc_data *d, hl_ty
 	hl_thread_info *th = *(hl_thread_info**)((unsigned char*)__builtin_thread_pointer() + d->tls_offset);
 	if( !th || !th->gc_tlab ) return hl_jit_alloc_slow(t);
 	gc_tlab_slot *slot = (gc_tlab_slot*)((unsigned char*)th->gc_tlab + d->slot_offset);
+	if( !gc_tlab_fixed_available(slot) ) return hl_jit_alloc_slow(t);
 	unsigned char *p = slot->cur;
-	if( !p || (uintptr_t)p + block > (uintptr_t)slot->end ) return hl_jit_alloc_slow(t);
 	slot->cur = p + block;
 	memset(p + HL_WSIZE + initialized,0,block - HL_WSIZE - initialized);
 	*(hl_type**)p = d->type;
