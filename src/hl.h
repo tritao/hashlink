@@ -725,6 +725,8 @@ typedef struct {
 	bool (*profile_recording)();
 	/* Writes the embedder's text for an enum or abstract value and answers true, or answers false to let the VM print it. */
 	bool (*value_text)( struct hl_buffer *b, vdynamic *v );
+	/* Enable startup SATB concurrent marking (--gc-concurrent-mark); overridden by HL_GC_CONCURRENT_MARK when set. */
+	bool gc_concurrent_mark;
 } hl_setup_t;
 
 HL_API hl_setup_t hl_setup;

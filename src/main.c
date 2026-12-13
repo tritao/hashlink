@@ -505,6 +505,10 @@ int main(int argc, pchar *argv[]) {
 			profile_count = ptoi(*argv++);
 			continue;
 		}
+		if( pcompare(arg,PSTR("--gc-concurrent-mark")) == 0 ) {
+			hl_setup.gc_concurrent_mark = true;
+			continue;
+		}
 		if( *arg == '-' || *arg == '+' ) {
 			if( first_boot_arg < 0 ) first_boot_arg = argc + 1;
 			// skip value
@@ -522,7 +526,7 @@ int main(int argc, pchar *argv[]) {
 		file = PSTR("hlboot.dat");
 		fchk = pfopen(file,"rb");
 		if( fchk == NULL ) {
-			printf("HL/JIT %d.%d.%d (c)2015-2026 Haxe Foundation\n  Usage : hl [--debug <port>] [--debug-wait] [--diagnostics <port>] [--diagnostics-public] [--diagnostics-wait] <file>\n",HL_VERSION>>16,(HL_VERSION>>8)&0xFF,HL_VERSION&0xFF);
+			printf("HL/JIT %d.%d.%d (c)2015-2026 Haxe Foundation\n  Usage : hl [--debug <port>] [--debug-wait] [--diagnostics <port>] [--diagnostics-public] [--diagnostics-wait] [--gc-concurrent-mark] <file>\n",HL_VERSION>>16,(HL_VERSION>>8)&0xFF,HL_VERSION&0xFF);
 #			ifdef HL_DEBUG
 			printf("  Debug : hl --dump <file> to dump the jit code without running it\n");
 #			endif

@@ -35,7 +35,7 @@
  * Young collections, the card checker, HL_GC_MEASURE, HL_GC_STRESS, HL_GC_FREE_VERIFY, evacuation and line pages keep
  * concurrent marking off. HL_GC_CONCURRENT_LOG=<file> (or 1 for stderr) writes a line per collection.
  *
- * HL_GC_CONCURRENT_MARK=1 turns it on before anything is allocated; hl_gc_set_concurrent_mark turns it on or off later.
+ * HL_GC_CONCURRENT_MARK=1 or --gc-concurrent-mark turns it on before anything is allocated; hl_gc_set_concurrent_mark turns it on or off later.
  * Turning it on then collects once with the world stopped, so that every block allocated before has its bmp bit as if
  * it had been on from the start: what that collection found alive is marked, and nothing is handed out before the
  * allocator marks runs as it hands them out. Code compiled before keeps its barrier (hl_gc_satb_enabled).
@@ -1060,7 +1060,8 @@ static void gc_cm_init( void ) {
 	const char *explicit_mark = getenv("HL_GC_CONCURRENT_EXPLICIT");
 	if( explicit_mark && strcmp(explicit_mark,"0") == 0 ) gc_cm_explicit = false;
 	const char *on = getenv("HL_GC_CONCURRENT_MARK");
-	if( !on || strcmp(on,"1") != 0 ) return;
+	bool enable = (on != NULL && *on != '\0') ? strcmp(on,"1") == 0 : hl_setup.gc_concurrent_mark;
+	if( !enable ) return;
 	const char *off = gc_cm_unavailable();
 	if( off ) {
 		fprintf(stderr,"HL_GC_CONCURRENT_MARK is off with %s\n",off);
