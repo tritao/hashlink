@@ -82,8 +82,51 @@ HL_API void hl_sys_sleep( double t );
 
 static hl_module **cur_modules = NULL;
 static int modules_count = 0;
+static hl_module *string_type_owner = NULL;
 static unsigned long long next_diagnostics_id = 1;
 static hl_mutex *modules_lock = NULL;
+
+static hl_type *module_find_string_type( hl_module *m ) {
+	if( m == NULL || m->code == NULL ) return NULL;
+	for(int i=0;i<m->code->ntypes;i++)
+		if( hl_is_string_type(m->code->types + i) )
+			return m->code->types + i;
+	return NULL;
+}
+
+static void module_refresh_string_type_locked( void ) {
+	// Preserve a process-lifetime String type registered outside module loading.
+	if( hl_string_type != NULL && string_type_owner == NULL )
+		return;
+	hl_module *selected = NULL;
+	hl_type *selected_type = NULL;
+	// Prefer a non-patchable host module: it lives for the process and never blocks child retirement.
+	for(int i=0;i<modules_count;i++) {
+		hl_module *m = cur_modules[i];
+		if( m->patchable || m->retiring ) continue;
+		hl_type *t = module_find_string_type(m);
+		if( t != NULL ) {
+			selected = m;
+			selected_type = t;
+			break;
+		}
+	}
+	// Otherwise pick the newest live patchable module so reloads allocate against the replacement module.
+	if( selected_type == NULL ) {
+		for(int i=modules_count-1;i>=0;i--) {
+			hl_module *m = cur_modules[i];
+			if( m->retiring ) continue;
+			hl_type *t = module_find_string_type(m);
+			if( t != NULL ) {
+				selected = m;
+				selected_type = t;
+				break;
+			}
+		}
+	}
+	string_type_owner = selected;
+	hl_string_type = selected_type;
+}
 
 #if defined(HL_LINUX) || defined(HL_MAC)
 // Signal readers never wait for a thread interrupted while changing the registry.
@@ -1392,6 +1435,7 @@ static void hl_module_add( hl_module *m ) {
 	cur_modules = new_modules;
 	modules_count++;
 	free(old_modules);
+	module_refresh_string_type_locked();
 	hl_module_crash_write_unlock();
 	hl_mutex_release(modules_lock);
 	hl_profile_stream_notify_module(m->diagnostics_id);
@@ -1438,10 +1482,9 @@ static bool module_init_prepare( hl_module *m, int flags ) {
 	return true;
 }
 
-/* What every module's initialization does once its functions have code: string types, constants, the module registry. */
+/* What every module's initialization does once its functions have code: constants and the module registry. */
 static void module_init_publish( hl_module *m ) {
 	int i;
-	for(i=0;i<m->code->ntypes;i++) hl_register_string_type(m->code->types + i);
 	// INIT constants
 	for(i=0;i<m->code->nconstants;i++) {
 		hl_constant *c = m->code->constants + i;
@@ -1933,6 +1976,8 @@ static void module_registry_remove( hl_module *m ) {
 			if( resized != NULL ) cur_modules = resized;
 		}
 	}
+	if( string_type_owner == m )
+		module_refresh_string_type_locked();
 	hl_module_crash_write_unlock();
 	hl_mutex_release(modules_lock);
 }
