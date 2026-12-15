@@ -62,6 +62,8 @@ typedef struct {
 	ereg pref_reg;
 	ereg reg;
 	int_arr reads;
+	// Most values have only one use. Allocate the list only for later uses.
+	int first_read;
 	int read_cur;
 } value_info;
 
@@ -249,12 +251,15 @@ static void live_add( regs_ctx *ctx, values *set, value_info *v ) {
 	if( v->last_read < ctx->live_expiry ) ctx->live_expiry = v->last_read;
 }
 
-static bool reg_is_free( regs_ctx *ctx, ereg r ) {
-	for_iter(values,v,ctx->scratch)
-		if( v->reg == r ) return false;
-	for_iter(values,v2,ctx->persists)
-		if( v2->reg == r ) return false;
-	return true;
+static value_info *live_in( values *set, ereg r ) {
+	for_iter(values,v,*set)
+		if( v->reg == r ) return v;
+	return NULL;
+}
+
+static value_info *regs_current( regs_ctx *ctx, ereg r ) {
+	value_info *v = live_in(&ctx->scratch,r);
+	return v ? v : live_in(&ctx->persists,r);
 }
 
 static void mark_persist_used( regs_ctx *ctx, int mode, ereg r ) {
@@ -270,7 +275,7 @@ static ereg alloc_persist( regs_ctx *ctx, int mode ) {
 	reg_config *cfg = REG_CFG(mode);
 	for(int i=0;i<cfg->npersists;i++) {
 		ereg r = cfg->persist[i];
-		if( !reg_is_free(ctx,r) ) continue;
+		if( regs_current(ctx,r) ) continue;
 		mark_persist_used(ctx, mode, r);
 		return r;
 	}
@@ -283,6 +288,7 @@ static bool live_across_call( regs_ctx *ctx, value_info *v, int from ) {
 }
 
 static int next_use( value_info *v, int pos ) {
+	if( v->first_read >= pos ) return v->first_read;
 	while( v->read_cur < int_arr_count(v->reads) && int_arr_get(v->reads,v->read_cur) < pos )
 		v->read_cur++;
 	return v->read_cur < int_arr_count(v->reads) ? int_arr_get(v->reads,v->read_cur) : INVALID;
@@ -318,7 +324,7 @@ static void regs_alloc_reg( regs_ctx *ctx, value_info *v, bool across_call ) {
 	// lookup available reg
 	int mode = REG_MODE(v->mode);
 	reg_config *cfg = REG_CFG(mode);
-	bool pref_free = !IS_NULL(v->pref_reg) && reg_is_free(ctx,v->pref_reg);
+	bool pref_free = !IS_NULL(v->pref_reg) && !regs_current(ctx,v->pref_reg);
 	if( across_call ) {
 		ereg r;
 		if( pref_free && reg_is_persist(cfg,v->pref_reg) ) {
@@ -338,22 +344,9 @@ static void regs_alloc_reg( regs_ctx *ctx, value_info *v, bool across_call ) {
 		live_add(ctx, &ctx->scratch, v);
 		return;
 	}
-	value_info *first = NULL;
-	int first_cost = -1;
 	for(int i=0;i<cfg->nscratchs;i++) {
 		ereg r = cfg->scratch[i];
-		for_iter(values,v2,ctx->scratch) {
-			if( v2->reg == r ) {
-				int cost = spill_cost(ctx, v2, ctx->cur_op);
-				if( first == NULL || cost > first_cost || (cost == first_cost && v2->tot_reads < first->tot_reads) ) {
-					first = v2;
-					first_cost = cost;
-				}
-				r = UNUSED;
-				break;
-			}
-		}
-		if( !IS_NULL(r) ) {
+		if( !live_in(&ctx->scratch,r) ) {
 			v->reg = r;
 			live_add(ctx, &ctx->scratch, v);
 			return;
@@ -367,7 +360,18 @@ static void regs_alloc_reg( regs_ctx *ctx, value_info *v, bool across_call ) {
 			return;
 		}
 	}
-	// free the oldest scratch reg
+	// Only rank spill candidates once all registers are occupied. Walk them in
+	// configuration order so equal-cost candidates keep the same priority.
+	value_info *first = NULL;
+	int first_cost = -1;
+	for(int i=0;i<cfg->nscratchs;i++) {
+		value_info *used = live_in(&ctx->scratch,cfg->scratch[i]);
+		int cost = spill_cost(ctx,used,ctx->cur_op);
+		if( !first || cost > first_cost || (cost == first_cost && used->tot_reads < first->tot_reads) ) {
+			first = used;
+			first_cost = cost;
+		}
+	}
 	if( !first ) jit_assert();
 	v->reg = first->reg;
 	spill(ctx, first);
@@ -466,24 +470,15 @@ static void regs_write_live( regs_ctx *ctx, ereg *r ) {
 	if( IS_NULL(*r) ) jit_assert();
 	if( !REG_IS_VAL(*r) ) return; // some are injections of native regs at emit
 	value_info *v = VAL_REG(*r);
-	int n = int_arr_count(v->reads);
-	if( n == 0 || int_arr_get(v->reads,n-1) != ctx->cur_op )
-		int_arr_add(v->reads, ctx->cur_op);
+	if( v->first_read < 0 )
+		v->first_read = ctx->cur_op;
+	else if( v->first_read != ctx->cur_op ) {
+		int n = int_arr_count(v->reads);
+		if( n == 0 || int_arr_get(v->reads,n-1) != ctx->cur_op )
+			int_arr_add(v->reads, ctx->cur_op);
+	}
 	regs_loop_liveness(ctx, ctx->cur_block, v, ctx->cur_op);
 }
-
-static value_info *regs_current( regs_ctx *ctx, ereg r ) {
-	for_iter(values,v,ctx->scratch) {
-		if( v->reg == r )
-			return v;
-	}
-	for_iter(values,v2,ctx->persists) {
-		if( v2->reg == r )
-			return v2;
-	}
-	return NULL;
-}
-
 
 static void regs_compute_liveness( regs_ctx *ctx ) {
 	int write_index = 1;
@@ -491,6 +486,8 @@ static void regs_compute_liveness( regs_ctx *ctx ) {
 	hl_type *tret = ctx->jit->fun->type->fun->ret;
 	emit_mode mret = tret->kind == HF32 || tret->kind == HF64 ? M_F64 : M_PTR;
 	ereg ret = REG_CFG(REG_MODE(mret))->ret;
+	int calls = 0;
+	ctx->ncalls[0] = 0;
 	for(int cur_op=0;cur_op<jit->instr_count;cur_op++) {
 		einstr *e = jit->instrs + cur_op;
 		value_info *write = NULL;
@@ -501,6 +498,7 @@ static void regs_compute_liveness( regs_ctx *ctx ) {
 		ctx->cur_op = cur_op;
 		hl_emit_reg_iter(jit,e,ctx,(void*)regs_write_live);
 		if( IS_CALL(e->op) ) {
+			if( e->mode != M_NORET ) calls++;
 			// anticipate register usage in call so we can previlege this assign
 			ereg *r = hl_emit_get_args(jit->emit, e);
 			call_regs regs = {0};
@@ -556,6 +554,7 @@ static void regs_compute_liveness( regs_ctx *ctx ) {
 		default:
 			break;
 		}
+		ctx->ncalls[cur_op + 1] = calls;
 	}
 	// compute reverse phis
 	for(int b=0;b<jit->block_count;b++) {
@@ -644,7 +643,7 @@ static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 		if( ctx->register_phis[0] || ctx->register_phis[1] ) {
 			for(int i=1;i<nvalues;i++) {
 				value_info *v = VAL(i);
-				v->last_read = -1;
+				v->first_read = v->last_read = -1;
 				v->tot_reads = 0;
 				v->pref_reg = UNUSED;
 				int_arr_free(&v->reads);
@@ -656,6 +655,19 @@ static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 			regs_extend_debug_liveness(ctx);
 		}
 	}
+}
+
+// Keep live values in allocation order for spill tie breaks. Removing each expired
+// value separately would search the set again and shift the suffix for every one.
+static int expire_live( values *set, int pos, int next ) {
+	int kept = 0;
+	for_iter(values,v,*set) {
+		if( v->last_read <= pos ) continue;
+		set->values[kept++] = v;
+		if( v->last_read < next ) next = v->last_read;
+	}
+	set->cur = kept;
+	return next;
 }
 
 static void regs_assign_regs( regs_ctx *ctx ) {
@@ -708,20 +720,8 @@ static void regs_assign_regs( regs_ctx *ctx ) {
 		}
 
 		if( cur_op >= ctx->live_expiry ) {
-			int expiry = 0x7FFFFFFF;
-			for_iter_back(values,v,ctx->scratch) {
-				if( v->last_read <= cur_op )
-					values_remove(&ctx->scratch,v);
-				else if( v->last_read < expiry )
-					expiry = v->last_read;
-			}
-			for_iter_back(values,v2,ctx->persists) {
-				if( v2->last_read <= cur_op )
-					values_remove(&ctx->persists,v2);
-				else if( v2->last_read < expiry )
-					expiry = v2->last_read;
-			}
-			ctx->live_expiry = expiry;
+			int expiry = expire_live(&ctx->scratch,cur_op,0x7FFFFFFF);
+			ctx->live_expiry = expire_live(&ctx->persists,cur_op,expiry);
 		}
 
 		if( IS_CALL(e.op) ) {
@@ -760,14 +760,6 @@ static void regs_assign_regs( regs_ctx *ctx ) {
 		switch( e.op ) {
 		case BLOCK:
 			{
-				for_iter_back(values,v,ctx->scratch) {
-					if( v->last_read == cur_op )
-						values_remove(&ctx->scratch,v);
-				}
-				for_iter_back(values,v2,ctx->persists) {
-					if( v2->last_read == cur_op )
-						values_remove(&ctx->persists,v2);
-				}
 				eblock *bl = jit->blocks + e.size_offs;
 				for(int k=0;k<bl->phi_count;k++) {
 					ephi *p = bl->phis + k;
@@ -1319,11 +1311,7 @@ void hl_regs_function( jit_ctx *jit ) {
 	int_arr_free(&ctx->jump_regs);
 	int_arr_free(&ctx->pack_movs);
 	ctx->cur_block = NULL;
-	ctx->ncalls = (int*)hl_zalloc(&jit->falloc,sizeof(int) * (jit->instr_count + 1));
-	for(int i=0;i<jit->instr_count;i++) {
-		einstr *e = jit->instrs + i;
-		ctx->ncalls[i+1] = ctx->ncalls[i] + (IS_CALL(e->op) && e->mode != M_NORET ? 1 : 0);
-	}
+	ctx->ncalls = (int*)hl_malloc(&jit->falloc,sizeof(int) * (jit->instr_count + 1));
 	ctx->call_saved = NULL;
 	ctx->call_weights = NULL;
 	ctx->loop_weights = NULL;
@@ -1340,7 +1328,7 @@ void hl_regs_function( jit_ctx *jit ) {
 		v->reg = UNUSED;
 		v->pref_reg = UNUSED;
 		v->stack_pos = INVALID;
-		v->last_read = -1;
+		v->first_read = v->last_read = -1;
 		v->overwrite = -1;
 		if( i < jit->value_count ) {
 			v->id = i;
