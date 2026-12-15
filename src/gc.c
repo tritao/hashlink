@@ -3779,7 +3779,14 @@ HL_PRIM void hl_jit_write_end_range( void *code, int size ) {
 void *sys_alloc_align( int size, int align );
 void sys_free_align( void *ptr, int size );
 #elif !defined(HL_WIN)
+#ifdef HL_64
+// The conservative stack scan accepts interior pointers. In the low 4 GiB even a
+// zero-extended 32-bit integer can retain a whole object graph. Hint above that
+// range on 64-bit hosts. mmap remains free to choose a different address.
+static void *base_addr = (void*)0x1000000000ULL;
+#else
 static void *base_addr = (void*)0x40000000;
+#endif
 typedef struct _pextra pextra;
 struct _pextra {
 	void *page_ptr;
