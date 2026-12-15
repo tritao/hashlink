@@ -563,7 +563,7 @@ typedef struct {
 	hl_type *at;
 	int size;
 	int capacity; // allocated element capacity; preserves the 16-byte header alignment
-	vbyte *data; // exact backing allocation base; growth never changes the array identity
+	vbyte *data; // backing allocation base or shared type word at zero capacity
 } varray;
 
 // The leading fields of a Haxe `runtime.memory.Span`: `length` elements from `base`, which may lie inside the block

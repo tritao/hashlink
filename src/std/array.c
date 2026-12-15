@@ -34,19 +34,23 @@ static vbyte *hl_array_alloc_storage( hl_type *at, int capacity, void *owner ) {
 	return (vbyte*)storage;
 }
 
+// Keep hl_aptr valid even for zero-length copies. Only this type word is shared, never an element.
+// The first reserve replaces it with private storage before any write.
+static hl_type *empty_storage = &hlt_array_storage;
+
 HL_PRIM varray *hl_alloc_array( hl_type *at, int size ) {
 	int capacity;
 	varray *a;
 	if( size < 0 ) hl_error_kind(HL_ERROR_INVALID_LENGTH, "Invalid array size");
-	// An array made at a size is often never grown (a copy, a map's result, a table sized up front): it gets that size, and
-	// growth adds the headroom (hl_array_reserve).
-	capacity = size < 4 ? 4 : size;
+	// Keep the usual minimum allocation for nonempty arrays. Empty ones may never grow.
+	capacity = size > 0 && size < 4 ? 4 : size;
 	a = (varray*)hl_gc_alloc_gen(&hlt_array, sizeof(varray), MEM_KIND_DYNAMIC | MEM_ZERO);
 	a->t = &hlt_array;
 	a->at = at;
 	a->size = size;
 	a->capacity = capacity;
-	hl_gc_store_ref(&a->data,hl_array_alloc_storage(at, capacity, at->gc_owner),&hlt_bytes);
+	hl_gc_store_ref(&a->data, capacity == 0 ? (vbyte*)&empty_storage :
+		hl_array_alloc_storage(at, capacity, at->gc_owner), &hlt_bytes);
 	return a;
 }
 
@@ -69,9 +73,8 @@ HL_PRIM void hl_array_reserve( varray *a, int capacity ) {
 		hl_gc_copy_values(data + HL_WSIZE, a->data + HL_WSIZE, (size_t)a->size * stride,a->at);
 	hl_gc_store_ref(&a->data,data,&hlt_bytes);
 	a->capacity = next;
-	// The old storage is this array's alone (only this function and a retype set an array's data, each to storage of its
-	// own): it goes back now, not at the next collection.
-	hl_gc_free_block(old);
+	// Only the empty type word is shared. Return private storage immediately.
+	if( old != (vbyte*)&empty_storage ) hl_gc_free_block(old);
 }
 
 HL_PRIM void hl_array_check( varray *a, int index ) {
