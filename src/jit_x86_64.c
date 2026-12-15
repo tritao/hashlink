@@ -312,12 +312,6 @@ static opform OP_FORMS[] = {
 	{ "PREFETCHW", FLAG_DEF64, LONG_RM(0x0F0D,1) },
 };
 
-#ifdef HL_64
-#	define REX()	if( r64 ) B(r64 | 0x40)
-#else
-#	define REX()
-#endif
-
 static const int SIB_MULT[] = {-1, 0, 1, -1, 2, -1, -1, -1, 3};
 
 #define B(v)					ctx->code.values[ctx->code.cur++] = (unsigned char)(v)
@@ -330,22 +324,26 @@ static const int SIB_MULT[] = {-1, 0, 1, -1, 2, -1, -1, -1, 3};
 
 #define BREAK()					B(0xCC)
 
-#define	OP(b)	\
-	if( (b) & 0xFF0000 ) { \
-		B((b)>>16); \
-		if( r64 ) B(r64 | 0x40); /* also in 32 bits mode */ \
-		B((b)>>8); \
-		B(b); \
-	} else { \
-		if( (b) & FLAG_16B ) { \
-			B(0x66); \
-			REX(); \
-		} else {\
-			REX(); \
-		}\
-		if( (b) & FLAG_LONGOP ) B((b)>>8); \
-		B(b); \
+// Space for the instruction is already reserved. Write its prefixes and opcode
+// with one cursor update, keeping any mandatory SSE prefix ahead of REX.
+static INLINE void write_opcode( byte_arr *code, int op, int rex ) {
+	unsigned char *out = code->values + code->cur;
+	if( op & 0xFF0000 ) {
+		*out++ = (unsigned char)(op >> 16);
+		if( rex ) *out++ = (unsigned char)(rex | 0x40);
+		*out++ = (unsigned char)(op >> 8);
+	} else {
+		if( op & FLAG_16B ) *out++ = 0x66;
+#		ifdef HL_64
+		if( rex ) *out++ = (unsigned char)(rex | 0x40);
+#		endif
+		if( op & FLAG_LONGOP ) *out++ = (unsigned char)(op >> 8);
 	}
+	*out++ = (unsigned char)op;
+	code->cur = (int)(out - code->values);
+}
+
+#define OP(b) write_opcode(&ctx->code,b,r64)
 
 struct _code_ctx {
 	jit_ctx *jit;
@@ -546,8 +544,8 @@ typedef struct {
 
 #define ERRIF(v)	if( v ) jit_assert()
 
-static preg make_reg( ereg r, uint64 value ) {
-	preg p;
+static INLINE preg make_reg( ereg r, uint64 value ) {
+	preg p = {0};
 	if( IS_NULL(r) ) {
 		p.kind = RUNUSED;
 		return p;
@@ -558,7 +556,6 @@ static preg make_reg( ereg r, uint64 value ) {
 		return p;
 	}
 	p.reg = REG_REG(r);
-	p.value = REG_VALUE(r);
 	switch( REG_KIND(r) ) {
 	case R_REG:
 		if( p.reg >= 64 ) {
@@ -568,12 +565,14 @@ static preg make_reg( ereg r, uint64 value ) {
 			p.kind = RCPU;
 		break;
 	case R_REG_PTR:
+		p.value = REG_VALUE(r);
 		if( p.reg == RBP )
 			p.kind = RSTACK;
 		else
 			p.kind = RMEM;
 		break;
 	case R_CONST:
+		p.value = REG_VALUE(r);
 		p.kind = RCONST;
 		break;
 	default:
