@@ -650,7 +650,17 @@ static bool validate_function( hl_module *m, hl_patch *patch, patch_layout *layo
 			// The globals a patch added hold constants the compiler never assigns; later code reads them without a barrier.
 			if(p[0]<0||p[0]>=m->code->nglobals-m->code->npatchglobals||!valid_reg(f,p[1])){*error="Invalid global write";return false;}
 			break;
-		case ONull:case OGetThis:case OSetThis:case OToDyn:case OToSFloat:case OToUFloat:case OToInt:case OSafeCast:case OUnsafeCast:case OToVirtual:
+		case OGetThis:case OSetThis: {
+			// The receiver is register zero. Only the value operand is a register; the other indexes its fields.
+			int value = op->opcode == OGetThis ? 0 : 1;
+			if( op->operand_count != 2 || !valid_reg(f,p[value]) || !patch_type_is_class(patch_type_kind(m,patch,f->registers[0])) ||
+				p[1-value] < 0 || p[1-value] >= patch_class_field_total(m,patch,f->registers[0]) ) {
+				*error = "Invalid receiver field access";
+				return false;
+			}
+			break;
+		}
+		case ONull:case OToDyn:case OToSFloat:case OToUFloat:case OToInt:case OSafeCast:case OUnsafeCast:case OToVirtual:
 			if(!valid_reg(f,p[0])||(op->operand_count>1&&!valid_reg(f,p[1]))){*error="Invalid unary operation";return false;}
 			break;
 		case OJTrue:case OJFalse:case OJNull:case OJNotNull:
