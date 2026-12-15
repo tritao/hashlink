@@ -93,6 +93,7 @@ struct _emit_block {
 	int end_pos;
 	int wait_nexts;
 	bool sealed;
+	bool resolving;
 	bool has_inline_alloc;
 	blocks nexts;
 	blocks preds;
@@ -730,16 +731,34 @@ static ereg emit_load_reg_block( emit_ctx *ctx, emit_block *b, vreg *r ) {
 	ereg v = b->written_vars[r->id];
 	if( !IS_NULL(v) )
 		return v;
-	if( !b->sealed ) {
+	if( !b->sealed || b->resolving ) {
 		tmp_phi *p = alloc_phi(ctx,b,r);
 		emit_debug("%sPHI-SEALED %s = R%d\n",phi_prefix(ctx),val_str(p->value,p->mode),r->id);
 		v = p->value;
 	} else if( blocks_count(b->preds) == 1 )
 		v = emit_load_reg_block(ctx, blocks_get(b->preds,0), r);
 	else {
-		tmp_phi *p = alloc_phi(ctx,b,r);
-		store_block_var(ctx,b,r,p->value);
-		v = gather_phis(ctx, p);
+		// If every predecessor carries the same value, no phi is needed. The recursive
+		// lookup follows just this register. A back edge to this block creates a pending
+		// phi above, as for an unsealed block, and we fill it in when the walk returns.
+		b->resolving = true;
+		for_iter(blocks,pred,b->preds) {
+			ereg incoming = emit_load_reg_block(ctx,pred,r);
+			if( !IS_NULL(v) && incoming != v ) {
+				v = UNUSED;
+				break;
+			}
+			v = incoming;
+		}
+		b->resolving = false;
+		ereg pending = b->written_vars[r->id];
+		if( !IS_NULL(pending) )
+			v = gather_phis(ctx, GET_PHI(pending));
+		else if( IS_NULL(v) ) {
+			tmp_phi *p = alloc_phi(ctx,b,r);
+			store_block_var(ctx,b,r,p->value);
+			v = gather_phis(ctx, p);
+		}
 	}
 	store_block_var(ctx,b,r,v);
 	return v;
