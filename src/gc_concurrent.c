@@ -257,12 +257,10 @@ static void gc_cm_wait_cleared( void ) {
 }
 
 /*
-	Whether compiled code shades the value a store overwrites (jit_emit.c), decided once, before any code is compiled:
-	concurrent marking on from the start. Code compiled without it calls hl_gc_write_barrier after its pointer stores,
-	which during a mark shades the values stored; with the remark marking the roots and stacks again, that keeps a mark
-	complete too. Turning concurrent marking on later (hl_gc_set_concurrent_mark) leaves the choice alone, so all compiled
-	code keeps one of the two barriers: a store shading only what it overwrites and another shading only what it stores
-	could together hide a block moved from one to the other.
+	Choose the JIT barrier once, including for code compiled before a runtime toggle. New blocks
+	are black and their initialization needs no barrier under SATB. Shading only the new value of
+	a store would miss a reference moved from an unscanned object into a fresh enum payload:
+	the remark can see the new enum but will never scan it.
 */
 static bool gc_cm_satb_code = false;
 HL_API bool hl_gc_satb_enabled( void ) {
@@ -1008,8 +1006,8 @@ static bool gc_cm_major( void ) {
 	return true;
 }
 
-// What keeps concurrent marking off in this process, or NULL.
-static const char *gc_cm_unavailable( void ) {
+// Fixed process settings determine the barrier used by all JIT code.
+static const char *gc_cm_incompatible( void ) {
 #	ifdef HL_GC_LIFETIME
 	return "lifetime profiling";
 #	endif
@@ -1024,8 +1022,14 @@ static const char *gc_cm_unavailable( void ) {
 	if( gc_measure_level ) return "HL_GC_MEASURE";
 	if( gc_flags & GC_STRESS ) return "HL_GC_STRESS";
 	if( gc_free_verify ) return "HL_GC_FREE_VERIFY";
-	if( gc_move_stress || gc_evac_mode ) return "evacuation";
+	if( gc_move_stress ) return "evacuation";
 	return NULL;
+}
+
+// Evacuation can be disabled at run time, after JIT code has been emitted.
+static const char *gc_cm_unavailable( void ) {
+	if( gc_evac_mode ) return "evacuation";
+	return gc_cm_incompatible();
 }
 
 // Gives every page its second mark bits and turns concurrent marking on: before the first allocation, or once a collection
@@ -1047,6 +1051,7 @@ static void gc_cm_turn_on( void ) {
 }
 
 static void gc_cm_init( void ) {
+	gc_cm_satb_code = gc_cm_incompatible() == NULL;
 	const char *threads = getenv("HL_GC_CONCURRENT_THREADS");
 	if( threads ) {
 		gc_cm_nworkers = atoi(threads);
@@ -1068,7 +1073,6 @@ static void gc_cm_init( void ) {
 		return;
 	}
 	gc_cm_turn_on();
-	gc_cm_satb_code = true;
 }
 
 // The workers, which wait for the first mark: once the collector's locks exist, or when it is turned on later.
