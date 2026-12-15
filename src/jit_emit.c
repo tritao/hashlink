@@ -1039,20 +1039,17 @@ static void emit_managed_barrier(emit_ctx *ctx, ereg dst, int offset, int bytes,
 	patch_jump(ctx,skip);
 }
 /* Concurrent marking (gc_concurrent.c): while a mark runs, the value a pointer store overwrites is shaded, so what
- * the mark's snapshot reached stays marked. The old value is loaded before the store and passed after it, which keeps
- * the call out of the store's way; the process decides once, before any code is compiled, whether to emit it. */
-static void emit_satb_shade(emit_ctx *ctx, ereg old) {
-	emit_test(ctx,LOAD_MEM(LOAD_CONST_PTR(&hl_gc_satb_active),0,&hlt_i32),OJFalse);
-	int skip = emit_jump(ctx,true);
-	emit_native_call(ctx,hl_gc_satb_shade,&old,1,&hlt_void);
-	split_block(ctx);
-	patch_jump(ctx,skip);
-}
+ * the mark's snapshot reached stays marked. Only read the overwritten value during a mark.
+ * A mark starts and ends with the world stopped. Neither path has a safepoint between the test and store. */
 static void emit_managed_store(emit_ctx *ctx, ereg dst, int offset, ereg value, hl_type *type, const char *family) {
 	if( hl_is_ptr(type) && hl_gc_satb_enabled() ) {
+		emit_test(ctx,LOAD_MEM(LOAD_CONST_PTR(&hl_gc_satb_active),0,&hlt_i32),OJFalse);
+		int inactive = emit_jump(ctx,true);
 		ereg old = LOAD_MEM_PTR(dst,offset);
+		emit_native_call(ctx,hl_gc_satb_shade,&old,1,&hlt_void);
+		split_block(ctx);
+		patch_jump(ctx,inactive);
 		STORE_MEM(dst,offset,value);
-		emit_satb_shade(ctx,old);
 		return;
 	}
 	STORE_MEM(dst,offset,value);
