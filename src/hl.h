@@ -968,6 +968,8 @@ HL_API void hl_gc_major( void );
 HL_API void hl_gc_free_block( void *block );
 HL_API void hl_gc_collect( void );
 HL_API void hl_gc_trim( void );
+HL_API bool hl_gc_allow_moving( void );
+HL_API bool hl_gc_compact( double limit );
 /**
  * Live objects of any of `types` (object types), after a full mark. The array is pinned: every collection marks the
  * objects in it, from the moment the world restarts, until `hl_gc_live_instances_release` frees it.

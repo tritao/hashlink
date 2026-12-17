@@ -2495,7 +2495,7 @@ static void gc_free_verify_after_full_mark( void ) {
 static void gc_mark() {
 	gc_young_before_full_mark();
 	gc_allocator_before_mark();
-	if( (gc_move_stress || gc_evac_mode) && !gc_cards_verify )
+	if( (gc_move_stress || gc_evac_mode || gc_compact_count) && !gc_cards_verify )
 		gc_evac_prepare(gc_move_stress != 0);
 	gc_measure_stamps[2] = gc_measure_now();
 	gc_mark_from_roots();
@@ -2773,6 +2773,25 @@ HL_API void hl_gc_major() {
 	gc_global_lock(false);
 	// the pause gave the empty pages back already; malloc's free memory goes back off this thread when there is one
 	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
+}
+
+// hl_gc_major, then moves what the sparsest pages hold together, copying at most `limit` bytes, and gives those pages back
+// (gc_compact_select). Only collects, and returns false, when blocks may not move (hl_gc_allow_moving) or with concurrent
+// marking, which a move would race.
+HL_API bool hl_gc_compact( double limit ) {
+	if( !gc_moving_allowed || gc_cm_enabled || gc_cards_verify ) {
+		hl_gc_major();
+		return false;
+	}
+	gc_global_lock(true);
+	gc_sweep_in_pause = true;
+	gc_major();
+	gc_compact_select(limit);
+	if( gc_compact_count ) gc_major();
+	gc_sweep_in_pause = false;
+	gc_global_lock(false);
+	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
+	return true;
 }
 
 // Unmaps all currently empty GC pages (including any retained empty-page pool) and trims C malloc memory. A concurrent mark
@@ -4626,6 +4645,8 @@ DEFINE_PRIM(_VOID, gc_major, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_free_block, _BYTES);
 DEFINE_PRIM(_VOID, gc_collect, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_trim, _NO_ARG);
+DEFINE_PRIM(_BOOL, gc_allow_moving, _NO_ARG);
+DEFINE_PRIM(_BOOL, gc_compact, _F64);
 DEFINE_PRIM(_F64, gc_trigger_bytes, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_enable, _BOOL);
 DEFINE_PRIM(_VOID, gc_profile, _BOOL);

@@ -229,12 +229,26 @@ HL_API unsigned int hl_gc_identity_hash( void *ptr ) {
 
 static int gc_move_stress;
 
+// Whether hl_gc_compact may move blocks (hl_gc_allow_moving): an object's hash is then recorded, to stay its own when it moves.
+static bool gc_moving_allowed = false;
+// Set once an object's address was given as its hash, which a move would change.
+static bool gc_hashed_by_address = false;
+
+// Lets hl_gc_compact move blocks. False, and nothing may move, when an object was hashed by its address before.
+HL_API bool hl_gc_allow_moving( void ) {
+	if( gc_hashed_by_address ) return false;
+	gc_moving_allowed = true;
+	return true;
+}
+
 // Fast object identity hash for ObjectMap keys (always block starts): skips page/state lookup when blocks cannot move.
 HL_API unsigned int hl_gc_obj_hash( void *ptr ) {
 	if( !ptr ) return 0;
 #ifndef HL_GC_LINES
-	if( !gc_move_stress )
+	if( !gc_move_stress && !gc_moving_allowed ) {
+		if( !gc_hashed_by_address ) gc_hashed_by_address = true;
 		return gc_mix_address(ptr);
+	}
 #endif
 	return hl_gc_identity_hash(ptr);
 }
@@ -964,6 +978,63 @@ static void gc_evac_pre_mark_pin( void ) {
 	free(pin_pages);
 }
 
+/*
+	Compaction (hl_gc_compact). Survivors of a phase lie a few to a page, and a page goes back only once it is empty. Right
+	after a full collection the marks tell what each page holds, so a second one moves what the sparsest pages hold together
+	and gives those pages back. It copies at most the caller's limit, as the copies are mapped before the pages they leave are
+	released. A page over half full is left alone: copying it costs more than the space it frees is worth.
+*/
+#define GC_COMPACT_MAX_PCT 50
+
+static gc_pheader **gc_compact_pages = NULL;
+static int gc_compact_count = 0;
+
+typedef struct {
+	gc_pheader *page;
+	int live;
+	int pct;
+} gc_compact_page;
+
+static int gc_compact_order( const void *a, const void *b ) {
+	return ((const gc_compact_page*)a)->pct - ((const gc_compact_page*)b)->pct;
+}
+
+// Chooses the pages the next collection empties, the sparsest first, from the marks of the one that just ended.
+static void gc_compact_select( double limit ) {
+	int count = 0, cap = 1024;
+	gc_compact_page *all = (gc_compact_page*)malloc(sizeof(gc_compact_page) * (size_t)cap);
+	if( !all ) out_of_memory("gc compact");
+	GC_EACH_PAGE(ph) {
+		if( !ph->bmp || ph->released ) continue;
+		if( ph->page_kind != MEM_KIND_DYNAMIC && ph->page_kind != MEM_KIND_NOPTR ) continue;
+		if( ph->owner_class == GC_UNREWRITABLE_CLASS || gc_allocator_page_part(ph) == GC_LARGE_PART ) continue;
+		int live = (int)gc_allocator_marked_bytes(ph,ph->bmp);
+		int pct = (int)((int64)live * 100 / ph->page_size);
+		if( live == 0 || pct > GC_COMPACT_MAX_PCT ) continue;
+		if( count == cap ) {
+			cap *= 2;
+			all = (gc_compact_page*)realloc(all, sizeof(gc_compact_page) * (size_t)cap);
+			if( !all ) out_of_memory("gc compact");
+		}
+		all[count].page = ph;
+		all[count].live = live;
+		all[count++].pct = pct;
+	}
+	qsort(all, (size_t)count, sizeof(gc_compact_page), gc_compact_order);
+	double copied = 0;
+	int chosen = 0;
+	while( chosen < count && copied + all[chosen].live <= limit )
+		copied += all[chosen++].live;
+	if( chosen > 0 ) {
+		gc_compact_pages = (gc_pheader**)malloc(sizeof(gc_pheader*) * (size_t)chosen);
+		if( !gc_compact_pages ) out_of_memory("gc compact");
+		for(int i = 0; i < chosen; i++)
+			gc_compact_pages[i] = all[i].page;
+	}
+	gc_compact_count = chosen;
+	free(all);
+}
+
 static void gc_evac_prepare( bool stress_all ) {
 	bool log_stats = (gc_evac_mode >= 2 || gc_move_stress >= 2);
 	double t0 = log_stats ? hl_sys_time() : 0.0;
@@ -990,6 +1061,13 @@ static void gc_evac_prepare( bool stress_all ) {
 			free(cands);
 			return;
 		}
+	} else if( gc_compact_count > 0 ) {
+		cands = gc_compact_pages;
+		cand_count = gc_compact_count;
+		for(int i = 0; i < cand_count; i++)
+			cands[i]->evac_cand = 1;
+		gc_compact_pages = NULL;
+		gc_compact_count = 0;
 	} else {
 		cand_count = gc_evac_select_candidates_pre_mark(&cands);
 		if( cand_count == 0 ) return;

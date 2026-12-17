@@ -1665,6 +1665,9 @@ typedef struct {
 	int limit;
 } gc_evac_cursor;
 static gc_evac_cursor gc_evac_cursors[GC_MAX_MARK_THREADS][GC_PAGE_CLASSES][4];
+// By mark thread and page list, the run of fixed-size blocks the thread copies into without the lock, for one evacuation.
+static gc_evac_cursor *gc_evac_runs = NULL;
+#define GC_EVAC_RUN_BYTES 8192
 static gc_pheader *gc_evac_free_pool = NULL;
 
 // Moves already-empty resident line pages into gc_evac_free_pool so Pass 2 can reuse them
@@ -1707,6 +1710,8 @@ static void gc_allocator_evac_drain_pool( void ) {
 
 static void gc_allocator_evac_begin( void ) {
 	memset(gc_evac_cursors, 0, sizeof(gc_evac_cursors));
+	gc_evac_runs = (gc_evac_cursor*)calloc((size_t)GC_MAX_MARK_THREADS * GC_PAGE_SLOTS, sizeof(gc_evac_cursor));
+	if( !gc_evac_runs ) out_of_memory("gc evac runs");
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_evac_saved_pages[pid] = gc_pages[pid];
 		gc_pages[pid] = NULL;
@@ -1770,6 +1775,26 @@ static HL_INLINE void *gc_allocator_alloc_evac_tid( int tid, int *size, int page
 		return c->page->base + (size_t)bid * GC_SIZES[GC_LINES_PART];
 	}
 #endif
+	int bytes = *size + ((-*size) & (GC_ALIGN - 1));
+	if( bytes <= GC_SIZES[GC_FIXED_PARTS-1] && page_kind != MEM_KIND_FINALIZER ) {
+		int part = GC_FIXED_PART(bytes), block = GC_SIZES[part];
+		gc_evac_cursor *run = gc_evac_runs + (size_t)tid * GC_PAGE_SLOTS + GC_PID(oc, part, page_kind);
+		if( run->bid == run->limit ) {
+			int got = 0;
+			lock_fn();
+			gc_alloc_for_evacuation = true;
+			void *first = gc_allocator_alloc_run(oc, part, page_kind, GC_EVAC_RUN_BYTES / block, &got, true);
+			gc_alloc_for_evacuation = false;
+			run->page = GC_GET_PAGE(first);
+			run->bid = gc_allocator_get_block_id(run->page, first);
+			run->limit = run->bid + got;
+			unlock_fn();
+		}
+		*out_page = run->page;
+		*out_bid = run->bid;
+		*size = block;
+		return gc_allocator_block(run->page, run->bid++);
+	}
 	lock_fn();
 	gc_alloc_for_evacuation = true;
 	void *ptr = gc_allocator_alloc(size, page_kind, oc);
@@ -1785,6 +1810,9 @@ static HL_INLINE void *gc_allocator_alloc_evac_tid( int tid, int *size, int page
 
 static void gc_allocator_evac_end( void ) {
 	memset(gc_evac_cursors, 0, sizeof(gc_evac_cursors));
+	// the blocks left of the runs were never marked, so the pages' next flush frees them
+	free(gc_evac_runs);
+	gc_evac_runs = NULL;
 	for(int pid=0;pid<GC_PAGE_SLOTS;pid++) {
 		gc_pheader *evac = gc_pages[pid];
 		gc_pheader *old = gc_evac_saved_pages[pid];
