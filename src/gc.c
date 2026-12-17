@@ -1944,7 +1944,12 @@ static int64 gc_min_trigger_bytes = 64 << 20;
 // a growing live set drag ever more garbage along; a live-sized one bounds the peak at about (1 + ratio) times live.
 static double gc_live_ratio = 0;
 
-// What the last major collection found alive, in bytes (measured only when `gc_live_ratio` is set).
+// When positive, a collection starts once what the last one found alive and what was allocated since come to this many bytes,
+// however the two divide: a fixed trigger collects early while little is alive, when it frees the least memory for its time,
+// and late when much is, where the peak is. Past it the live ratio and the least trigger decide.
+static double gc_heap_target = 0;
+
+// What the last major collection found alive, in bytes (measured only when `gc_live_ratio` or `gc_heap_target` is set).
 static int64 gc_live_bytes = 0;
 // The bytes of the blocks marked after the last mark, counted for young collections and HL_GC_MEASURE only.
 static int64 gc_marked_bytes = 0;
@@ -2332,11 +2337,21 @@ HL_API void hl_gc_write_barrier_of( void *address, size_t bytes, const char *fam
 	else if( gc_measure_level >= 2 ) gc_measure_store(address,bytes);
 }
 
+// Whether what is alive decides when the next collection starts, instead of the heap's size.
+static bool gc_sized_by_live( void ) {
+	return gc_live_ratio > 0 || gc_heap_target > 0;
+}
+
+static double gc_live_trigger( void ) {
+	double ratio = (double)gc_live_bytes * gc_live_ratio, left = gc_heap_target - (double)gc_live_bytes;
+	return left > ratio ? left : ratio;
+}
+
 HL_API double hl_gc_trigger_bytes( void ) {
 	if( gc_young_enabled && gc_young_trigger ) return (double)gc_young_trigger;
 	double trigger = gc_stats.pages_total_memory * gc_mark_threshold;
-	if( gc_live_ratio > 0 )
-		trigger = (double)gc_live_bytes * gc_live_ratio;
+	if( gc_sized_by_live() )
+		trigger = gc_live_trigger();
 	if( trigger < gc_min_trigger_bytes ) trigger = (double)gc_min_trigger_bytes;
 	if( gc_young_budget && gc_young_budget < trigger ) return (double)gc_young_budget;
 	return trigger;
@@ -2577,7 +2592,7 @@ static void gc_major() {
 	dt = TIMESTAMP() - time;
 	gc_stats.mark_count++;
 	gc_stats.mark_time += dt;
-	if( gc_live_ratio > 0 ) {
+	if( gc_sized_by_live() ) {
 		// Sweeping is lazy, so the pages' free space already reflects this mark.
 		gc_stats.free_memory = 0;
 		gc_iter_pages(count_free_memory);
@@ -3127,9 +3142,9 @@ static void gc_check_mark() {
 	int64 b = gc_stats.allocation_count - gc_stats.last_mark_allocs;
 	int64 bytes_limit = (int64)(gc_stats.pages_total_memory * gc_mark_threshold);
 	int64 blocks_limit = (int64)(gc_stats.pages_blocks * gc_mark_threshold);
-	if( gc_live_ratio > 0 ) {
+	if( gc_sized_by_live() ) {
 		// Sized by what is alive: the block count, which the heap's size inflates the same way, does not start one.
-		bytes_limit = (int64)(gc_live_bytes * gc_live_ratio);
+		bytes_limit = (int64)gc_live_trigger();
 		blocks_limit = INT64_MAX;
 	}
 	if( bytes_limit < gc_min_trigger_bytes ) bytes_limit = gc_min_trigger_bytes;
@@ -4087,6 +4102,15 @@ HL_PRIM double hl_gc_get_live_ratio() {
 	return gc_live_ratio;
 }
 
+// The bytes alive and allocated since at which a collection starts; 0 for none.
+HL_PRIM void hl_gc_set_heap_target( double bytes ) {
+	gc_heap_target = bytes < 0 ? 0 : bytes;
+}
+
+HL_PRIM double hl_gc_get_heap_target() {
+	return gc_heap_target;
+}
+
 // Whether sparse line pages are evacuated during full collections (HL_GC_EVAC at startup).
 HL_PRIM void hl_gc_set_evacuation( bool enabled ) {
 #ifdef HL_GC_LINES
@@ -4662,6 +4686,8 @@ DEFINE_PRIM(_VOID, gc_set_mark_threshold, _F64);
 DEFINE_PRIM(_VOID, gc_set_min_trigger, _F64);
 DEFINE_PRIM(_F64, gc_get_min_trigger, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_set_live_ratio, _F64);
+DEFINE_PRIM(_VOID, gc_set_heap_target, _F64);
+DEFINE_PRIM(_F64, gc_get_heap_target, _NO_ARG);
 DEFINE_PRIM(_F64, gc_get_live_ratio, _NO_ARG);
 DEFINE_PRIM(_F64, gc_get_mark_threshold, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_set_evacuation, _BOOL);
