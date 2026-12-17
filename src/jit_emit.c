@@ -2616,9 +2616,11 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 					STORE(dst,emit_gen_ext(ctx,BINOP,check_args[0],check_args[1],hl_type_mode(dst->t),OJitArrayGet));
 					break;
 				}
-#endif
+				ereg data = OFFSET(emit_gen_ext(ctx,BINOP,check_args[0],check_args[1],M_PTR,OJitArrayCheck), UNUSED, 0, HL_WSIZE);
+#else
 				emit_native_call(ctx, hl_array_check, check_args, 2, &hlt_void);
 				ereg data = OFFSET(LOAD_MEM_PTR(LOAD(ra), offsetof(varray,data)), UNUSED, 0, HL_WSIZE);
+#endif
 				ereg pos = OFFSET(data, LOAD(rb), hl_type_size(dst->t), 0);
 				STORE(dst, LOAD_MEM(pos,0,dst->t));
 			}
@@ -2639,8 +2641,12 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 				emit_managed_copy(ctx,pos,0,LOAD(rb),0,osize,rb->t,!isPtr,"OSetArray");
 			} else  {
 				ereg check_args[2] = { LOAD(dst), LOAD(ra) };
+#if defined(__x86_64__) || defined(_M_X64)
+				ereg data = OFFSET(emit_gen_ext(ctx,BINOP,check_args[0],check_args[1],M_PTR,OJitArrayCheck), UNUSED, 0, HL_WSIZE);
+#else
 				emit_native_call(ctx, hl_array_check, check_args, 2, &hlt_void);
 				ereg data = OFFSET(LOAD_MEM_PTR(LOAD(dst), offsetof(varray,data)), UNUSED, 0, HL_WSIZE);
+#endif
 				ereg pos = OFFSET(data, LOAD(ra), hl_type_size(rb->t), 0);
 				emit_managed_store(ctx,pos,0,LOAD(rb),rb->t,"OSetArray");
 			}

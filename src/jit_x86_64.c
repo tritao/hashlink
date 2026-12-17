@@ -1155,6 +1155,26 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			if( d != out ) emit_mov(ctx,out,d,mode);
 		}
 		return;
+	case OJitArrayCheck:
+		{
+			// Bounds-check (unsigned)index < array->size and return array->data for OSetArray and non-fused OGetArray.
+			ereg array = a, index = b;
+			bool save_index = !IS_REG(index);
+			ereg index_tmp = out == R(RAX) ? R(RCX) : R(RAX);
+			if( !IS_REG(array) || save_index ) { emit_mov(ctx,RTMP,array,M_PTR); array = RTMP; }
+			if( save_index ) {
+				EMIT(_PUSH,index_tmp,UNUSED,M_PTR);
+				emit_mov(ctx,index_tmp,index,M_I32); index = index_tmp;
+			}
+			EMIT(_CMP,index,MK_ADDR(REG_REG(array),(int)offsetof(varray,size)),M_I32);
+			B(0x0F); B(0x83);
+			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,byte_count(ctx->code)); W(0);
+			ereg d = IS_REG(out) ? out : RTMP;
+			emit_mov(ctx,d,MK_ADDR(REG_REG(array),(int)offsetof(varray,data)),M_PTR);
+			if( save_index ) EMIT(_POP,index_tmp,UNUSED,M_PTR);
+			if( d != out ) emit_mov(ctx,out,d,M_PTR);
+		}
+		return;
 	case OJitStringLength:
 		{
 			// Matches haxeon_runtime@__string_length: returns 0 if value == NULL, else value->length.
