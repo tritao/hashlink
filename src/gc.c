@@ -2791,10 +2791,10 @@ HL_API void hl_gc_major() {
 }
 
 // hl_gc_major, then moves what the sparsest pages hold together, copying at most `limit` bytes, and gives those pages back
-// (gc_compact_select). Only collects, and returns false, when blocks may not move (hl_gc_allow_moving) or with concurrent
-// marking, which a move would race.
+// (gc_compact_select). Only collects, and returns false, when blocks may not move (hl_gc_allow_moving). The world stays stopped
+// with concurrent marking too, which then starts over from marks as a collection with the world stopped leaves them.
 HL_API bool hl_gc_compact( double limit ) {
-	if( !gc_moving_allowed || gc_cm_enabled || gc_cards_verify ) {
+	if( !gc_moving_allowed || gc_cards_verify ) {
 		hl_gc_major();
 		return false;
 	}
