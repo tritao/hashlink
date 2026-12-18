@@ -1163,19 +1163,6 @@ static void regs_emit_instrs( regs_ctx *ctx ) {
 				if( e.a != ret )
 					regs_emit_mov(ctx, ret, e.a, e.mode);
 			}
-			if( ctx->jit->cfg.clear_stack_on_return && stack_offset ) {
-				// A conservative stack scan can retain a managed value from a
-				// returned JIT frame until the caller reuses its slots. Clear the
-				// local frame while SP still addresses its bottom; saved registers
-				// and FP/LR live above stack_offset.
-				int clear = 0;
-				while( clear + HL_WSIZE <= stack_offset ) {
-					regs_emit(ctx,UNUSED,STORE,ctx->jit->cfg.stack_reg,MK_CONST(0),M_PTR,clear);
-					clear += HL_WSIZE;
-				}
-				if( clear < stack_offset )
-					regs_emit(ctx,UNUSED,STORE,ctx->jit->cfg.stack_reg,MK_CONST(0),M_I32,clear);
-			}
 #			ifdef WIN64_UNWIND_TABLES
 			// if we have our stack offset just after a call, the unwind algorithm
 			// will subtract and create invalid stack frame. this is because we do
@@ -1191,6 +1178,20 @@ static void regs_emit_instrs( regs_ctx *ctx ) {
 			}
 			{
 				int epilog_start = ctx->emit_pos;
+				if( ctx->jit->cfg.clear_stack_on_return && stack_offset ) {
+					// A conservative stack scan can retain a managed value from a
+					// returned JIT frame until the caller reuses its slots. Clear the
+					// local frame while SP still addresses its bottom; saved registers
+					// and FP/LR live above stack_offset. The epilog is shared, so a
+					// function clears its frame in one place however many returns it has.
+					int clear = 0;
+					while( clear + HL_WSIZE <= stack_offset ) {
+						regs_emit(ctx,UNUSED,STORE,ctx->jit->cfg.stack_reg,MK_CONST(0),M_PTR,clear);
+						clear += HL_WSIZE;
+					}
+					if( clear < stack_offset )
+						regs_emit(ctx,UNUSED,STORE,ctx->jit->cfg.stack_reg,MK_CONST(0),M_I32,clear);
+				}
 				if( jit->cfg.stack_stores ) {
 					for(int i=persist_count-1;i>=0;i--)
 						regs_emit_mov(ctx,persist_reg(ctx,i),persist_slot_addr(ctx,i),persist_mode(ctx,i));
