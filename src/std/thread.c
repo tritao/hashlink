@@ -1338,6 +1338,20 @@ HL_PRIM void *hl_atomic_store_ptr(void **a, void *value) {
 #endif
 }
 
+/*
+	Orders what the calling thread wrote before the call ahead of what it writes after it, as every other thread sees them:
+	a thread that reads a pointer stored after the fence reads what the block it points to was given before it. For a block
+	one thread fills and then shows to readers that take no lock.
+*/
+HL_PRIM void hl_memory_fence(void) {
+#if defined(HL_GCC_ATOMICS)
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#elif defined(HL_VCC_ATOMICS)
+  volatile long fence = 0;
+  _InterlockedExchange(&fence, 1);
+#endif
+}
+
 DEFINE_PRIM(_I32, atomic_add32, _REF(_I32) _I32)
 DEFINE_PRIM(_I32, atomic_sub32, _REF(_I32) _I32)
 DEFINE_PRIM(_I32, atomic_and32, _REF(_I32) _I32)
@@ -1351,3 +1365,4 @@ DEFINE_PRIM(_I32, atomic_load32, _REF(_I32))
 DEFINE_PRIM(_DYN, atomic_load_ptr, _REF(_DYN))
 DEFINE_PRIM(_I32, atomic_store32, _REF(_I32) _I32)
 DEFINE_PRIM(_DYN, atomic_store_ptr, _REF(_DYN) _DYN)
+DEFINE_PRIM(_VOID, memory_fence, _NO_ARG)
