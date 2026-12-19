@@ -3,11 +3,16 @@
 
 	hl_gc_census(label) collects and prints to stderr, one `census <label> ...` line per entry:
 	- per size class: pages, bytes mapped, bytes resident (Linux and macOS), bytes live, bytes in pages with nothing live;
+	- per size class and page kind (`kind`), the same without the last, and the pages at most half full with what they
+	  hold: a compaction moves blocks of the dynamic and pointer-free kinds only, out of pages at most half full, so
+	  space a raw or finalizer kind holds sparse stays until its pages empty;
 	- live bytes by type;
 	- what a mark reads, by type (`scan`): the bytes of the words it reads in the blocks it scans, with the scanned and
 	  unscanned totals before the lists;
 	- live bytes by nearest owner: arrays, maps, strings, closures and untyped blocks are charged to the closest block on
 	  their path from the roots that is none of these (an `IrBlock`'s instruction array is charged to the `IrBlock`);
+	- the same for the blocks of the raw kind alone (`rawowner`): a collection reads them word by word, so what they point
+	  to cannot move, and a compaction leaves the pages of those blocks as they are;
 	- live bytes by root path: the first owners on a breadth-first path from the roots, with the fields that lead to them,
 	  to a depth of HL_GC_CENSUS_DEPTH (4 unless set, at most 16: `stack > Compiler.state > SessionState.modules >
 	  ModuleState`), each path that holds at least HL_GC_CENSUS_PATH_MIN bytes (1 MB unless set; 0 lists them all). A
@@ -228,13 +233,20 @@ static void gc_census_walk( const char *label ) {
 	int64 part_pages[GC_PARTITIONS] = {0}, part_bytes[GC_PARTITIONS] = {0}, part_res[GC_PARTITIONS] = {0}, part_live[GC_PARTITIONS] = {0}, part_empty[GC_PARTITIONS] = {0};
 	int64 live_blocks = 0;
 	int64 group_bytes[GC_LIFETIME_CLASSES] = {0}, group_live[GC_LIFETIME_CLASSES] = {0};
+	int64 kind_pages[GC_PARTITIONS][4] = {{0}}, kind_bytes[GC_PARTITIONS][4] = {{0}}, kind_res[GC_PARTITIONS][4] = {{0}}, kind_live[GC_PARTITIONS][4] = {{0}};
+	int64 sparse_pages[GC_PARTITIONS][4] = {{0}}, sparse_bytes[GC_PARTITIONS][4] = {{0}}, sparse_live[GC_PARTITIONS][4] = {{0}};
 	GC_EACH_PAGE(ph) {
 		int part = gc_allocator_page_part(ph);
+		int kind = ph->page_kind & 3;
+		int64 resident = cs_resident(ph->base,ph->page_size);
+		kind_pages[part][kind]++;
+		kind_bytes[part][kind] += ph->page_size;
+		kind_res[part][kind] += resident;
 		int group = ph->owner_class - GC_LIFETIME_FIRST;
 		if( group >= 0 && group < GC_LIFETIME_CLASSES ) group_bytes[group] += ph->page_size;
 		part_pages[part]++;
 		part_bytes[part] += ph->page_size;
-		part_res[part] += cs_resident(ph->base,ph->page_size);
+		part_res[part] += resident;
 		if( ph->bmp == NULL ) continue;
 		int64 live = 0;
 		for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
@@ -243,6 +255,12 @@ static void gc_census_walk( const char *label ) {
 			live_blocks++;
 		}
 		part_live[part] += live;
+		kind_live[part][kind] += live;
+		if( live * 2 <= ph->page_size ) {
+			sparse_pages[part][kind]++;
+			sparse_bytes[part][kind] += ph->page_size;
+			sparse_live[part][kind] += live;
+		}
 		if( group >= 0 && group < GC_LIFETIME_CLASSES ) group_live[group] += live;
 		if( live == 0 ) part_empty[part] += ph->page_size;
 	}
@@ -258,6 +276,13 @@ static void gc_census_walk( const char *label ) {
 	// A lifetime group whose pages hold much more than is live is fragmented: some of its type dies earlier (docs/adr/0037).
 	for(int i=0;i<gc_lifetime_count;i++)
 		fprintf(stderr,"census %s lifetime %s mapped %.1f MB live %.1f MB\n",label,gc_lifetime_names[i],group_bytes[i]/1048576.0,group_live[i]/1048576.0);
+	static const char *kind_names[4] = { "dynamic", "raw", "noptr", "finalizer" };
+	for(int i=0;i<GC_PARTITIONS;i++)
+		for(int kind=0;kind<4;kind++)
+			if( kind_pages[i][kind] )
+				fprintf(stderr,"census %s kind %s class %2d size %5d pages %6lld mapped %8.1f MB resident %8.1f MB live %8.1f MB, half-empty pages %6lld mapped %8.1f MB live %8.1f MB\n",
+					label,kind_names[kind],i,GC_SIZES[i],(long long)kind_pages[i][kind],kind_bytes[i][kind]/1048576.0,kind_res[i][kind]/1048576.0,kind_live[i][kind]/1048576.0,
+					(long long)sparse_pages[i][kind],sparse_bytes[i][kind]/1048576.0,sparse_live[i][kind]/1048576.0);
 	if( getenv("HL_GC_CENSUS_PAGES_ONLY") ) return;
 	cs_cap = live_blocks + live_blocks / 2 + 1024;
 	cs_tab = (cs_slot*)calloc(cs_cap,sizeof(cs_slot));
@@ -269,7 +294,8 @@ static void gc_census_walk( const char *label ) {
 	cs_prefix_hash = (int*)malloc(cs_prefix_hcap * sizeof(int));
 	int ecap = 1 << 16;
 	cs_entry *byType = (cs_entry*)calloc(ecap,sizeof(cs_entry)), *byOwner = (cs_entry*)calloc(ecap,sizeof(cs_entry)), *unreached = (cs_entry*)calloc(ecap,sizeof(cs_entry)), *byScan = (cs_entry*)calloc(ecap,sizeof(cs_entry));
-	if( !cs_tab || !cs_queue || !cs_prefixes || !cs_prefix_hash || !byType || !byOwner || !unreached || !byScan ) {
+	cs_entry *byRawOwner = (cs_entry*)calloc(ecap,sizeof(cs_entry));
+	if( !cs_tab || !cs_queue || !cs_prefixes || !cs_prefix_hash || !byType || !byOwner || !unreached || !byScan || !byRawOwner ) {
 		fprintf(stderr,"census %s: out of memory for the walk\n",label);
 		goto done;
 	}
@@ -301,6 +327,7 @@ static void gc_census_walk( const char *label ) {
 		walked += size;
 		cs_add(byType,ecap,gc_block_type_key(page,block),size);
 		cs_add(byOwner,ecap,here.owner ? here.owner : CS_ROOT_OWNER,size);
+		if( page->page_kind == MEM_KIND_RAW ) cs_add(byRawOwner,ecap,here.owner ? here.owner : CS_ROOT_OWNER,size);
 		cs_prefixes[here.prefix].bytes += size;
 		cs_prefixes[here.prefix].count++;
 		if( !MEM_HAS_PTR(page->page_kind) ) continue;
@@ -349,6 +376,7 @@ static void gc_census_walk( const char *label ) {
 	if( topEnv ) top = atoi(topEnv);
 	cs_print(label,"type",byType,ecap,top);
 	cs_print(label,"owner",byOwner,ecap,top);
+	cs_print(label,"rawowner",byRawOwner,ecap,top < 20 ? top : 20);
 	cs_print(label,"scan",byScan,ecap,top);
 	if( unreachedBytes ) cs_print(label,"unreached",unreached,ecap,top < 20 ? top : 20);
 	// Each path's bytes with its longer paths', deepest first: a path's id is always above its parent's.
@@ -375,7 +403,7 @@ static void gc_census_walk( const char *label ) {
 	}
 	free(incl); free(paths);
 done:
-	free(byType); free(byOwner); free(unreached); free(byScan); free(cs_tab); free(cs_queue); free(cs_prefixes); free(cs_prefix_hash);
+	free(byType); free(byOwner); free(unreached); free(byScan); free(byRawOwner); free(cs_tab); free(cs_queue); free(cs_prefixes); free(cs_prefix_hash);
 	cs_tab = NULL; cs_queue = NULL; cs_prefixes = NULL; cs_prefix_hash = NULL;
 }
 

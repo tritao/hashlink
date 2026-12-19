@@ -577,15 +577,30 @@ static HL_INLINE unsigned char gc_evac_state_load( gc_pheader *tp, int bid ) {
 #endif
 }
 
+// With the statistics on (gc_evac_mode 2), the blocks pinned before the mark and their bytes, by the partition and kind of
+// their page: what a conservative reference keeps where it lies, and so the candidate pages a compaction cannot empty.
+static volatile int gc_evac_pin_blocks[GC_PARTITIONS][4];
+static volatile int64 gc_evac_pin_bytes[GC_PARTITIONS][4];
+
 static HL_INLINE void gc_evac_state_set_pinned( gc_pheader *tp, int bid ) {
 	unsigned char *byte = &tp->evac_state[bid >> 2];
 	int shift = (bid & 3) * 2;
 	unsigned char bits = (unsigned char)(EVAC_PINNED << shift);
 #ifdef HL_VCC
-	_InterlockedOr8((char*)byte, (char)bits);
+	unsigned char before = (unsigned char)_InterlockedOr8((char*)byte, (char)bits);
 #else
-	__atomic_fetch_or(byte, bits, __ATOMIC_RELAXED);
+	unsigned char before = __atomic_fetch_or(byte, bits, __ATOMIC_RELAXED);
 #endif
+	if( gc_evac_mode >= 2 && ((before >> shift) & 3u) == 0 ) {
+		int part = gc_allocator_page_part(tp), kind = tp->page_kind & 3;
+#ifdef HL_VCC
+		_InterlockedExchangeAdd((volatile long*)&gc_evac_pin_blocks[part][kind], 1);
+		_InterlockedExchangeAdd64((volatile __int64*)&gc_evac_pin_bytes[part][kind], gc_allocator_block_bytes(tp, bid));
+#else
+		__atomic_fetch_add(&gc_evac_pin_blocks[part][kind], 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&gc_evac_pin_bytes[part][kind], (int64)gc_allocator_block_bytes(tp, bid), __ATOMIC_RELAXED);
+#endif
+	}
 }
 
 static HL_INLINE unsigned char gc_evac_state_try_claim( gc_pheader *tp, int bid ) {
@@ -1466,6 +1481,14 @@ static void gc_evac_finish( void ) {
 				(t_mark_end - gc_evac_ctx.t_pin) * 1000.0,
 				(t_end - t_mark_end) * 1000.0,
 				((gc_evac_ctx.t_pin - gc_evac_ctx.t_start) + (t_end - t_mark_end)) * 1000.0);
+			for(int part=0;part<GC_PARTITIONS;part++)
+				for(int kind=0;kind<4;kind++)
+					if( gc_evac_pin_blocks[part][kind] ) {
+						fprintf(stderr, "GC-EVAC-PINS,n=%d,class=%d,kind=%d,blocks=%d,bytes=%lld\n", gc_evac_collections, part, kind,
+							gc_evac_pin_blocks[part][kind], (long long)gc_evac_pin_bytes[part][kind]);
+						gc_evac_pin_blocks[part][kind] = 0;
+						gc_evac_pin_bytes[part][kind] = 0;
+					}
 			fflush(stderr);
 		}
 	}
