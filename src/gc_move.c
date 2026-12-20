@@ -998,7 +998,9 @@ static void gc_evac_pre_mark_pin( void ) {
 	after a full collection the marks tell what each page holds, so a second one moves what the sparsest pages hold together
 	and gives those pages back. It copies at most the caller's limit, as the copies are mapped before the pages they leave are
 	released. A page over three quarters full is left alone: copying it costs more than the space it frees is worth. Below
-	that the space adds up: a long-lived heap's survivors leave most of its lost space in pages over half full.
+	that the space adds up: a long-lived heap's survivors leave most of its lost space in pages over half full. The pages
+	chosen are moved only when they give back what the caller asks, a floor in bytes and a part of the heap the collection
+	left: the move is a second collection of the whole heap, which a small or tightly packed one does not repay.
 */
 #define GC_COMPACT_MAX_PCT 75
 
@@ -1015,12 +1017,15 @@ static int gc_compact_order( const void *a, const void *b ) {
 	return ((const gc_compact_page*)a)->pct - ((const gc_compact_page*)b)->pct;
 }
 
-// Chooses the pages the next collection empties, the sparsest first, from the marks of the one that just ended.
-static void gc_compact_select( double limit ) {
+// Chooses the pages the next collection empties, the sparsest first, from the marks of the one that just ended: none when
+// together they would give back less than `least_freed` bytes or `least_fraction` of the heap.
+static void gc_compact_select( double limit, double least_freed, double least_fraction ) {
 	int count = 0, cap = 1024;
+	double heap = 0;
 	gc_compact_page *all = (gc_compact_page*)malloc(sizeof(gc_compact_page) * (size_t)cap);
 	if( !all ) out_of_memory("gc compact");
 	GC_EACH_PAGE(ph) {
+		if( !ph->released ) heap += ph->page_size;
 		if( !ph->bmp || ph->released ) continue;
 		if( ph->page_kind != MEM_KIND_DYNAMIC && ph->page_kind != MEM_KIND_NOPTR ) continue;
 		if( ph->owner_class == GC_UNREWRITABLE_CLASS || gc_allocator_page_part(ph) == GC_LARGE_PART ) continue;
@@ -1037,10 +1042,15 @@ static void gc_compact_select( double limit ) {
 		all[count++].pct = pct;
 	}
 	qsort(all, (size_t)count, sizeof(gc_compact_page), gc_compact_order);
-	double copied = 0;
+	double copied = 0, freed = 0;
 	int chosen = 0;
-	while( chosen < count && copied + all[chosen].live <= limit )
-		copied += all[chosen++].live;
+	while( chosen < count && copied + all[chosen].live <= limit ) {
+		copied += all[chosen].live;
+		freed += all[chosen].page->page_size - all[chosen].live;
+		chosen++;
+	}
+	if( freed < least_freed || freed < least_fraction * heap )
+		chosen = 0;
 	if( chosen > 0 ) {
 		gc_compact_pages = (gc_pheader**)malloc(sizeof(gc_pheader*) * (size_t)chosen);
 		if( !gc_compact_pages ) out_of_memory("gc compact");

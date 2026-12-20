@@ -2791,9 +2791,10 @@ HL_API void hl_gc_major() {
 }
 
 // hl_gc_major, then moves what the sparsest pages hold together, copying at most `limit` bytes, and gives those pages back
-// (gc_compact_select). Only collects, and returns false, when blocks may not move (hl_gc_allow_moving). The world stays stopped
-// with concurrent marking too, which then starts over from marks as a collection with the world stopped leaves them.
-HL_API bool hl_gc_compact( double limit ) {
+// when they free at least `least_freed` bytes and `least_fraction` of the heap (gc_compact_select). Returns whether it moved:
+// it only collects when blocks may not move (hl_gc_allow_moving) or the pages would not give back enough. The world stays
+// stopped with concurrent marking too, which then starts over from marks as a collection with the world stopped leaves them.
+HL_API bool hl_gc_compact( double limit, double least_freed, double least_fraction ) {
 	if( !gc_moving_allowed || gc_cards_verify ) {
 		hl_gc_major();
 		return false;
@@ -2801,12 +2802,13 @@ HL_API bool hl_gc_compact( double limit ) {
 	gc_global_lock(true);
 	gc_sweep_in_pause = true;
 	gc_major();
-	gc_compact_select(limit);
-	if( gc_compact_count ) gc_major();
+	gc_compact_select(limit, least_freed, least_fraction);
+	bool moves = gc_compact_count > 0;
+	if( moves ) gc_major();
 	gc_sweep_in_pause = false;
 	gc_global_lock(false);
 	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
-	return true;
+	return moves;
 }
 
 // Unmaps all currently empty GC pages (including any retained empty-page pool) and trims C malloc memory. A concurrent mark
@@ -4670,7 +4672,7 @@ DEFINE_PRIM(_VOID, gc_free_block, _BYTES);
 DEFINE_PRIM(_VOID, gc_collect, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_trim, _NO_ARG);
 DEFINE_PRIM(_BOOL, gc_allow_moving, _NO_ARG);
-DEFINE_PRIM(_BOOL, gc_compact, _F64);
+DEFINE_PRIM(_BOOL, gc_compact, _F64 _F64 _F64);
 DEFINE_PRIM(_F64, gc_trigger_bytes, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_enable, _BOOL);
 DEFINE_PRIM(_VOID, gc_profile, _BOOL);
