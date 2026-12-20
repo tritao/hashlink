@@ -4,7 +4,7 @@
 	hl_gc_census(label) collects and prints to stderr, one `census <label> ...` line per entry:
 	- per size class: pages, bytes mapped, bytes resident (Linux and macOS), bytes live, bytes in pages with nothing live;
 	- per size class and page kind (`kind`), the same without the last, and the pages at most half full with what they
-	  hold: a compaction moves blocks of the dynamic and pointer-free kinds only, out of pages at most half full, so
+	  hold: a compaction moves blocks of the dynamic and pointer-free kinds only, out of its sparsest pages, so
 	  space a raw or finalizer kind holds sparse stays until its pages empty;
 	- live bytes by type;
 	- what a mark reads, by type (`scan`): the bytes of the words it reads in the blocks it scans, with the scanned and

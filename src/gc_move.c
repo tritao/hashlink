@@ -997,9 +997,10 @@ static void gc_evac_pre_mark_pin( void ) {
 	Compaction (hl_gc_compact). Survivors of a phase lie a few to a page, and a page goes back only once it is empty. Right
 	after a full collection the marks tell what each page holds, so a second one moves what the sparsest pages hold together
 	and gives those pages back. It copies at most the caller's limit, as the copies are mapped before the pages they leave are
-	released. A page over half full is left alone: copying it costs more than the space it frees is worth.
+	released. A page over three quarters full is left alone: copying it costs more than the space it frees is worth. Below
+	that the space adds up: a long-lived heap's survivors leave most of its lost space in pages over half full.
 */
-#define GC_COMPACT_MAX_PCT 50
+#define GC_COMPACT_MAX_PCT 75
 
 static gc_pheader **gc_compact_pages = NULL;
 static int gc_compact_count = 0;
