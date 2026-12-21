@@ -2711,7 +2711,7 @@ static void gc_free_batch_flush( hl_thread_info *t ) {
 	verification, which need a freed block's bits cleared under the lock. False for a block it does not take.
 */
 static bool gc_tlab_take_back( hl_thread_info *t, unsigned char *block ) {
-	if( gc_young_enabled || gc_cards_verify || gc_cm_marking ) return false;
+	if( gc_young_enabled || gc_cards_verify || gc_load_acquire(&gc_cm_marking) ) return false;
 	gc_pheader *ph = GC_GET_PAGE(block);
 	if( !ph || !INPAGE(block,ph) || ph->owner_class > GC_OWNER_CLASSES || ph->page_kind == MEM_KIND_FINALIZER ) return false;
 	int part = gc_allocator_page_part(ph);

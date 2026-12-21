@@ -651,12 +651,12 @@ static HL_INLINE void gc_cm_shade( void *p ) {
 
 // The compiled code's barrier: `old` is the value the store overwrote.
 HL_API void hl_gc_satb_shade( void *old ) {
-	if( old && gc_cm_marking && !gc_cm_test_drop ) gc_cm_shade(old);
+	if( old && gc_load_acquire(&gc_cm_marking) && !gc_cm_test_drop ) gc_cm_shade(old);
 }
 
 // Shades the pointers held in [address, address + bytes) before they are overwritten (gc_write.h).
 HL_API void hl_gc_write_barrier_pre( void *address, size_t bytes ) {
-	if( !gc_cm_marking || !bytes || gc_cm_test_drop ) return;
+	if( !gc_load_acquire(&gc_cm_marking) || !bytes || gc_cm_test_drop ) return;
 	// Only a heap block's slots matter: the roots and stacks are marked again at the remark, and a block without
 	// pointers holds none, whatever its bytes look like.
 	gc_pheader *dp = gc_cm_get_page(address);
@@ -675,7 +675,7 @@ HL_API void hl_gc_write_barrier_pre( void *address, size_t bytes ) {
 
 // The words a C runtime store wrote, shaded after it (hl_gc_record_write).
 static void gc_cm_record( void *address, size_t bytes ) {
-	if( !gc_cm_marking ) return;
+	if( !gc_load_acquire(&gc_cm_marking) ) return;
 	hl_gc_write_barrier_pre(address,bytes);
 }
 
@@ -711,7 +711,7 @@ static void gc_cm_mark_taken( gc_pheader *ph, int bid, int count ) {
 #		if defined(HL_VCC)
 		*(volatile unsigned char*)(bits + (bid >> 3)) = 0xFF;
 #		else
-		__atomic_store_n(bits + (bid >> 3),(unsigned char)0xFF,__ATOMIC_RELAXED);
+		__atomic_store_n(bits + (bid >> 3),(unsigned char)0xFF,__ATOMIC_RELEASE);
 #		endif
 	}
 	if( bid < to ) gc_cm_or_byte(bits + (bid >> 3),(unsigned char)((1 << (to - bid)) - 1));
@@ -867,13 +867,17 @@ static void gc_cm_verify_marks( void ) {
 	int pages = 0;
 	GC_EACH_PAGE(ph) pages++;
 	unsigned char **free_bits = (unsigned char**)calloc(pages ? pages : 1,sizeof(unsigned char*));
-	if( !free_bits ) out_of_memory("concurrent mark verify");
+	unsigned char **snap_bits = (unsigned char**)calloc(pages ? pages : 1,sizeof(unsigned char*));
+	if( !free_bits || !snap_bits ) out_of_memory("concurrent mark verify");
 	int i = 0;
 	GC_EACH_PAGE_INDEXED(ph,i) {
-		free_bits[i] = (unsigned char*)calloc((ph->block_count + 7) >> 3,1);
-		if( !free_bits[i] ) out_of_memory("concurrent mark verify");
+		int nbytes = (ph->block_count + 7) >> 3;
+		free_bits[i] = (unsigned char*)calloc(nbytes,1);
+		snap_bits[i] = (unsigned char*)calloc(nbytes,1);
+		if( !free_bits[i] || !snap_bits[i] ) out_of_memory("concurrent mark verify");
+		memcpy(snap_bits[i],ph->bmp,nbytes);
 		// a page that went back to the OS while empty is free throughout
-		if( ph->released ) memset(free_bits[i],0xFF,(ph->block_count + 7) >> 3);
+		if( ph->released ) memset(free_bits[i],0xFF,nbytes);
 		else gc_allocator_free_bits(ph,free_bits[i]);
 	}
 	for(int k=0;k<gc_cm_unused_count;k++) {
@@ -891,6 +895,7 @@ static void gc_cm_verify_marks( void ) {
 	i = 0;
 	GC_EACH_PAGE_INDEXED(ph,i) {
 		unsigned char *fb = free_bits[i];
+		unsigned char *sb = snap_bits[i];
 		for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
 			int byte = bid >> 3, bit = 1 << (bid & 7);
 			bool reached = (ph->bmp[byte] & bit) != 0, marked = (ph->cm_bmp[byte] & bit) != 0;
@@ -901,12 +906,13 @@ static void gc_cm_verify_marks( void ) {
 			if( misses <= 64 ) {
 				char name[128] = "-";
 				if( ph->page_kind == MEM_KIND_DYNAMIC ) gc_cards_type_name(*(hl_type**)gc_allocator_block(ph,bid),name,sizeof(name));
-				fprintf(stderr,"GC-CM-MISS,cycle=%d,page_kind=%d,type=%s,size=%d\n",gc_cm_cycles + 1,ph->page_kind,name,gc_allocator_block_bytes(ph,bid));
+				fprintf(stderr,"GC-CM-MISS,cycle=%d,page_kind=%d,type=%s,size=%d,snapshot=%d,released=%d\n",gc_cm_cycles + 1,ph->page_kind,name,gc_allocator_block_bytes(ph,bid),(sb[byte] & bit) ? 1 : 0,ph->released ? 1 : 0);
 			}
 		}
 	}
-	for(int k=0;k<pages;k++) free(free_bits[k]);
+	for(int k=0;k<pages;k++) { free(free_bits[k]); free(snap_bits[k]); }
 	free(free_bits);
+	free(snap_bits);
 	gc_cm_verify_misses += misses;
 	if( gc_cm_log ) {
 		fprintf(gc_cm_log,"GC-CM-VERIFY,cycle=%d,misses=%lld,floating=%lld,marked_bytes=%lld,counted_bytes=%lld\n",gc_cm_cycles + 1,
