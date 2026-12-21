@@ -212,6 +212,15 @@ static void gc_cm_clear_bits( void ) {
 static gc_pheader **gc_cm_clear_pages = NULL;
 static int gc_cm_clear_count = 0, gc_cm_clear_max = 0;
 
+static HL_INLINE void gc_cm_store_release( volatile int *flag, int value ) {
+#if defined(__GNUC__)
+	__atomic_store_n(flag,value,__ATOMIC_RELEASE);
+#else
+	gc_release_fence();
+	*flag = value;
+#endif
+}
+
 static void gc_cm_clear_listed( void ) {
 	for(int i=0;i<gc_cm_clear_count;i++) {
 		gc_pheader *ph = gc_cm_clear_pages[i];
@@ -240,7 +249,7 @@ static bool gc_cm_clear_later( void ) {
 		gc_cm_clear_pages[gc_cm_clear_count++] = ph;
 	}
 	gc_cm_lock();
-	gc_cm_clear_state = GC_CM_CLEAR_PENDING;
+	gc_cm_store_release(&gc_cm_clear_state,GC_CM_CLEAR_PENDING);
 	gc_cm_unlock();
 	return true;
 }
@@ -267,10 +276,29 @@ HL_API bool hl_gc_satb_enabled( void ) {
 	return gc_cm_satb_code;
 }
 
+// Lock-free page-map lookup for concurrent mark workers and barriers: pairs with __ATOMIC_RELEASE in gc_page_attach.
+static HL_INLINE gc_pheader *gc_cm_get_page( void *ptr ) {
+	int_val h = gc_hash(ptr);
+#if defined(__GNUC__)
+	gc_pheader **level = __atomic_load_n(&hl_gc_page_map[h >> (GC_MASK_BITS + GC_LEVEL1_BITS)],__ATOMIC_ACQUIRE);
+	return __atomic_load_n(&level[(h >> GC_MASK_BITS) & GC_LEVEL1_MASK],__ATOMIC_ACQUIRE);
+#else
+	gc_pheader **level = hl_gc_page_map[h >> (GC_MASK_BITS + GC_LEVEL1_BITS)];
+	gc_acquire_fence();
+	gc_pheader *page = level[(h >> GC_MASK_BITS) & GC_LEVEL1_MASK];
+	gc_acquire_fence();
+	return page;
+#endif
+}
+
 static HL_INLINE bool gc_cm_bit_set( gc_pheader *page, int bid ) {
 	unsigned char *a = &page->cm_bmp[bid >> 3];
 	unsigned char bit = (unsigned char)(1 << (bid & 7));
+#	if defined(__GNUC__)
+	if( (__atomic_load_n(a,__ATOMIC_RELAXED) & bit) != 0 ) return false;
+#	else
 	if( (*(volatile unsigned char*)a & bit) != 0 ) return false;
+#	endif
 #	if defined(HL_VCC)
 	return ((unsigned)InterlockedOr8((char*)a,(char)bit) & bit) == 0;
 #	else
@@ -342,7 +370,7 @@ static HL_INLINE bool gc_cm_snapshot_block( gc_pheader *page, int bid ) {
 // Marks the block `p` points to (the start of one, or inside one with `interior`), and queues it when it can hold
 // pointers.
 static HL_INLINE void gc_cm_mark_word( gc_cm_local *l, void *p, bool interior ) {
-	gc_pheader *page = GC_GET_PAGE(p);
+	gc_pheader *page = gc_cm_get_page(p);
 	if( !page || !INPAGE(p,page) || !page->cm_bmp ) return;
 #	ifdef GC_INTERIOR_POINTERS
 	int bid = interior ? gc_allocator_get_block_interior(page,&p) : gc_allocator_get_block_id(page,p);
@@ -393,7 +421,7 @@ static void gc_cm_mark_roots( gc_cm_local *l ) {
 	covers. The size a type gives is checked against the page, as a stale word can reach a block of another size.
 */
 static void gc_cm_scan( gc_cm_local *l, void **block ) {
-	gc_pheader *page = GC_GET_PAGE(block);
+	gc_pheader *page = gc_cm_get_page(block);
 	if( !page || !INPAGE(block,page) || !MEM_HAS_PTR(page->page_kind) ) return;
 	size_t offset = (size_t)((unsigned char*)block - page->base);
 	int sbid = gc_allocator_block_index(page,offset);
@@ -456,7 +484,11 @@ static void gc_cm_scan( gc_cm_local *l, void **block ) {
 			block++;
 			continue;
 		}
+#	if defined(__GNUC__)
+		void *p = __atomic_load_n(block,__ATOMIC_RELAXED);
+#	else
 		void *p = *(void* volatile*)block;
+#	endif
 		block++;
 		pos++;
 		if( p ) gc_cm_mark_word(l,p,false);
@@ -497,11 +529,13 @@ static void gc_cm_worker_main( void *param ) {
 		gc_cm_chunk *c;
 		while( true ) {
 			if( gc_cm_clear_state == GC_CM_CLEAR_PENDING ) {
-				gc_cm_clear_state = GC_CM_CLEAR_RUNNING;
+				gc_cm_store_release(&gc_cm_clear_state,GC_CM_CLEAR_RUNNING);
 				gc_cm_unlock();
 				gc_cm_clear_listed();
 				gc_cm_lock();
-				gc_cm_clear_state = GC_CM_CLEAR_NONE;
+				// Release-store pairs with lock-free gc_load_acquire(&gc_cm_clear_state) in gc_cm_wait_cleared
+				// and gc_allocator_sweep_slice so all cleared cm_bmp bytes are visible before state becomes NONE.
+				gc_cm_store_release(&gc_cm_clear_state,GC_CM_CLEAR_NONE);
 				gc_cm_notify();
 				// the empty-page sweep waited for the bits (gc_allocator_sweep_slice)
 				if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready);
@@ -595,7 +629,7 @@ static void gc_cm_discard_work( void ) {
 
 // Shades a value the program overwrote, or stored where only the C runtime's barrier saw it.
 static HL_INLINE void gc_cm_shade( void *p ) {
-	gc_pheader *page = GC_GET_PAGE(p);
+	gc_pheader *page = gc_cm_get_page(p);
 	if( !page || !INPAGE(p,page) || !page->cm_bmp ) return;
 	int bid = gc_allocator_get_block_id(page,p);
 	if( bid < 0 || !gc_cm_snapshot_block(page,bid) || !gc_cm_bit_set(page,bid) ) return;
@@ -625,12 +659,16 @@ HL_API void hl_gc_write_barrier_pre( void *address, size_t bytes ) {
 	if( !gc_cm_marking || !bytes || gc_cm_test_drop ) return;
 	// Only a heap block's slots matter: the roots and stacks are marked again at the remark, and a block without
 	// pointers holds none, whatever its bytes look like.
-	gc_pheader *dp = GC_GET_PAGE(address);
+	gc_pheader *dp = gc_cm_get_page(address);
 	if( !dp || !INPAGE(address,dp) || !MEM_HAS_PTR(dp->page_kind) ) return;
 	uintptr_t from = ((uintptr_t)address) & ~(uintptr_t)(HL_WSIZE - 1);
 	uintptr_t to = (uintptr_t)address + bytes;
 	for(void **p=(void**)from;(uintptr_t)p + HL_WSIZE <= to;p++) {
+#	if defined(__GNUC__)
+		void *v = __atomic_load_n(p,__ATOMIC_RELAXED);
+#	else
 		void *v = *(void* volatile*)p;
+#	endif
 		if( v ) gc_cm_shade(v);
 	}
 }
@@ -643,7 +681,11 @@ static void gc_cm_record( void *address, size_t bytes ) {
 
 // ORs `bits` into a byte of cm_bmp, whose other bits the workers may be setting.
 static HL_INLINE void gc_cm_or_byte( unsigned char *a, unsigned char bits ) {
+#	if defined(__GNUC__)
+	if( (__atomic_load_n(a,__ATOMIC_RELAXED) & bits) == bits ) return;
+#	else
 	if( (*(volatile unsigned char*)a & bits) == bits ) return;
+#	endif
 #	if defined(HL_VCC)
 	InterlockedOr8((char*)a,(char)bits);
 #	else
@@ -753,9 +795,15 @@ static void gc_cm_note_unused( hl_thread_info *t ) {
 }
 
 static void gc_cm_barrier( bool on ) {
-	gc_cm_marking = on;
-	hl_gc_satb_active = on;
-	hl_gc_write_barrier_active = on;
+	int v = on ? 1 : 0;
+	gc_cm_store_release(&gc_cm_marking,v);
+#if defined(__GNUC__)
+	__atomic_store_n(&hl_gc_satb_active,v,__ATOMIC_RELEASE);
+	__atomic_store_n(&hl_gc_write_barrier_active,v,__ATOMIC_RELEASE);
+#else
+	hl_gc_satb_active = v;
+	hl_gc_write_barrier_active = v;
+#endif
 }
 
 static void gc_cm_log_line( bool forced, double remark_ms, double concurrent_ms, int64 allocated ) {

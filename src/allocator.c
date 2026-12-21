@@ -267,6 +267,9 @@ static gc_pheader *gc_allocator_new_page( int pid, int block, int size, int kind
 	if( ph->next_page ) ph->next_page->prev_page = ph;
 	gc_pages[pid] = ph;
 
+	// Publish the page to the lock-free page map only after all allocator metadata is initialized.
+	gc_page_attach(ph);
+
 	return ph;
 }
 

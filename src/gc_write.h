@@ -90,10 +90,27 @@ static HL_INLINE void hl_gc_store_ref(void *slot, void *value, hl_type *type) {
 	(void)type;
 	if( hl_gc_satb_on() ) {
 		void *old;
+#if defined(__GNUC__)
+		if( ((uintptr_t)slot & (sizeof(void*) - 1)) == 0 )
+			old = __atomic_load_n((void**)slot,__ATOMIC_RELAXED);
+		else
+			memcpy(&old,slot,sizeof(old));
+#else
 		memcpy(&old,slot,sizeof(old));
+#endif
 		if( old ) hl_gc_satb_shade(old);
 	}
+	/* Atomic release store prevents pointer tearing against concurrent mark workers and ensures any prior
+	 * object initialization (and SATB pre-barrier) is ordered before publishing `value` on weak-memory CPUs
+	 * like ARM64; compiles to a plain store on x86-64. */
+#if defined(__GNUC__)
+	if( ((uintptr_t)slot & (sizeof(void*) - 1)) == 0 )
+		__atomic_store_n((void**)slot,value,__ATOMIC_RELEASE);
+	else
+		memcpy(slot,&value,sizeof(value));
+#else
 	memcpy(slot,&value,sizeof(value));
+#endif
 	hl_gc_record_write(slot,sizeof(value));
 }
 static HL_INLINE void hl_gc_copy_values(void *dst, const void *src, size_t bytes, hl_type *type) {

@@ -1070,7 +1070,6 @@ static gc_pheader *gc_alloc_page( int size, int kind, int block_count ) {
 	p->page_kind = kind;
 	p->block_count = block_count;
 	gc_stats.pages_allocated++;
-	gc_page_attach(p);
 	return p;
 }
 
