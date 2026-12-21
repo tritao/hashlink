@@ -1625,6 +1625,9 @@ static int gc_allocator_free_block( gc_pheader *ph, int bid ) {
 		return bytes;
 	}
 	if( ph->bmp ) gc_bits_clear(ph->bmp,bid,1);
+#ifdef GC_DEBUG
+	memset(ph->base + bid * p->block_size,0xDD,bytes);
+#endif
 	if( p->need_flush ) {
 		// Not flushed since the last mark, whose bits it will read: unmarked, the block is free at the flush.
 		if( p->sizes ) p->sizes[bid] = 0;
