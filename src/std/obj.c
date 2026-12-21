@@ -380,6 +380,12 @@ HL_PRIM hl_runtime_obj *hl_get_obj_rt( hl_type *ot ) {
 		if( sz > largest_field ) largest_field = sz;
 		if( !t->hasPtr && hl_is_ptr(ft) ) t->hasPtr = true;
 	}
+	// A struct with no fields takes a byte, as in C++ and as the compiler lays a record out: each value has an address of its
+	// own, a box of one is an object, and a struct holding one aligns it.
+	if( ot->kind == HSTRUCT && size == 0 ) {
+		size = 1;
+		if( largest_field == 0 ) largest_field = 1;
+	}
 	t->size = size;
 	t->pad_size = 0;
 	// align size on largest field size to match C, so arr[i].field is always aligned
