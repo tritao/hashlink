@@ -58,6 +58,12 @@ typedef struct {
 
 #define MAX_TMP_ARGS	256
 #define MAX_TRAPS		32
+#define EMIT_DENSE_REGS	256
+
+typedef struct {
+	int reg_id;
+	ereg val;
+} block_var_entry;
 
 typedef struct _linked_inf linked_inf;
 typedef struct _emit_block emit_block;
@@ -97,9 +103,13 @@ struct _emit_block {
 	bool has_inline_alloc;
 	blocks nexts;
 	blocks preds;
-	// The value of each register at the block's end so far, by register id (UNUSED when unknown): read and written on every
-	// variable lookup, so a direct index rather than a search.
+	// The value of each register at the block's end so far, by register id (UNUSED when unknown).
+	// Functions with nregs <= EMIT_DENSE_REGS use a direct array; larger functions use a sparse
+	// open-addressed hash table so JIT memory scales with writes per block instead of nregs * nblocks.
 	ereg *written_vars;
+	block_var_entry *written_table;
+	int written_cap;
+	int written_count;
 	phi_arr phis;
 	emit_block *wait_seal_next;
 };
@@ -450,12 +460,81 @@ static tmp_phi *alloc_phi( emit_ctx *ctx, emit_block *b, vreg *r ) {
 
 static emit_block *alloc_block( emit_ctx *ctx ) {
 	emit_block *b = hl_zalloc(&ctx->jit->falloc, sizeof(emit_block));
-	b->written_vars = (ereg*)hl_zalloc(&ctx->jit->falloc, sizeof(ereg) * ctx->fun->nregs);
 	b->id = blocks_count(ctx->blocks);
 	b->start_pos = ctx->emit_pos;
 	blocks_add(ctx->blocks, b);
 	if( b->id > 0 ) emit_gen_size(ctx, BLOCK, b->id);
 	return b;
+}
+
+static ereg get_block_var( emit_ctx *ctx, emit_block *b, int reg_id ) {
+	if( ctx->fun->nregs <= EMIT_DENSE_REGS )
+		return b->written_vars ? b->written_vars[reg_id] : UNUSED;
+	if( !b->written_table )
+		return UNUSED;
+	unsigned int mask = (unsigned int)(b->written_cap - 1);
+	unsigned int idx = ((unsigned int)reg_id * 2654435761u) & mask;
+	while( true ) {
+		block_var_entry *e = &b->written_table[idx];
+		if( IS_NULL(e->val) )
+			return UNUSED;
+		if( e->reg_id == reg_id )
+			return e->val;
+		idx = (idx + 1) & mask;
+	}
+}
+
+static bool set_block_var( emit_ctx *ctx, emit_block *b, int reg_id, ereg v ) {
+	if( ctx->fun->nregs <= EMIT_DENSE_REGS ) {
+		if( !b->written_vars )
+			b->written_vars = (ereg*)hl_zalloc(&ctx->jit->falloc, sizeof(ereg) * ctx->fun->nregs);
+		if( b->written_vars[reg_id] == v )
+			return false;
+		b->written_vars[reg_id] = v;
+		return true;
+	}
+	if( !b->written_table ) {
+		b->written_cap = 8;
+		b->written_table = (block_var_entry*)hl_zalloc(&ctx->jit->falloc, sizeof(block_var_entry) * b->written_cap);
+	}
+	unsigned int mask = (unsigned int)(b->written_cap - 1);
+	unsigned int idx = ((unsigned int)reg_id * 2654435761u) & mask;
+	while( true ) {
+		block_var_entry *e = &b->written_table[idx];
+		if( IS_NULL(e->val) )
+			break;
+		if( e->reg_id == reg_id ) {
+			if( e->val == v )
+				return false;
+			e->val = v;
+			return true;
+		}
+		idx = (idx + 1) & mask;
+	}
+	if( (b->written_count + 1) * 4 >= b->written_cap * 3 ) {
+		int old_cap = b->written_cap;
+		block_var_entry *old_table = b->written_table;
+		int new_cap = old_cap * 2;
+		block_var_entry *new_table = (block_var_entry*)hl_zalloc(&ctx->jit->falloc, sizeof(block_var_entry) * new_cap);
+		unsigned int new_mask = (unsigned int)(new_cap - 1);
+		for(int i = 0; i < old_cap; i++) {
+			if( IS_NULL(old_table[i].val) )
+				continue;
+			unsigned int nidx = ((unsigned int)old_table[i].reg_id * 2654435761u) & new_mask;
+			while( !IS_NULL(new_table[nidx].val) )
+				nidx = (nidx + 1) & new_mask;
+			new_table[nidx] = old_table[i];
+		}
+		b->written_table = new_table;
+		b->written_cap = new_cap;
+		idx = ((unsigned int)reg_id * 2654435761u) & new_mask;
+		while( !IS_NULL(new_table[idx].val) )
+			idx = (idx + 1) & new_mask;
+	}
+	b->written_table[idx].reg_id = reg_id;
+	b->written_table[idx].val = v;
+	b->written_count++;
+	return true;
 }
 
 static void block_add_pred( emit_ctx *ctx, emit_block *b, emit_block *p ) {
@@ -469,8 +548,7 @@ static void block_add_pred( emit_ctx *ctx, emit_block *b, emit_block *p ) {
 
 static void store_block_var( emit_ctx *ctx, emit_block *b, vreg *r, ereg v ) {
 	if( IS_NULL(v) ) jit_assert();
-	if( b->written_vars[r->id] == v ) return;
-	b->written_vars[r->id] = v;
+	if( !set_block_var(ctx, b, r->id, v) ) return;
 	if( v < 0 ) {
 		tmp_phi *p = GET_PHI(v);
 		p->ref_blocks = link_add(ctx,b->id,b,p->ref_blocks);
@@ -697,7 +775,7 @@ static ereg optimize_phi_rec( emit_ctx *ctx, tmp_phi *p ) {
 	linked_inf *l = p->ref_blocks;
 	while( l ) {
 		emit_block *b = (emit_block*)l->ptr;
-		if( b->written_vars[p->r->id] == p->value )
+		if( get_block_var(ctx, b, p->r->id) == p->value )
 			store_block_var(ctx,b,p->r,same);
 		l = l->next;
 	}
@@ -728,7 +806,7 @@ static ereg gather_phis( emit_ctx *ctx, tmp_phi *p ) {
 }
 
 static ereg emit_load_reg_block( emit_ctx *ctx, emit_block *b, vreg *r ) {
-	ereg v = b->written_vars[r->id];
+	ereg v = get_block_var(ctx, b, r->id);
 	if( !IS_NULL(v) )
 		return v;
 	if( !b->sealed || b->resolving ) {
@@ -751,7 +829,7 @@ static ereg emit_load_reg_block( emit_ctx *ctx, emit_block *b, vreg *r ) {
 			v = incoming;
 		}
 		b->resolving = false;
-		ereg pending = b->written_vars[r->id];
+		ereg pending = get_block_var(ctx, b, r->id);
 		if( !IS_NULL(pending) )
 			v = gather_phis(ctx, GET_PHI(pending));
 		else if( IS_NULL(v) ) {
