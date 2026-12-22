@@ -315,12 +315,6 @@ typedef struct {
 	int size;
 } hl_patch_section;
 
-/* The hash of the text of a file the patch's sections have code in, which their opcode spans name by path alone. */
-typedef struct {
-	char *path;
-	int hash;
-} hl_patch_source;
-
 /*
  * A rename: the function, type or global keyed (module, from) is keyed (module, to) from this patch on, in the slot it
  * has (a closure's environment is renamed with its lambda, and the environment's class value with it).
@@ -332,7 +326,7 @@ typedef struct {
 } hl_patch_rename;
 
 /*
- * HLP 13: the sections a patch replaces and removes, its renames, guards and migrations, which the patch linker links against the
+ * HLP 14: the sections a patch replaces and removes, its renames, guards and migrations, which the patch linker links against the
  * running module's link state (`hl_module_link_patch`) into the tables after them, numbered after the module's own.
  */
 typedef struct {
@@ -377,8 +371,6 @@ typedef struct {
 	/* What the patch linker links against the module's link state into the tables above. */
 	int section_count;
 	hl_patch_section *sections;
-	int source_count;
-	hl_patch_source *sources; /* in order of path */
 	int removed_count;
 	char **removed;
 	int rename_count;
@@ -489,7 +481,7 @@ typedef struct {
 
 /* Reads an HLB file. A sectioned file (HLB 9) goes to hl_code_link; the result is the same dense hl_code either way. */
 HL_EXTERN_C HL_EXPORT hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg );
-/* Reads an HLB file for a module that takes patches: an HLB 9 file keeps its link state (`hl_code.link_state`), which HLP 13
+/* Reads an HLB file for a module that takes patches: an HLB 9 file keeps its link state (`hl_code.link_state`), which HLP 14
    patches link against. */
 HL_EXTERN_C HL_EXPORT hl_code *hl_code_read_patchable( const unsigned char *data, int size, char **error_msg );
 HL_EXTERN_C HL_EXPORT void hl_code_link_state_free( hl_code *c );
@@ -524,7 +516,7 @@ const char* hl_op_name( int op );
 const char *hl_code_function_name( hl_code *code, hl_function *function );
 
 typedef unsigned char h_bool;
-/* Links an HLP 13 patch's sections against the module's link state into the patch's tables, as `hl_patch_read` fills them
+/* Links an HLP 14 patch's sections against the module's link state into the patch's tables, as `hl_patch_read` fills them
    for HLP 11: functions by slot, added functions with the stable ids the loader mints (their slots), types, globals and
    literals after the module's. A function whose linked code is the running one's is left out. False with a message naming
    the section and the key on failure. The additions are tentative until `hl_module_apply_patch` commits them. */

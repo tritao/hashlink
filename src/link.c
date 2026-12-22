@@ -37,7 +37,7 @@
 	3. Code: per section, literal constants deduplicate by content and functions are read with every table operand mapped.
 
 	A module loaded to take patches keeps what the link built (`hl_code_read_patchable`): the keys, the literal, structural
-	and constant tables, and a digest of each function's code. An HLP 13 patch's sections are linked against that state by
+	and constant tables, and a digest of each function's code. An HLP 14 patch's sections are linked against that state by
 	the same three passes (`hl_module_link_patch`), into the runtime's patch: a key the module has keeps its slot, a new key
 	takes the next one, and every entry new to the module is staged after the module's tables until the patch commits.
 */
@@ -55,14 +55,16 @@
 #define LINK_SECTION_CODE 1
 /* Version 2 gives each object and struct type its class id, version 3 the interfaces it implements; version 1 sections (an older
    seed's) still link, without either. */
-#define LINK_SECTION_CODE_VERSION 3
+#define LINK_SECTION_CODE_VERSION 4
 #define LINK_SECTION_LZ4 1
 
 typedef enum { ROLE_STRUCTURAL = 0, ROLE_OWNED = 1, ROLE_SHARED = 2 } link_role;
 /* What a key names. Natives are keyed by (lib, name) and sections by their module path, in the same table. */
-typedef enum { KEY_FUNCTION, KEY_GLOBAL, KEY_TYPE, KEY_NATIVE, KEY_SECTION } link_key_kind;
+/* A declaration of a source file (path, name in the file) has its line as its value and its offset as `extra`; a file the hash of
+   its text. The section of the file places them, and a patch that carries that section places them again (`place`). */
+typedef enum { KEY_FUNCTION, KEY_GLOBAL, KEY_TYPE, KEY_NATIVE, KEY_SECTION, KEY_DECLARATION, KEY_FILE } link_key_kind;
 
-static const char *key_kind_names[] = { "function", "global", "type", "native", "section" };
+static const char *key_kind_names[] = { "function", "global", "type", "native", "section", "declaration", "file" };
 
 typedef struct {
 	const char *s;
@@ -77,19 +79,27 @@ typedef struct {
 	int resolved;
 } link_import;
 
+/* What a section's positions count from (section version 4): a declaration by its file and name, or, with no name, a place. */
+typedef struct {
+	int path, key;
+	/* Its place, once `resolve_anchors` has found a declaration's: the file, the hash of its text, the line and the offset. */
+	int file, hash, line, offset;
+} link_anchor;
+
 typedef struct {
 	link_text path;
 	int offset;
 	const unsigned char *data;
 	int size;
 	unsigned char *decoded;
-	/* The section's code version: 2 carries class ids, 3 implemented interfaces. */
+	/* The section's code version: 2 carries class ids, 3 implemented interfaces, 4 positions counted from anchors. */
 	int version;
 	/* Where pass 2 and pass 3 go on reading. */
 	int types_pos;
 	int code_pos;
 	int nnames, nfimports, ngimports, ntimports, nnatives, ntypes, nglobals, nfunctions;
-	int nints, nfloats, nstrings, nbytes, nconstants, ndebugfiles;
+	int nints, nfloats, nstrings, nbytes, nconstants, ndebugfiles, nanchors;
+	link_anchor *anchors;
 	link_text *names;
 	link_import *fimports, *gimports, *timports, *natives;
 	unsigned char *type_roles;
@@ -180,6 +190,10 @@ typedef struct {
 	int *debug;
 } link_changed;
 
+typedef struct {
+	int entry, value, extra;
+} link_placed;
+
 /*
 	What a patch adds while it is linked, past the module's tables: each entry's index is the module's count plus its place
 	here, and the tables of the link state find it under that index until the patch commits or is dropped (`link_patch_end`).
@@ -202,6 +216,8 @@ struct hl_link_patch {
 	hl_patch_object_field *fields; int nfields, cfields;
 	/* Renamed entries and the members they had. */
 	int *renamed; link_text *renamed_from; int nrenamed;
+	/* The running module's declarations and files the patch places again, with the values they had. */
+	link_placed *placed; int nplaced, cplaced;
 	/* The string indices the type being read names, in the order it names them (`read_type`). */
 	int *trace; int ntrace, ctrace;
 };
@@ -456,6 +472,23 @@ static int key_add( link_ctx *L, link_key_kind kind, link_text module, link_text
 	e->stamp = L->P ? L->P->stamp : 0;
 	table_add(&L->keys, h, L->nentries);
 	return L->nentries++;
+}
+
+/* Gives a declaration or a file its place: a new entry, or another value for one the running module has. */
+static void place( link_ctx *L, link_key_kind kind, link_text path, link_text name, int value, int extra ) {
+	int id = key_find(L, kind, path, name);
+	link_entry *e;
+	if( id < 0 ) { key_add(L, kind, path, name, value, extra); return; }
+	e = L->entries + id;
+	if( L->P && id < L->P->base_entries ) {
+		link_patch *P = L->P;
+		GROW(P->placed, P->nplaced, P->cplaced);
+		P->placed[P->nplaced].entry = id;
+		P->placed[P->nplaced].value = e->value;
+		P->placed[P->nplaced++].extra = e->extra;
+	}
+	e->value = value;
+	e->extra = extra;
 }
 
 // ---- literal tables, deduplicated by content
@@ -1189,11 +1222,71 @@ static void duplicate_export( link_ctx *L, link_section *s, link_key_kind kind, 
 	link_fail(L, "`%.*s` exports %s `" KEY_FMT "` twice", PATH_ARGS(s), key_kind_names[kind], KEY_ARGS(s->path, member));
 }
 
+/*
+	The anchors the section's positions count from, then the declarations of the files it places, each counted from the one before
+	it. A file whose hash is 0 has no snapshot, and its declarations no offsets.
+*/
+static void read_anchors( link_ctx *L, link_section *s, int nplaced ) {
+	static const link_text whole = { "", 0 };
+	s->anchors = (link_anchor*)hl_zalloc(&L->tmp, sizeof(link_anchor) * (s->nanchors + 1));
+	for(int i=0;i<s->nanchors && !L->error;i++) {
+		link_anchor *a = s->anchors + i;
+		int kind = rd_uindex(L);
+		if( kind > 1 ) { malformed(L, "invalid anchor"); return; }
+		a->path = rd_local(L, s->nnames, "invalid name index");
+		a->key = -1;
+		// The files the section can name, one per run of anchors in the same file.
+		if( i == 0 || s->anchors[i-1].path != a->path ) s->ndebugfiles++;
+		if( kind == 0 ) {
+			a->key = rd_local(L, s->nnames, "invalid name index");
+			continue;
+		}
+		a->hash = rd_i32(L);
+		a->line = rd_uindex(L);
+		if( a->hash ) a->offset = rd_uindex(L);
+	}
+	for(int i=0;i<nplaced && !L->error;i++) {
+		link_text path = s->names[rd_local(L, s->nnames, "invalid name index")];
+		int hash = rd_i32(L), count = rd_count(L), line = 1, offset = 0;
+		if( L->error ) return;
+		place(L, KEY_FILE, path, whole, hash, 0);
+		// Positions in no declaration count from the file's start.
+		place(L, KEY_DECLARATION, path, whole, 1, 0);
+		for(int k=0;k<count && !L->error;k++) {
+			link_text name = s->names[rd_local(L, s->nnames, "invalid name index")];
+			line += rd_uindex(L);
+			if( hash ) offset += rd_uindex(L);
+			if( !L->error ) place(L, KEY_DECLARATION, path, name, line, offset);
+		}
+	}
+}
+
+/* The place of each of the section's anchors, once every section has placed its files' declarations. */
+static void resolve_anchors( link_ctx *L, link_section *s ) {
+	static const link_text whole = { "", 0 };
+	for(int i=0;i<s->nanchors;i++) {
+		link_anchor *a = s->anchors + i;
+		link_text path = s->names[a->path];
+		a->file = i && s->anchors[i-1].path == a->path ? s->anchors[i-1].file : intern_file(L, path);
+		if( a->key >= 0 ) {
+			link_text name = s->names[a->key];
+			int id = key_find(L, KEY_DECLARATION, path, name), file = key_find(L, KEY_FILE, path, whole);
+			if( id < 0 || file < 0 ) {
+				link_fail(L, "`%.*s` has code of `%.*s` in %.*s, which no section places", PATH_ARGS(s), name.len, name.s, path.len, path.s);
+				return;
+			}
+			a->line = L->entries[id].value;
+			a->offset = L->entries[id].extra;
+			a->hash = L->entries[file].value;
+		}
+	}
+}
+
 static void read_interface( link_ctx *L, int si ) {
 	link_section *s = L->sections + si;
 	hl_code *c = L->c;
 	static const link_text shared_module = { "", 0 };
-	int kind, version, flags;
+	int kind, version, flags, nplaced = 0;
 	L->cur = si;
 	L->b = s->data;
 	L->size = s->size;
@@ -1238,9 +1331,13 @@ static void read_interface( link_ctx *L, int si ) {
 	s->nstrings = rd_count(L);
 	s->nbytes = rd_count(L);
 	s->nconstants = rd_count(L);
-	s->ndebugfiles = rd_count(L);
+	if( s->version >= 4 ) {
+		s->nanchors = rd_count(L);
+		nplaced = rd_count(L);
+	} else
+		s->ndebugfiles = rd_count(L);
 	if( L->error ) return;
-	if( s->ndebugfiles > 0 && !c->hasdebug ) { malformed(L, "debug files in a file without debug information"); return; }
+	if( s->ndebugfiles + s->nanchors + nplaced > 0 && !c->hasdebug ) { malformed(L, "debug files in a file without debug information"); return; }
 	s->names = rd_string_table(L, s->nnames);
 	s->fimports = read_imports(L, s, s->nfimports, false);
 	s->gimports = read_imports(L, s, s->ngimports, false);
@@ -1394,6 +1491,7 @@ static void read_interface( link_ctx *L, int si ) {
 		if( id < 0 ) id = key_add(L, KEY_NATIVE, n->module, n->member, c->nnatives++, -1);
 		n->resolved = id;
 	}
+	if( s->version >= 4 ) read_anchors(L, s, nplaced);
 	s->types_pos = L->pos;
 }
 
@@ -1597,9 +1695,13 @@ static void read_types( link_ctx *L, int si ) {
 		b.s = (const char*)rd_raw(L, b.len);
 		if( b.s ) s->bmap[i] = intern_bytes(L, b);
 	}
-	strings = rd_string_table(L, s->ndebugfiles);
-	s->dmap = (int*)hl_malloc(&L->tmp, sizeof(int) * (s->ndebugfiles + 1));
-	for(int i=0;i<s->ndebugfiles && !L->error;i++) s->dmap[i] = intern_file(L, strings[i]);
+	if( s->version >= 4 )
+		resolve_anchors(L, s);
+	else {
+		strings = rd_string_table(L, s->ndebugfiles);
+		s->dmap = (int*)hl_malloc(&L->tmp, sizeof(int) * (s->ndebugfiles + 1));
+		for(int i=0;i<s->ndebugfiles && !L->error;i++) s->dmap[i] = intern_file(L, strings[i]);
+	}
 	if( L->error ) return;
 
 	// A structural type refers only to the structural types before it and to definitions, whose slots are known: it is read in
@@ -1862,13 +1964,21 @@ static void read_opcode( link_ctx *L, link_section *s, hl_opcode *o, hl_alloc *f
 	}
 }
 
-/* The opcode lines as HLB 8 encodes them, with the section's file indices mapped. */
+/*
+	The opcode lines as HLB 8 encodes them, with the section's file indices mapped. From version 4 on, an anchor's index follows in
+	place of a file's, and the lines after it count from the anchor's.
+*/
 static int *read_debug( link_ctx *L, link_section *s, int nops ) {
-	int curfile = -1, curline = 0, i = 0;
+	int curfile = -1, curline = 0, base = 0, i = 0;
 	int *debug = (int*)hl_malloc(L->P ? &L->tmp : &L->c->alloc, sizeof(int) * (nops * 2 + 1));
 	while( i < nops && !L->error ) {
 		int b = rd_byte(L);
-		if( b & 1 ) {
+		if( (b & 1) && s->version >= 4 ) {
+			link_anchor *a = s->anchors + rd_local(L, s->nanchors, "invalid anchor");
+			curfile = a->file;
+			base = a->line;
+			curline = 0;
+		} else if( b & 1 ) {
 			int file = ((b >> 1) << 8) | rd_byte(L);
 			if( file >= s->ndebugfiles ) { malformed(L, "invalid debug file"); break; }
 			curfile = s->dmap[file];
@@ -1878,7 +1988,7 @@ static int *read_debug( link_ctx *L, link_section *s, int nops ) {
 			if( i + count > nops ) { malformed(L, "debug lines past the function's end"); break; }
 			while( count-- ) {
 				debug[i<<1] = curfile;
-				debug[(i<<1)|1] = curline;
+				debug[(i<<1)|1] = base + curline;
 				i++;
 			}
 			curline += delta;
@@ -1891,7 +2001,7 @@ static int *read_debug( link_ctx *L, link_section *s, int nops ) {
 				curline = (b >> 3) | (b2 << 5) | (b3 << 13);
 			}
 			debug[i<<1] = curfile;
-			debug[(i<<1)|1] = curline;
+			debug[(i<<1)|1] = base + curline;
 			i++;
 		}
 	}
@@ -2057,31 +2167,10 @@ static void skip_debug_sections( link_ctx *L, link_section *s ) {
 }
 
 /*
-	The hash of the text a row of a section's table of span files names, after its path: the text the patch's build was made from,
-	which the patch lists (kind 0), an older one, whose hash the row has (kind 1), or none (kind 2).
-*/
-static int read_span_text( link_ctx *L, hl_patch *patch, link_text path ) {
-	int kind = rd_uindex(L), low = 0, high = patch->source_count;
-	if( L->error || kind == 2 ) return 0;
-	if( kind == 1 ) return rd_i32(L);
-	if( kind != 0 ) { malformed(L, "invalid opcode source-span text"); return 0; }
-	while( low < high ) {
-		int mid = (low + high) >> 1;
-		link_text known = text_of(patch->sources[mid].path);
-		int order = memcmp(known.s, path.s, known.len < path.len ? known.len : path.len);
-		if( order == 0 ) order = known.len - path.len;
-		if( order == 0 ) return patch->sources[mid].hash;
-		if( order < 0 ) low = mid + 1; else high = mid;
-	}
-	malformed(L, "opcode source spans in a file the patch does not list");
-	return 0;
-}
-
-/*
-	A patch's section's debug sub-sections: the opcode source spans of the functions the patch carries (kind 2 version 3: a table
-	of files and which text of each, then by the function's index among the section's, each opcode's file, offsets, lines and
-	columns, and flags), and the source snapshots (kind 3 version 2: each text's hash, files and bytes), which the patch carries
-	for the debugger.
+	A patch's section's debug sub-sections: the opcode source spans of the functions the patch carries (kind 2 version 4: by the
+	function's index among the section's, each opcode's anchor, its offsets and lines counted from the anchor's, its columns, and
+	its flags, the lowest bit of which says the text is the compiler's), and the source snapshots (kind 3 version 1: each text's hash
+	and bytes), which the patch carries for the debugger.
 */
 static void read_patch_debug_sections( link_ctx *L, link_section *s, int first ) {
 	link_patch *P = L->P;
@@ -2097,17 +2186,8 @@ static void read_patch_debug_sections( link_ctx *L, link_section *s, int first )
 		if( flags != 0 ) { malformed(L, "a compressed debug section"); return; }
 		if( size < 0 || size > L->size - L->pos ) { malformed(L, "no more data"); return; }
 		end = L->pos + size;
-		if( kind == 2 && version == 3 ) {
-			int nfiles = rd_count(L), ngroups;
-			int *files = (int*)hl_malloc(&L->tmp, sizeof(int) * (nfiles + 1));
-			int *hashes = (int*)hl_malloc(&L->tmp, sizeof(int) * (nfiles + 1));
-			for(int f=0;f<nfiles && !L->error;f++) {
-				link_text path = rd_text(L);
-				if( L->error ) return;
-				files[f] = intern_file(L, path);
-				hashes[f] = read_span_text(L, patch, path);
-			}
-			ngroups = rd_count(L);
+		if( kind == 2 && version == 4 ) {
+			int ngroups = rd_count(L);
 			for(int g=0;g<ngroups && !L->error;g++) {
 				int fn = rd_local(L, s->nfunctions, "invalid opcode source-span function"), n = rd_count(L);
 				hl_patch_function *pf = NULL;
@@ -2122,17 +2202,21 @@ static void read_patch_debug_sections( link_ctx *L, link_section *s, int first )
 				}
 				for(int m=0;m<n && !L->error;m++) {
 					hl_source_span span;
-					int opcode = rd_uindex(L), file = rd_local(L, nfiles, "invalid opcode source-span file");
+					int opcode = rd_uindex(L);
+					link_anchor *a = s->anchors + rd_local(L, s->nanchors, "invalid anchor");
 					if( L->error ) return;
-					span.file = files[file];
-					span.source_hash = hashes[file];
+					span.file = a->file;
 					span.start = rd_index(L) - 1;
 					span.end = rd_index(L) - 1;
-					span.line = rd_uindex(L);
+					if( span.start >= 0 ) span.start += a->offset;
+					if( span.end >= 0 ) span.end += a->offset;
+					span.line = a->line + rd_uindex(L);
 					span.column = rd_uindex(L);
-					span.end_line = rd_uindex(L);
+					span.end_line = a->line + rd_uindex(L);
 					span.end_column = rd_uindex(L);
 					span.flags = rd_uindex(L);
+					span.source_hash = span.flags & 1 ? 0 : a->hash;
+					span.flags >>= 1;
 					if( L->error ) return;
 					if( pf == NULL ) continue;
 					if( opcode >= pf->instruction_count ) { malformed(L, "invalid opcode source-span opcode"); return; }
@@ -2145,16 +2229,13 @@ static void read_patch_debug_sections( link_ctx *L, link_section *s, int first )
 					pf->debug_spans[opcode] = span;
 				}
 			}
-		} else if( kind == 3 && version == 2 ) {
+		} else if( kind == 3 && version == 1 ) {
 			int n = rd_count(L);
 			for(int k=0;k<n && !L->error;k++) {
 				hl_source_snapshot snapshot;
 				const unsigned char *content;
 				bool known = false;
-				int npaths;
 				snapshot.source_hash = rd_i32(L);
-				npaths = rd_count(L);
-				for(int f=0;f<npaths && !L->error;f++) rd_text(L);
 				snapshot.length = rd_uindex(L);
 				content = rd_raw(L, snapshot.length);
 				if( L->error ) return;
@@ -2358,9 +2439,15 @@ static link_text keep_text( link_ctx *L, link_text t ) {
 
 /* Every key's text, which points into the sections, moves into the state; the keys then belong to the running module. */
 static void keep_entries( link_ctx *L, int from ) {
+	link_text last = { NULL, 0 }, kept = { NULL, 0 };
 	for(int i=from;i<L->nentries;i++) {
 		link_entry *e = L->entries + i;
-		e->module = keep_text(L, e->module);
+		// The entries of one module or file follow each other, and share its text.
+		if( last.s == NULL || !same_text(last, e->module) ) {
+			last = e->module;
+			kept = keep_text(L, last);
+		}
+		e->module = kept;
 		e->member = keep_text(L, e->member);
 		e->section = -1;
 		if( e->kind == KEY_NATIVE ) e->extra = -1;
@@ -2708,6 +2795,10 @@ void hl_link_patch_end( hl_patch *patch, bool applied ) {
 		table_drop_from(&L->types, P->base_types);
 		table_drop_from(&L->constants, P->base_constants);
 		for(int k=0;k<P->nrenamed;k++) L->entries[P->renamed[k]].member = P->renamed_from[k];
+		for(int k=P->nplaced-1;k>=0;k--) {
+			L->entries[P->placed[k].entry].value = P->placed[k].value;
+			L->entries[P->placed[k].entry].extra = P->placed[k].extra;
+		}
 		L->nentries = P->base_entries;
 		rebuild_keys(L);
 	}
@@ -2729,6 +2820,7 @@ void hl_link_patch_end( hl_patch *patch, bool applied ) {
 	free(P->fields);
 	free(P->renamed);
 	free(P->renamed_from);
+	free(P->placed);
 	free(P->trace);
 	free(P);
 	link_release_sections(L);

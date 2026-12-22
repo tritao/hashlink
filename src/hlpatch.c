@@ -356,8 +356,6 @@ void hl_patch_free( hl_patch *patch ) {
 	hl_link_patch_end(patch,false);
 	for(i=0;i<patch->section_count;i++) { free(patch->sections[i].path); free(patch->sections[i].data); }
 	free(patch->sections);
-	for(i=0;i<patch->source_count;i++) free(patch->sources[i].path);
-	free(patch->sources);
 	for(i=0;i<patch->removed_count;i++) free(patch->removed[i]);
 	free(patch->removed);
 	for(i=0;i<patch->rename_count;i++) { free(patch->renames[i].module); free(patch->renames[i].from); free(patch->renames[i].to); }
@@ -403,14 +401,9 @@ static bool read_text( patch_reader *r, char **out ) {
 	return true;
 }
 
-static int compare_sources( const void *a, const void *b ) {
-	return strcmp(((const hl_patch_source*)a)->path, ((const hl_patch_source*)b)->path);
-}
-
 /*
- * HLP 13, after the magic, the version, the module id and the revisions: the sections it replaces (a path, a byte size, then a
- * section in the HLB 9 encoding), the hashes of their files' texts (a path, a hash), the paths of the sections it removes, its
- * renames (module, from, to), its guards (module, member, description) and its migrations (the class's module and member, then
+ * HLP 14, after the magic, the version, the module id and the revisions: the sections it replaces (a path, a byte size, then a
+ * section in the HLB 9 encoding), the paths of the sections it removes, its renames (module, from, to), its guards (module, member, description) and its migrations (the class's module and member, then
  * the function's). Everything is named by key; the patch linker resolves it against the module (`hl_module_link_patch`).
  */
 static bool read_sections( patch_reader *r, hl_patch *patch ) {
@@ -428,14 +421,6 @@ static bool read_sections( patch_reader *r, hl_patch *patch ) {
 		if( section->data == NULL ) { r->error = "Out of memory reading HLP"; return false; }
 		memcpy(section->data,p,section->size);
 	}
-	if( !read_count(r,&count) ) return false;
-	patch->sources = (hl_patch_source*)calloc(count + 1,sizeof(hl_patch_source));
-	if( patch->sources == NULL ) { r->error = "Out of memory reading HLP"; return false; }
-	for(int i=0;i<count;i++) {
-		patch->source_count = i + 1;
-		if( !read_text(r,&patch->sources[i].path) || !read_i32(r,&patch->sources[i].hash) ) return false;
-	}
-	qsort(patch->sources,patch->source_count,sizeof(hl_patch_source),compare_sources);
 	if( !read_count(r,&count) ) return false;
 	patch->removed = (char**)calloc(count + 1,sizeof(char*));
 	for(int i=0;i<count;i++) { patch->removed_count = i + 1; if( !read_text(r,patch->removed + i) ) return false; }
@@ -476,8 +461,8 @@ hl_patch *hl_patch_read( const unsigned char *data, int size, const char **error
 	if( !take(&r,3,&p) ) goto fail;
 	if( memcmp(p,"HLP",3) != 0 ) FAIL("Invalid HLP magic");
 	if( !read_byte(&r,&version) ) goto fail;
-	// Version 13 is made of module sections, which the patch linker links against the running module.
-	if( version != 13 ) FAIL("Unsupported HLP version");
+	// Version 14 is made of module sections, which the patch linker links against the running module.
+	if( version != 14 ) FAIL("Unsupported HLP version");
 	if( !take(&r,16,&p) ) goto fail;
 	memcpy(patch->module_id,p,16);
 	if( !read_count(&r,&patch->base_revision) || !read_count(&r,&patch->revision) ) goto fail;
