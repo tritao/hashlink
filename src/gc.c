@@ -35,6 +35,7 @@ HL_API double hl_sys_time( void );
 #	include <windows.h>
 #	include <intrin.h>
 #else
+#	include <errno.h>
 #	include <sys/types.h>
 #	include <sys/mman.h>
 #	include <sched.h>
@@ -45,7 +46,6 @@ HL_API double hl_sys_time( void );
 #	include <libkern/OSCacheControl.h>
 #elif defined(HL_ANDROID)
 #	include <android/log.h>
-#	include <errno.h>
 #	include <pthread.h>
 #	include <stdint.h>
 #	include <unistd.h>
@@ -1708,6 +1708,28 @@ static HL_INLINE void gc_note_alloc_type( void *ptr, hl_type *t, int kind ) {
 	}
 }
 
+// Zeroes a block just allocated. A block over many system pages has their memory asked for at once: touching it instead takes
+// a fault for every page, which costs more than the zeroing. Every byte is about to be written, so this maps nothing unused.
+static void gc_zero_block( void *ptr, int size ) {
+#if defined(__linux__) && !defined(GC_DEBUG)
+#	ifndef MADV_POPULATE_WRITE
+#		define MADV_POPULATE_WRITE 23
+#	endif
+	static bool unsupported = false; // kernels before 5.14, or with larger pages; set under the global lock
+	if( size >= GC_PAGE_SIZE && !unsupported ) {
+		// Aligned for systems with pages of up to 16 KB; the ends are touched as they are zeroed.
+		int_val from = ((int_val)ptr + 0x3FFF) & ~(int_val)0x3FFF;
+		int_val to = ((int_val)ptr + size) & ~(int_val)0x3FFF;
+		if( madvise((void*)from,(size_t)(to - from),MADV_POPULATE_WRITE) == 0 ) {
+			// A large block has a new mapping to itself, which the system zeroed.
+			if( size >= GC_LARGE_BLOCK ) return;
+		} else if( errno == EINVAL )
+			unsupported = true;
+	}
+#endif
+	MZERO(ptr,size);
+}
+
 #ifdef GC_ALLOC_FAST_SUPPORTED
 // Keep special allocation modes and refill bookkeeping out of the small-allocation entry's stack frame.
 static GC_ALLOC_NOINLINE void *gc_alloc_gen_owner_full( hl_type *t, int size, int flags, void *owner ) {
@@ -1807,7 +1829,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 	memset(ptr,0xCD,allocated);
 #	endif
 	if( flags & MEM_ZERO )
-		MZERO(ptr,allocated);
+		gc_zero_block(ptr,allocated);
 	else if( MEM_HAS_PTR(flags) && allocated != size )
 		MZERO((char*)ptr+size,allocated-size); // erase possible pointers after data
 #	ifdef GC_MEMCHK
