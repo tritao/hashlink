@@ -651,6 +651,17 @@ hl_runtime_status hl_runtime_hlp_summary( const unsigned char *bytes, int length
 	return HL_RUNTIME_OK;
 }
 
+int hl_runtime_hlp_has_guards( const unsigned char *bytes, int length ) {
+	const char *error = NULL;
+	hl_patch *patch;
+	if( bytes == NULL || length <= 0 ) return 1;
+	patch = hl_patch_read(bytes,length,&error);
+	if( patch == NULL ) return 1;
+	int guarded = patch->guard_count > 0 ? 1 : 0;
+	hl_patch_free(patch);
+	return guarded;
+}
+
 int hl_runtime_module_revision( hl_runtime_module *runtime ) {
 	if( runtime == NULL ) return 0;
 	hl_mutex_acquire(runtime->lock);

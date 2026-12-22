@@ -2974,6 +2974,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			emit_test(ctx, ret, OJNull);
 			int jskip = emit_jump(ctx, true);
 			STORE(dst, tinf ? LOAD_CONST_PTR(&tinf->exc_value) : LOAD_MEM_PTR(thread,(int)(int_val)&tinf->exc_value));
+			STORE_MEM(tinf ? LOAD_CONST_PTR(&tinf->exc_value) : thread, tinf ? 0 : (int)(int_val)&tinf->exc_value, LOAD_CONST_PTR(NULL));
 			// The catch sees each register the region writes as it was at the throw, from its slot.
 			for(int k=0;k<nslot_regs;k++) {
 				vreg *sr = R(slot_regs[k]);

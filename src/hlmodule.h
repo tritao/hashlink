@@ -730,6 +730,7 @@ HL_EXTERN_C HL_EXPORT int hl_runtime_module_entry_state( hl_runtime_module *runt
     target without direct patchable calls, where every call to a patchable function goes through its stub. */
 HL_EXTERN_C HL_EXPORT int hl_runtime_module_calls_directly( hl_runtime_module *runtime, int caller_id, int callee_id );
 HL_EXTERN_C HL_EXPORT hl_runtime_status hl_runtime_hlp_summary( const unsigned char *bytes, int length, int *base_revision, int *revision, int *function_count );
+HL_EXTERN_C HL_EXPORT int hl_runtime_hlp_has_guards( const unsigned char *bytes, int length );
 HL_EXTERN_C HL_EXPORT int hl_runtime_module_revision( hl_runtime_module *runtime );
 HL_EXTERN_C HL_EXPORT int hl_runtime_module_jit_count( hl_runtime_module *runtime );
 HL_EXTERN_C HL_EXPORT int hl_runtime_module_allocation_count( hl_runtime_module *runtime );
