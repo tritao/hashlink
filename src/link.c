@@ -37,7 +37,7 @@
 	3. Code: per section, literal constants deduplicate by content and functions are read with every table operand mapped.
 
 	A module loaded to take patches keeps what the link built (`hl_code_read_patchable`): the keys, the literal, structural
-	and constant tables, and a digest of each function's code. An HLP 12 patch's sections are linked against that state by
+	and constant tables, and a digest of each function's code. An HLP 13 patch's sections are linked against that state by
 	the same three passes (`hl_module_link_patch`), into the runtime's patch: a key the module has keeps its slot, a new key
 	takes the next one, and every entry new to the module is staged after the module's tables until the patch commits.
 */
@@ -299,6 +299,13 @@ static const unsigned char *rd_raw( link_ctx *L, int size ) {
 	p = L->b + L->pos;
 	L->pos += size;
 	return p;
+}
+
+static link_text text_of( const char *s ) {
+	link_text t;
+	t.s = s ? s : "";
+	t.len = s ? (int)strlen(s) : 0;
+	return t;
 }
 
 /* A length-prefixed text, as the directory and the program record hold. */
@@ -2050,9 +2057,31 @@ static void skip_debug_sections( link_ctx *L, link_section *s ) {
 }
 
 /*
-	A patch's section's debug sub-sections: the opcode source spans of the functions the patch carries (kind 2 version 2: by
-	the function's index among the section's, each opcode's file, offsets, lines and columns, source hash and flags), and the
-	source snapshots (kind 3 version 1), which the patch carries for the debugger.
+	The hash of the text a row of a section's table of span files names, after its path: the text the patch's build was made from,
+	which the patch lists (kind 0), an older one, whose hash the row has (kind 1), or none (kind 2).
+*/
+static int read_span_text( link_ctx *L, hl_patch *patch, link_text path ) {
+	int kind = rd_uindex(L), low = 0, high = patch->source_count;
+	if( L->error || kind == 2 ) return 0;
+	if( kind == 1 ) return rd_i32(L);
+	if( kind != 0 ) { malformed(L, "invalid opcode source-span text"); return 0; }
+	while( low < high ) {
+		int mid = (low + high) >> 1;
+		link_text known = text_of(patch->sources[mid].path);
+		int order = memcmp(known.s, path.s, known.len < path.len ? known.len : path.len);
+		if( order == 0 ) order = known.len - path.len;
+		if( order == 0 ) return patch->sources[mid].hash;
+		if( order < 0 ) low = mid + 1; else high = mid;
+	}
+	malformed(L, "opcode source spans in a file the patch does not list");
+	return 0;
+}
+
+/*
+	A patch's section's debug sub-sections: the opcode source spans of the functions the patch carries (kind 2 version 3: a table
+	of files and which text of each, then by the function's index among the section's, each opcode's file, offsets, lines and
+	columns, and flags), and the source snapshots (kind 3 version 2: each text's hash, files and bytes), which the patch carries
+	for the debugger.
 */
 static void read_patch_debug_sections( link_ctx *L, link_section *s, int first ) {
 	link_patch *P = L->P;
@@ -2068,10 +2097,16 @@ static void read_patch_debug_sections( link_ctx *L, link_section *s, int first )
 		if( flags != 0 ) { malformed(L, "a compressed debug section"); return; }
 		if( size < 0 || size > L->size - L->pos ) { malformed(L, "no more data"); return; }
 		end = L->pos + size;
-		if( kind == 2 && version == 2 ) {
+		if( kind == 2 && version == 3 ) {
 			int nfiles = rd_count(L), ngroups;
 			int *files = (int*)hl_malloc(&L->tmp, sizeof(int) * (nfiles + 1));
-			for(int f=0;f<nfiles && !L->error;f++) files[f] = intern_file(L, rd_text(L));
+			int *hashes = (int*)hl_malloc(&L->tmp, sizeof(int) * (nfiles + 1));
+			for(int f=0;f<nfiles && !L->error;f++) {
+				link_text path = rd_text(L);
+				if( L->error ) return;
+				files[f] = intern_file(L, path);
+				hashes[f] = read_span_text(L, patch, path);
+			}
 			ngroups = rd_count(L);
 			for(int g=0;g<ngroups && !L->error;g++) {
 				int fn = rd_local(L, s->nfunctions, "invalid opcode source-span function"), n = rd_count(L);
@@ -2087,15 +2122,16 @@ static void read_patch_debug_sections( link_ctx *L, link_section *s, int first )
 				}
 				for(int m=0;m<n && !L->error;m++) {
 					hl_source_span span;
-					int opcode = rd_uindex(L);
-					span.file = files[rd_local(L, nfiles, "invalid opcode source-span file")];
+					int opcode = rd_uindex(L), file = rd_local(L, nfiles, "invalid opcode source-span file");
+					if( L->error ) return;
+					span.file = files[file];
+					span.source_hash = hashes[file];
 					span.start = rd_index(L) - 1;
 					span.end = rd_index(L) - 1;
 					span.line = rd_uindex(L);
 					span.column = rd_uindex(L);
 					span.end_line = rd_uindex(L);
 					span.end_column = rd_uindex(L);
-					span.source_hash = rd_i32(L);
 					span.flags = rd_uindex(L);
 					if( L->error ) return;
 					if( pf == NULL ) continue;
@@ -2109,13 +2145,16 @@ static void read_patch_debug_sections( link_ctx *L, link_section *s, int first )
 					pf->debug_spans[opcode] = span;
 				}
 			}
-		} else if( kind == 3 && version == 1 ) {
+		} else if( kind == 3 && version == 2 ) {
 			int n = rd_count(L);
 			for(int k=0;k<n && !L->error;k++) {
 				hl_source_snapshot snapshot;
 				const unsigned char *content;
 				bool known = false;
+				int npaths;
 				snapshot.source_hash = rd_i32(L);
+				npaths = rd_count(L);
+				for(int f=0;f<npaths && !L->error;f++) rd_text(L);
 				snapshot.length = rd_uindex(L);
 				content = rd_raw(L, snapshot.length);
 				if( L->error ) return;
@@ -2417,13 +2456,6 @@ static int rebuild_keys( link_ctx *L ) {
 		table_add(&L->keys, h, i);
 	}
 	return duplicate;
-}
-
-static link_text text_of( const char *s ) {
-	link_text t;
-	t.s = s ? s : "";
-	t.len = s ? (int)strlen(s) : 0;
-	return t;
 }
 
 /* The patch's renames, before its sections are read, so they find each renamed function, type or global under its new key. */
