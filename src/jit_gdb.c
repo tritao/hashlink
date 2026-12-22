@@ -116,11 +116,10 @@ static bool build_debug_line( hl_module *m, byte_buffer *buffer ) {
 		bool emitted = false;
 		if( !debug->offsets || !function->debug ) continue;
 		for(j=0;j<function->nops;j++) {
-			int file = function->debug[j*2] & 0x7FFFFFFF;
-			int line = function->debug[j*2+1];
+			int file, line;
 			unsigned int start = function_offset(debug,j), end = function_offset(debug,j+1);
 			uint64_t address;
-			if( file < 0 || file >= m->code->ndebugfiles || line <= 0 || start >= end ) continue;
+			if( !hl_function_position(m->code,function,j,&file,&line) || file >= m->code->ndebugfiles || line <= 0 || start >= end ) continue;
 			address = (uint64_t)(uintptr_t)m->jit_code + debug->start + start;
 			if( !emitted ) {
 				if( !buffer_u8(buffer,0) || !buffer_uleb(buffer,9) || !buffer_u8(buffer,2) || !buffer_u64(buffer,address) ) return false;

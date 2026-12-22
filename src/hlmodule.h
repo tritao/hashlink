@@ -78,6 +78,7 @@ struct hl_function {
 	hl_type *type;
 	hl_type **regs;
 	hl_opcode *ops;
+	/* By opcode, a place (`hl_code.debugplaces`) and a line counted from it: read it with `hl_function_position`. */
 	int *debug;
 	int *assigns;
 #	define ASSIGN_NAME(f,i)		((f)->assigns[(i)*3])
@@ -93,6 +94,13 @@ struct hl_function {
 
 #define fun_obj(f) ((f)->obj ? (f)->obj : (f)->field.ref ? (f)->field.ref->obj : NULL)
 #define fun_field_name(f) ((f)->obj ? (f)->field.name : (f)->field.ref ? (f)->field.ref->field.name : NULL)
+
+/* What the lines of a function's `debug` rows count from: a whole file, at line 0, or a declaration in it, whose line a patch that
+   moves it changes. */
+typedef struct {
+	int file;
+	int line;
+} hl_debug_place;
 
 typedef struct {
 	int global;
@@ -152,6 +160,9 @@ typedef struct {
 	int*		bytes_pos;
 	char**		debugfiles;
 	int*		debugfiles_lens;
+	int ndebugplaces;
+	int debugplaces_capacity;
+	hl_debug_place *debugplaces;
 	uchar**		ustrings;
 	hl_type*	types;
 	hl_type**	globals;
@@ -171,6 +182,16 @@ typedef struct {
 	   loads the code owns it. */
 	struct hl_link_state *link_state;
 } hl_code;
+
+/* The file and line of an opcode of `f`, which has `debug` rows; false when it has none in a file. */
+static inline bool hl_function_position( hl_code *c, hl_function *f, int opcode, int *file, int *line ) {
+	// The profiler marks rows it has written in the top bit.
+	int place = f->debug[opcode * 2] & 0x7FFFFFFF;
+	if( place >= c->ndebugplaces ) return false;
+	*file = c->debugplaces[place].file;
+	*line = c->debugplaces[place].line + f->debug[opcode * 2 + 1];
+	return true;
+}
 
 typedef struct {
 	int opcode;
@@ -250,9 +271,18 @@ typedef struct {
 	int *registers;
 	int instruction_count;
 	hl_patch_instruction *instructions;
+	/* Its rows, as `hl_function.debug`, or NULL. */
+	int *debug;
 	int debug_count;
 	hl_source_span *debug_spans;
 } hl_patch_function;
+
+/* The rows of a function a patch's sections define with the running code, which may have other lines. */
+typedef struct {
+	int findex;
+	int count;
+	int *debug;
+} hl_patch_lines;
 
 /* A function a patch adds, in the slot after the module's: its slot is its stable id. */
 typedef struct {
@@ -353,6 +383,11 @@ typedef struct {
 	int debug_file_count;
 	char **debug_files;
 	int *debug_file_lens;
+	/* Every place of the module once the patch has applied, and the lines of the functions it leaves as they run. */
+	int debug_place_count;
+	hl_debug_place *debug_places;
+	int lines_count;
+	hl_patch_lines *lines;
 	int source_snapshot_count;
 	hl_source_snapshot *source_snapshots;
 	int base_global_count;
@@ -584,6 +619,8 @@ typedef struct {
 	bool retired;
 } hl_patch_debug_region;
 int hl_module_patch_debug_region_count( hl_module *module );
+/* The function calls to `slot` run now: the module's own, or the last patch's. */
+hl_function *hl_module_running_function( hl_module *module, int slot );
 bool hl_module_patch_debug_region_get( hl_module *module, int region, hl_patch_debug_region *out );
 bool hl_module_patch_debug_function_get( hl_module *module, int region, int function, int *function_index, hl_function **bytecode, hl_debug_infos **debug );
 bool hl_module_patch_debug_source_span_get( hl_module *module, int region, int function, int opcode, hl_source_span *out );

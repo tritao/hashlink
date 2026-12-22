@@ -84,6 +84,8 @@ typedef struct {
 	int path, key;
 	/* Its place, once `resolve_anchors` has found a declaration's: the file, the hash of its text, the line and the offset. */
 	int file, hash, line, offset;
+	/* What its rows count from (`hl_code.debugplaces`), and what is added to their lines: a declaration's place has its line. */
+	int place, base;
 } link_anchor;
 
 typedef struct {
@@ -126,6 +128,8 @@ typedef struct {
 	int extra;
 	/* The patch that defined the key last (`hl_link_patch.stamp`), so a patch defines each key once. */
 	int stamp;
+	/* A declaration's place (`hl_code.debugplaces`), or -1 while no code counts from it. */
+	int place;
 } link_entry;
 
 /* An open-addressed set of entry ids; the caller hashes and compares. */
@@ -169,6 +173,9 @@ struct hl_link_state {
 	hl_constant *more_constants;
 	int nmore_constants, more_constants_capacity;
 	int stamp;
+	/* The module's places (`hl_code.debugplaces`), with those of the patch being linked, and by file its place, plus one. */
+	hl_debug_place *places; int nplaces, cplaces;
+	int *file_places; int cfile_places;
 	/* The patch being linked, with the module it patches. */
 	link_patch *P;
 	hl_module *m;
@@ -182,12 +189,11 @@ typedef struct {
 	int global;
 } link_constant;
 
-/* A function a patch replaces or adds: where its section has it, its slot, the digest the slot takes once the patch commits,
-   and its line table, for the opcodes the section's spans leave out. */
+/* A function a patch replaces or adds: where its section has it, its slot, the digest the slot takes once the patch
+   commits. */
 typedef struct {
 	int section, local, slot;
 	unsigned long long digest;
-	int *debug;
 } link_changed;
 
 typedef struct {
@@ -218,6 +224,8 @@ struct hl_link_patch {
 	int *renamed; link_text *renamed_from; int nrenamed;
 	/* The running module's declarations and files the patch places again, with the values they had. */
 	link_placed *placed; int nplaced, cplaced;
+	/* The lines of the functions it leaves as they run. */
+	hl_patch_lines *lines; int nlines, clines;
 	/* The string indices the type being read names, in the order it names them (`read_type`). */
 	int *trace; int ntrace, ctrace;
 };
@@ -470,6 +478,7 @@ static int key_add( link_ctx *L, link_key_kind kind, link_text module, link_text
 	e->section = L->cur;
 	e->extra = extra;
 	e->stamp = L->P ? L->P->stamp : 0;
+	e->place = -1;
 	table_add(&L->keys, h, L->nentries);
 	return L->nentries++;
 }
@@ -489,6 +498,21 @@ static void place( link_ctx *L, link_key_kind kind, link_text path, link_text na
 	}
 	e->value = value;
 	e->extra = extra;
+	if( e->place >= 0 ) L->places[e->place].line = value;
+}
+
+static int add_place( link_ctx *L, int file, int line ) {
+	GROW(L->places, L->nplaces, L->cplaces);
+	L->places[L->nplaces].file = file;
+	L->places[L->nplaces].line = line;
+	return L->nplaces++;
+}
+
+/* The place whose lines are the file's own. */
+static int file_place( link_ctx *L, int file ) {
+	while( file >= L->cfile_places ) L->file_places = (int*)grow(L->file_places, L->cfile_places, &L->cfile_places, sizeof(int));
+	if( L->file_places[file] == 0 ) L->file_places[file] = add_place(L, file, 0) + 1;
+	return L->file_places[file] - 1;
 }
 
 // ---- literal tables, deduplicated by content
@@ -1278,6 +1302,11 @@ static void resolve_anchors( link_ctx *L, link_section *s ) {
 			a->line = L->entries[id].value;
 			a->offset = L->entries[id].extra;
 			a->hash = L->entries[file].value;
+			if( L->entries[id].place < 0 ) L->entries[id].place = add_place(L, a->file, a->line);
+			a->place = L->entries[id].place;
+		} else {
+			a->place = file_place(L, a->file);
+			a->base = a->line;
 		}
 	}
 }
@@ -1965,29 +1994,30 @@ static void read_opcode( link_ctx *L, link_section *s, hl_opcode *o, hl_alloc *f
 }
 
 /*
-	The opcode lines as HLB 8 encodes them, with the section's file indices mapped. From version 4 on, an anchor's index follows in
-	place of a file's, and the lines after it count from the anchor's.
+	The opcode lines as HLB 8 encodes them, as rows that count from the module's places (`hl_function_position`). From version 4 on, an
+	anchor's index follows in place of a file's, and the lines after it count from the anchor's.
 */
 static int *read_debug( link_ctx *L, link_section *s, int nops ) {
-	int curfile = -1, curline = 0, base = 0, i = 0;
+	int curplace = -1, curline = 0, base = 0, i = 0;
 	int *debug = (int*)hl_malloc(L->P ? &L->tmp : &L->c->alloc, sizeof(int) * (nops * 2 + 1));
 	while( i < nops && !L->error ) {
 		int b = rd_byte(L);
 		if( (b & 1) && s->version >= 4 ) {
 			link_anchor *a = s->anchors + rd_local(L, s->nanchors, "invalid anchor");
-			curfile = a->file;
-			base = a->line;
+			if( L->error ) break;
+			curplace = a->place;
+			base = a->base;
 			curline = 0;
 		} else if( b & 1 ) {
 			int file = ((b >> 1) << 8) | rd_byte(L);
 			if( file >= s->ndebugfiles ) { malformed(L, "invalid debug file"); break; }
-			curfile = s->dmap[file];
+			curplace = file_place(L, s->dmap[file]);
 		} else if( b & 2 ) {
 			int delta = b >> 6;
 			int count = (b >> 2) & 15;
 			if( i + count > nops ) { malformed(L, "debug lines past the function's end"); break; }
 			while( count-- ) {
-				debug[i<<1] = curfile;
+				debug[i<<1] = curplace;
 				debug[(i<<1)|1] = base + curline;
 				i++;
 			}
@@ -2000,7 +2030,7 @@ static int *read_debug( link_ctx *L, link_section *s, int nops ) {
 				int b3 = rd_byte(L);
 				curline = (b >> 3) | (b2 << 5) | (b3 << 13);
 			}
-			debug[i<<1] = curfile;
+			debug[i<<1] = curplace;
 			debug[(i<<1)|1] = base + curline;
 			i++;
 		}
@@ -2068,6 +2098,19 @@ static void patch_instruction( hl_opcode *o, hl_patch_instruction *out ) {
 	else for(int j=3;j<out->operand_count;j++) v[j] = o->extra[j - 3];
 }
 
+/* The lines of a function a patch leaves as it runs: a line added inside it moves them, and none of its code. */
+static void patch_lines( link_ctx *L, hl_function *f ) {
+	link_patch *P = L->P;
+	hl_patch_lines *lines;
+	if( f->debug == NULL ) return;
+	GROW(P->lines, P->nlines, P->clines);
+	lines = P->lines + P->nlines++;
+	lines->findex = f->findex;
+	lines->count = f->nops;
+	lines->debug = (int*)malloc(sizeof(int) * 2 * (f->nops + 1));
+	memcpy(lines->debug, f->debug, sizeof(int) * 2 * f->nops);
+}
+
 /* A function a patch's section defines: left as it runs when its code is the running one's, else carried by the patch. */
 static void patch_function( link_ctx *L, link_section *s, int i, hl_function *f ) {
 	link_patch *P = L->P;
@@ -2075,7 +2118,7 @@ static void patch_function( link_ctx *L, link_section *s, int i, hl_function *f 
 	hl_patch_function *pf;
 	link_changed *changed;
 	int slot = f->findex;
-	if( slot < P->slots && L->digests[slot] == digest ) return;
+	if( slot < P->slots && L->digests[slot] == digest ) { patch_lines(L, f); return; }
 	GROW(P->functions, P->nfunctions, P->cfunctions);
 	P->changed = (link_changed*)grow(P->changed, P->nfunctions, &P->cchanged, sizeof(link_changed));
 	pf = P->functions + P->nfunctions;
@@ -2092,7 +2135,10 @@ static void patch_function( link_ctx *L, link_section *s, int i, hl_function *f 
 	changed->local = i;
 	changed->slot = slot;
 	changed->digest = digest;
-	changed->debug = f->debug;
+	if( f->debug ) {
+		pf->debug = (int*)malloc(sizeof(int) * 2 * (f->nops + 1));
+		memcpy(pf->debug, f->debug, sizeof(int) * 2 * f->nops);
+	}
 }
 
 static void read_function( link_ctx *L, link_section *s, int i ) {
@@ -2400,6 +2446,9 @@ static void link_file( link_ctx *L, const unsigned char *data, int size ) {
 	if( L->error ) return;
 	L->cur = -1;
 
+	c->ndebugplaces = c->debugplaces_capacity = L->nplaces;
+	c->debugplaces = (hl_debug_place*)hl_malloc(&c->alloc, sizeof(hl_debug_place) * (L->nplaces + 1));
+	if( L->nplaces ) memcpy(c->debugplaces, L->places, sizeof(hl_debug_place) * L->nplaces);
 	c->bytes = (char*)hl_malloc(&c->alloc, L->bytes_size + 1);
 	if( L->bytes_size ) memcpy(c->bytes, L->bytes_data, L->bytes_size);
 	for(int i=0;i<c->nfunctions;i++) c->function_stable_ids[i] = i;
@@ -2468,6 +2517,8 @@ static void link_state_free( link_ctx *L ) {
 	free(L->bytes_data);
 	free(L->digests);
 	free(L->more_constants);
+	free(L->places);
+	free(L->file_places);
 	hl_free(&L->kept);
 	hl_free(&L->scratch);
 	hl_free(&L->tmp);
@@ -2631,14 +2682,19 @@ static void move_to_patch( link_ctx *L, hl_patch *patch ) {
 		patch->debug_files[k][t.len] = 0;
 		patch->debug_file_lens[k] = t.len;
 	}
+	patch->debug_place_count = L->nplaces;
+	patch->debug_places = (hl_debug_place*)malloc(sizeof(hl_debug_place) * (L->nplaces + 1));
+	if( L->nplaces ) memcpy(patch->debug_places, L->places, sizeof(hl_debug_place) * L->nplaces);
+	patch->lines_count = P->nlines;
+	patch->lines = P->lines;
+	P->lines = NULL;
 }
 
 /* Spans for the opcodes the sections' spans leave out, from the functions' line tables. */
 static void fill_spans( link_ctx *L, hl_patch *patch ) {
-	link_patch *P = L->P;
 	for(int k=0;k<patch->function_count;k++) {
 		hl_patch_function *pf = patch->functions + k;
-		int *debug = P->changed[k].debug;
+		int *debug = pf->debug;
 		if( debug == NULL ) continue;
 		if( pf->debug_spans == NULL ) {
 			pf->debug_count = pf->instruction_count;
@@ -2647,6 +2703,7 @@ static void fill_spans( link_ctx *L, hl_patch *patch ) {
 		}
 		for(int j=0;j<pf->instruction_count;j++) {
 			hl_source_span *span = pf->debug_spans + j;
+			int line;
 			if( span->file >= 0 ) continue;
 			if( debug[j<<1] < 0 ) {
 				// Code with no file at all carries no debug information.
@@ -2655,8 +2712,9 @@ static void fill_spans( link_ctx *L, hl_patch *patch ) {
 				pf->debug_count = 0;
 				break;
 			}
-			span->file = debug[j<<1];
-			span->line = span->end_line = debug[(j<<1)|1] < 1 ? 1 : debug[(j<<1)|1];
+			span->file = L->places[debug[j<<1]].file;
+			line = L->places[debug[j<<1]].line + debug[(j<<1)|1];
+			span->line = span->end_line = line < 1 ? 1 : line;
 			span->column = span->end_column = 1;
 			span->source_hash = 0;
 			span->start = span->end = -1;
@@ -2800,6 +2858,11 @@ void hl_link_patch_end( hl_patch *patch, bool applied ) {
 			L->entries[P->placed[k].entry].extra = P->placed[k].extra;
 		}
 		L->nentries = P->base_entries;
+		// The module's places, without the patch's.
+		L->nplaces = c->ndebugplaces;
+		if( L->nplaces ) memcpy(L->places, c->debugplaces, sizeof(hl_debug_place) * L->nplaces);
+		for(int k=0;k<L->nentries;k++) if( L->entries[k].place >= L->nplaces ) L->entries[k].place = -1;
+		for(int k=0;k<L->cfile_places;k++) if( L->file_places[k] > L->nplaces ) L->file_places[k] = 0;
 		rebuild_keys(L);
 	}
 	free(P->strings);
@@ -2821,6 +2884,8 @@ void hl_link_patch_end( hl_patch *patch, bool applied ) {
 	free(P->renamed);
 	free(P->renamed_from);
 	free(P->placed);
+	if( P->lines ) for(int k=0;k<P->nlines;k++) free(P->lines[k].debug);
+	free(P->lines);
 	free(P->trace);
 	free(P);
 	link_release_sections(L);

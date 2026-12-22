@@ -683,6 +683,10 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 		c->ndebugfiles = UINDEX();
 		c->debugfiles = hl_read_strings(r, c->ndebugfiles, &c->debugfiles_lens);
 		CHK_ERROR();
+		// Lines are absolute here: each file is a place.
+		c->ndebugplaces = c->debugplaces_capacity = c->ndebugfiles;
+		ALLOC(c->debugplaces, hl_debug_place, c->ndebugplaces);
+		for(i=0;i<c->ndebugplaces;i++) c->debugplaces[i].file = i;
 	}
 	c->types_capacity = c->ntypes > 0x7FFFFFFF - HL_PATCH_TYPE_RESERVE ? c->ntypes : c->ntypes + HL_PATCH_TYPE_RESERVE;
 	ALLOC(c->types, hl_type, c->types_capacity);

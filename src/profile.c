@@ -79,7 +79,7 @@ int hl_module_capture_stack_range( void *stack_top, void **stack_ptr, void **out
 int hl_module_capture_stack_range_snapshot( hl_module **modules, int module_count, void *stack_top, void **stack_ptr, void **out, int size );
 int hl_module_capture_stack_from_frame( hl_module **modules, int module_count, void *stack_top, void **stack_ptr, void **frame_ptr, void **out, unsigned char *kinds, int size );
 bool hl_module_patch_entry_origin_snapshot( hl_module **modules, int module_count, void *pc, void **origin );
-uchar *hl_module_resolve_symbol_full( void *addr, uchar *out, int *outSize, int **r_debug_addr );
+uchar *hl_module_resolve_symbol_full( void *addr, uchar *out, int *outSize, int **r_debug_addr, int *r_position );
 bool hl_module_is_jit_code( void *addr );
 
 typedef struct _thread_handle thread_handle;
@@ -1341,13 +1341,14 @@ static void profile_dump( vbyte* ptr ) {
 			for(i=0;i<count;i++) {
 				uchar outStr[256];
 				int outSize = 256;
-				int *debug_addr = NULL;
-				hl_module_resolve_symbol_full(data.stackOut[i],outStr,&outSize,&debug_addr);
+				int *debug_addr = NULL, position[2];
+				hl_module_resolve_symbol_full(data.stackOut[i],outStr,&outSize,&debug_addr,position);
 				if( debug_addr == NULL ) {
 					int bad = -1;
 					fwrite(&bad,1,4,f);
 				} else {
-					fwrite(debug_addr,1,8,f);
+					position[0] |= debug_addr[0] & 0x80000000;
+					fwrite(position,1,8,f);
 					if( (debug_addr[0] & 0x80000000) == 0 ) {
 						debug_addr[0] |= 0x80000000;
 						fwrite(&outSize,1,4,f);
@@ -1383,7 +1384,7 @@ static void profile_dump( vbyte* ptr ) {
 			read_profile_data(&r,data.stackOut,sizeof(void*)*count);
 			for(i=0;i<count;i++) {
 				int *debug_addr = NULL;
-				hl_module_resolve_symbol_full(data.stackOut[i],NULL,NULL,&debug_addr);
+				hl_module_resolve_symbol_full(data.stackOut[i],NULL,NULL,&debug_addr,NULL);
 				if( debug_addr )
 					debug_addr[0] &= 0x7FFFFFFF;
 			}

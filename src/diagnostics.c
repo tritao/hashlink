@@ -140,10 +140,9 @@ static int function_location_count( hl_code *code, hl_function *function, hl_deb
 	int count = 0;
 	if( !code->hasdebug || function->debug == NULL ) return 0;
 	for(int i=0;i<function->nops;i++) {
-		int file = function->debug[i * 2] & 0x7FFFFFFF;
-		int line = function->debug[i * 2 + 1];
+		int file, line;
 		unsigned int start = function_jit_offset(debug,i), end = function_jit_offset(debug,i + 1);
-		if( file >= 0 && file < code->ndebugfiles && line > 0 && start < end && start < size ) count++;
+		if( hl_function_position(code,function,i,&file,&line) && line > 0 && start < end && start < size ) count++;
 	}
 	return count;
 }
@@ -162,10 +161,9 @@ static void append_function( diag_buffer *buffer, hl_code *code, hl_function *fu
 	buffer_u32(buffer,line_count);
 	if( line_count ) {
 		for(int i=0;i<function->nops;i++) {
-			int file = function->debug[i * 2] & 0x7FFFFFFF;
-			int line = function->debug[i * 2 + 1];
+			int file, line;
 			unsigned int start = function_jit_offset(debug,i), end = function_jit_offset(debug,i + 1);
-			if( file < 0 || file >= code->ndebugfiles || line <= 0 || start >= end || start >= size ) continue;
+			if( !hl_function_position(code,function,i,&file,&line) || line <= 0 || start >= end || start >= size ) continue;
 			if( end > size ) end = size;
 			buffer_u32(buffer,start);
 			buffer_u32(buffer,end);

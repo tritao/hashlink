@@ -232,6 +232,15 @@ bool hl_module_patch_contains_address( hl_module *m, void *addr ) {
 	return hl_module_patch_resolve_pos(m,addr,&function,&opcode);
 }
 
+hl_function *hl_module_running_function( hl_module *m, int slot ) {
+	hl_patch_code *owner = m->patch_owners[slot];
+	int index = m->functions_indexes[slot];
+	if( owner )
+		for(int i=0;i<owner->function_count;i++)
+			if( owner->functions[i].findex == slot ) return owner->functions + i;
+	return index >= 0 && index < m->code->nfunctions + m->code->npatchfunctions ? m->code->functions + index : NULL;
+}
+
 int hl_module_patch_debug_region_count( hl_module *m ) {
 	return hl_module_patch_allocation_count(m) + hl_module_patch_retired_allocation_count(m);
 }
@@ -366,7 +375,7 @@ void hl_patch_free( hl_patch *patch ) {
 	for(i=0;i<patch->function_count;i++) {
 		hl_patch_function *f = patch->functions + i;
 		for(j=0;j<f->instruction_count;j++) free(f->instructions[j].operands);
-		free(f->instructions); free(f->registers); free(f->debug_spans);
+		free(f->instructions); free(f->registers); free(f->debug); free(f->debug_spans);
 	}
 	for(i=0;i<patch->type_count;i++) {
 		hl_patch_type *type = patch->types + i;
@@ -388,6 +397,8 @@ void hl_patch_free( hl_patch *patch ) {
 	for(i=0;i<patch->debug_file_count;i++) free(patch->debug_files[i]);
 	for(i=0;i<patch->source_snapshot_count;i++) free(patch->source_snapshots[i].content);
 	free(patch->source_snapshots);
+	for(i=0;i<patch->lines_count;i++) free(patch->lines[i].debug);
+	free(patch->lines); free(patch->debug_places);
 	free(patch->debug_files); free(patch->debug_file_lens); free(patch->functions); free(patch->strings); free(patch->string_lens); free(patch->floats); free(patch->ints); free(patch);
 }
 
@@ -1317,21 +1328,63 @@ static bool check_patch_guards( hl_module *m, hl_patch *patch, void *stack_floor
 	return false;
 }
 
+/*
+ * Where the module's code is once the patch has applied: the debug files the patch brings, which follow the module's, every place
+ * lines count from, and the lines of the functions it leaves as they run. The tables only grow in the module's arena, and what
+ * they were stays, as another thread may be reading it.
+ */
+static void publish_patch_debug( hl_module *m, hl_patch *patch ) {
+	hl_code *c = m->code;
+	if( patch->debug_file_count > 0 ) {
+		int n = c->ndebugfiles + patch->debug_file_count;
+		char **files = (char**)hl_malloc(&c->alloc,sizeof(char*)*n);
+		int *lens = (int*)hl_malloc(&c->alloc,sizeof(int)*n);
+		memcpy(files,c->debugfiles,sizeof(char*)*c->ndebugfiles);
+		memcpy(lens,c->debugfiles_lens,sizeof(int)*c->ndebugfiles);
+		for(int i=0;i<patch->debug_file_count;i++) {
+			int at = c->ndebugfiles + i, length = patch->debug_file_lens[i];
+			files[at] = (char*)hl_malloc(&c->alloc,length + 1);
+			memcpy(files[at],patch->debug_files[i],length + 1);
+			lens[at] = length;
+		}
+		c->debugfiles = files;
+		c->debugfiles_lens = lens;
+		c->ndebugfiles = n;
+	}
+	if( patch->debug_place_count > c->debugplaces_capacity ) {
+		int capacity = patch->debug_place_count + patch->debug_place_count / 2;
+		hl_debug_place *places = (hl_debug_place*)hl_malloc(&c->alloc,sizeof(hl_debug_place)*capacity);
+		memcpy(places,patch->debug_places,sizeof(hl_debug_place)*patch->debug_place_count);
+		c->debugplaces = places;
+		c->debugplaces_capacity = capacity;
+	} else if( patch->debug_place_count > 0 )
+		memcpy(c->debugplaces,patch->debug_places,sizeof(hl_debug_place)*patch->debug_place_count);
+	c->ndebugplaces = patch->debug_place_count;
+	for(int i=0;i<patch->lines_count;i++) {
+		hl_patch_lines *lines = patch->lines + i;
+		hl_function *f = hl_module_running_function(m,lines->findex);
+		if( f && f->debug && f->nops == lines->count ) memcpy(f->debug,lines->debug,sizeof(int)*2*lines->count);
+	}
+}
+
 h_bool hl_module_apply_patch( hl_module *m, hl_patch *patch, hl_patch_migration_report *report, const char **error_msg ) {
 	hl_patch_migration_report ignored;const char *error=NULL;hl_patch_code *allocation=NULL;jit_ctx *jit=NULL;int *offsets=NULL,*combined_ints=NULL,*combined_string_lens=NULL;double *combined_floats=NULL;char **combined_strings=NULL,*combined_string_data=NULL;uchar **combined_ustrings=NULL;hl_function *combined_functions=NULL;void **type_allocations=NULL;int type_allocation_count=0;hl_code code;hl_module temp;patch_layout layout={0};bool staged_added=false;hl_patch_live *live_block=NULL;hl_patch_code *superseded=NULL;int globals_size=0;bool staged_globals=false;patch_object_field_stage *staged_fields=NULL;bool temp_ready=false;
 	if(report==NULL)report=&ignored;
 	memset(report,0,sizeof(*report));
-	char **added_files=NULL,**renamed_names=NULL;int *added_file_lens=NULL,renamed_count=0;
+	char **renamed_names=NULL;int renamed_count=0;
 	if(!m||!patch||!m->patchable){error="Module is not patchable";goto fail;}
 	if(m->revision!=patch->base_revision||patch->revision<=patch->base_revision){error="Stale patch revision";goto fail;}
 	// A patch of sections names everything by key; the linker gives it the module's indices, and its additions after them.
 	if(!patch->linked&&!hl_module_link_patch(m,patch,&error))goto fail;
 	if(patch->function_count==0&&patch->type_count==0&&patch->global_count==0&&patch->object_field_count==0&&patch->migration_count==0&&patch->guard_count==0){
-		// Every function the sections define runs as it is: only the revision and the keys (renames) move.
+		// Every function the sections define runs as it is: only the revision, the keys (renames) and lines move.
+		hl_gc_exclusive_begin();
 		hl_module_crash_write_lock();
+		publish_patch_debug(m,patch);
 		for(int i=0;i<patch->rename_count;i++)if(patch->renames[i].slot>=0){int at=m->functions_indexes[patch->renames[i].slot],length=(int)strlen(patch->renames[i].to);char *name=(char*)hl_malloc(&m->code->alloc,length+1);memcpy(name,patch->renames[i].to,length+1);m->code->function_names[at]=name;m->code->function_names_lens[at]=length;}
 		m->revision=patch->revision;
 		hl_module_crash_write_unlock();
+		hl_gc_exclusive_end();
 		hl_link_patch_end(patch,true);
 		if(error_msg)*error_msg=NULL;return true;
 	}
@@ -1361,7 +1414,7 @@ h_bool hl_module_apply_patch( hl_module *m, hl_patch *patch, hl_patch_migration_
 	allocation->function_count=patch->function_count;allocation->functions=(hl_function*)calloc(patch->function_count,sizeof(hl_function));allocation->debug_spans=(hl_source_span**)calloc(patch->function_count,sizeof(hl_source_span*));
 	offsets=(int*)calloc(patch->function_count,sizeof(int));if(!allocation->functions||!allocation->debug_spans||!offsets){error="Out of memory applying patch";goto fail;}
 	for(int i=0;i<patch->function_count;i++){hl_patch_function *src=patch->functions+i;hl_function *dst=allocation->functions+i;hl_function *live;dst->type=m->code->types+src->type;dst->findex=src->findex;live=combined_functions+layout.indexes[dst->findex];if(live){dst->obj=live->obj;dst->field=live->field;dst->ref=live->ref;}dst->nregs=src->register_count;dst->nops=src->instruction_count;dst->regs=(hl_type**)calloc(dst->nregs,sizeof(hl_type*));dst->ops=(hl_opcode*)calloc(dst->nops,sizeof(hl_opcode));if(!dst->regs||!dst->ops){error="Out of memory applying patch";goto fail;}for(int j=0;j<dst->nregs;j++)dst->regs[j]=m->code->types+src->registers[j];for(int j=0;j<dst->nops;j++){hl_patch_instruction *s=src->instructions+j;hl_opcode *d=dst->ops+j;d->op=(hl_op)s->opcode;if(s->operand_count>0)d->p1=s->operands[0];if(s->operand_count>1)d->p2=s->operands[1];if(s->operand_count>2)d->p3=s->operands[2];if(d->op==OSwitch){int cases=s->operands[1];d->p1=s->operands[0];d->p2=cases;d->p3=s->operands[2+cases];d->extra=(int*)malloc(sizeof(int)*(cases>0?cases:1));if(!d->extra){error="Out of memory applying patch";goto fail;}memcpy(d->extra,s->operands+2,sizeof(int)*cases);continue;}if(s->operand_count==4&&d->op!=OCallN&&d->op!=OCallMethod&&d->op!=OCallThis&&d->op!=OCallClosure&&d->op!=OMakeEnum)d->extra=(int*)(int_val)s->operands[3];if(s->operand_count>3&&(d->op==OCall3||d->op==OCall4||d->op==OCallN||d->op==OCallMethod||d->op==OCallThis||d->op==OCallClosure||d->op==OMakeEnum||d->op==OStructGet||d->op==OStructSet)){int count=d->op==OCall3?2:d->op==OCall4||d->op==OStructGet||d->op==OStructSet?3:s->operand_count-3;d->extra=(int*)malloc(sizeof(int)*count);if(!d->extra){error="Out of memory applying patch";goto fail;}memcpy(d->extra,s->operands+3,sizeof(int)*count);}}}
-	for(int i=0;i<patch->function_count;i++){hl_patch_function *src=patch->functions+i;hl_function *dst=allocation->functions+i;if(src->debug_count){dst->debug=(int*)calloc(src->debug_count*2,sizeof(int));allocation->debug_spans[i]=(hl_source_span*)calloc(src->debug_count,sizeof(hl_source_span));if(!dst->debug||!allocation->debug_spans[i]){error="Out of memory applying patch debug metadata";goto fail;}for(int j=0;j<src->debug_count;j++){hl_source_span span=src->debug_spans[j];int file=span.file<m->code->ndebugfiles+patch->debug_file_count?span.file:-1;if(file<0){error="Patch debug file is not present in module";goto fail;}span.file=file;dst->debug[j*2]=file;dst->debug[j*2+1]=span.line;allocation->debug_spans[i][j]=span;}}}
+	for(int i=0;i<patch->function_count;i++){hl_patch_function *src=patch->functions+i;hl_function *dst=allocation->functions+i;if(src->debug){dst->debug=(int*)malloc(sizeof(int)*2*(src->instruction_count+1));if(!dst->debug){error="Out of memory applying patch debug metadata";goto fail;}memcpy(dst->debug,src->debug,sizeof(int)*2*src->instruction_count);}if(src->debug_count){allocation->debug_spans[i]=(hl_source_span*)calloc(src->debug_count,sizeof(hl_source_span));if(!allocation->debug_spans[i]){error="Out of memory applying patch debug metadata";goto fail;}for(int j=0;j<src->debug_count;j++){hl_source_span span=src->debug_spans[j];int file=span.file<m->code->ndebugfiles+patch->debug_file_count?span.file:-1;if(file<0){error="Patch debug file is not present in module";goto fail;}span.file=file;allocation->debug_spans[i][j]=span;}}}
 	for(int i=0;i<patch->function_count;i++) {
 		int function_index=layout.indexes[allocation->functions[i].findex];
 		if(function_index<0||function_index>=layout.count){error="Invalid patch function slot";goto fail;}
@@ -1396,18 +1449,13 @@ h_bool hl_module_apply_patch( hl_module *m, hl_patch *patch, hl_patch_migration_
 #endif
 	live_block=patch_live_alloc(m);if(!live_block){error="Out of memory listing patch code";goto fail;}
 	if(inject_patch_failure(m,3,&error))goto fail;
+	// The debugger reads the patch's lines before they commit, so from the places as they will be.
+	code.debugplaces=patch->debug_places;code.ndebugplaces=patch->debug_place_count;
 	temp.jit_code=allocation->code;temp.codesize=allocation->code_size;temp.jit_debug=allocation->jit_debug;temp.gdb_jit_entry=NULL;hl_gdb_jit_register_patch(&temp);allocation->gdb_jit_entry=temp.gdb_jit_entry;free(combined_functions);combined_functions=NULL;
 	if(!reserve_patch_type_allocations(m,type_allocation_count+(combined_string_data!=NULL?1:0))){error="Out of memory publishing patch types";goto fail;}
 	if(patch->rename_count>0){
 		renamed_count=patch->rename_count;renamed_names=(char**)hl_malloc(&m->code->alloc,sizeof(char*)*renamed_count);
 		for(int i=0;i<renamed_count;i++){int length=(int)strlen(patch->renames[i].to);renamed_names[i]=(char*)hl_malloc(&m->code->alloc,length+1);memcpy(renamed_names[i],patch->renames[i].to,length+1);}
-	}
-	// A patch of sections brings the debug files its new code is in; they follow the module's.
-	if(patch->debug_file_count>0){
-		int n=m->code->ndebugfiles+patch->debug_file_count;
-		added_files=(char**)hl_malloc(&m->code->alloc,sizeof(char*)*n);added_file_lens=(int*)hl_malloc(&m->code->alloc,sizeof(int)*n);
-		memcpy(added_files,m->code->debugfiles,sizeof(char*)*m->code->ndebugfiles);memcpy(added_file_lens,m->code->debugfiles_lens,sizeof(int)*m->code->ndebugfiles);
-		for(int i=0;i<patch->debug_file_count;i++){int at=m->code->ndebugfiles+i;added_files[at]=(char*)hl_malloc(&m->code->alloc,patch->debug_file_lens[i]+1);memcpy(added_files[at],patch->debug_files[i],patch->debug_file_lens[i]+1);added_file_lens[at]=patch->debug_file_lens[i];}
 	}
 	/*
 	 * Nothing below can fail. The commit and the migrations run with every other thread stopped, so a thread sees the
@@ -1431,7 +1479,7 @@ h_bool hl_module_apply_patch( hl_module *m, hl_patch *patch, hl_patch_migration_
 	hl_module_crash_write_lock();
 	// A renamed function's name is its key's member, which stack traces and profiles show.
 	for(int i=0;i<renamed_count;i++)if(patch->renames[i].slot>=0){int at=m->functions_indexes[patch->renames[i].slot];m->code->function_names[at]=renamed_names[i];m->code->function_names_lens[at]=(int)strlen(renamed_names[i]);}
-	if(added_files){m->code->debugfiles=added_files;m->code->debugfiles_lens=added_file_lens;m->code->ndebugfiles+=patch->debug_file_count;}
+	publish_patch_debug(m,patch);
 	if(m->patch_lo==NULL||allocation->code<m->patch_lo)m->patch_lo=allocation->code;
 	if(m->patch_hi==NULL||(void*)((unsigned char*)allocation->code+allocation->code_size)>m->patch_hi)m->patch_hi=(unsigned char*)allocation->code+allocation->code_size;
 	for(int i=0;i<patch->function_count;i++){int slot=allocation->functions[i].findex;hl_patch_code *old=m->patch_owners[slot];void *target=(unsigned char*)allocation->code+offsets[i];hl_module_redirect_slot(m,slot,target);m->patch_owners[slot]=allocation;allocation->references++;if(old&&--old->references==0){if(m->patch_targets){old->next_retired=superseded;superseded=old;}else{old->next_retired=m->retired_patch_code;patch_store(m->retired_patch_code,old);}}}

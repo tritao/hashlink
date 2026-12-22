@@ -290,7 +290,7 @@ void hl_module_registry_snapshot_free( hl_module **modules, int count ) {
 	free(modules);
 }
 
-static uchar *module_resolve_symbol_snapshot( hl_module **modules, int module_count, void *addr, uchar *out, int *outSize, int **r_debug_addr ) {
+static uchar *module_resolve_symbol_snapshot( hl_module **modules, int module_count, void *addr, uchar *out, int *outSize, int **r_debug_addr, int *r_position ) {
 	int *debug_addr;
 	int file, line;
 	int pos = 0;
@@ -311,7 +311,7 @@ static uchar *module_resolve_symbol_snapshot( hl_module **modules, int module_co
 	// `*outSize` counts the terminator, which hl_from_utf8 writes after its `outLen` characters, so it gets one less than
 	// the room left (usprintf stops one short itself): a name longer than the buffer is cut, not written past it.
 	// extract debug info
-	if( !m->code->hasdebug || fdebug->debug == NULL ) {
+	if( !m->code->hasdebug || fdebug->debug == NULL || !hl_function_position(m->code,fdebug,fpos&0xFFFF,&file,&line) ) {
 		if( !out || *outSize <= 0 ) return NULL;
 		int size = *outSize;
 		if( qualified ) {
@@ -325,11 +325,13 @@ static uchar *module_resolve_symbol_snapshot( hl_module **modules, int module_co
 		return out;
 	}
 	debug_addr = fdebug->debug + ((fpos&0xFFFF) * 2);
-	file = debug_addr[0];
-	line = debug_addr[1];
 	if( r_debug_addr ) {
 		*r_debug_addr = debug_addr;
-		if( file < 0 ) return NULL; // already cached
+		if( r_position ) {
+			r_position[0] = file;
+			r_position[1] = line;
+		}
+		if( debug_addr[0] < 0 ) return NULL; // already cached
 	}
 	if( !out || *outSize <= 0 )
 		return NULL;
@@ -343,16 +345,16 @@ static uchar *module_resolve_symbol_snapshot( hl_module **modules, int module_co
 		pos += usprintf(out,size - pos,USTR("%s.~%s.%d("),fdebug->field.ref->obj->name, fdebug->field.ref->field.name, fdebug->ref);
 	else
 		pos += usprintf(out,size - pos,USTR("fun$%d("),fdebug->findex);
-	pos += hl_from_utf8(out + pos,size - pos - 1,m->code->debugfiles[file&0x7FFFFFFF]);
+	pos += hl_from_utf8(out + pos,size - pos - 1,m->code->debugfiles[file]);
 	pos += usprintf(out + pos, size - pos, USTR(":%d)"), line);
 	*outSize = pos;
 	return out;
 }
 
-uchar *hl_module_resolve_symbol_full( void *addr, uchar *out, int *outSize, int **r_debug_addr ) {
+uchar *hl_module_resolve_symbol_full( void *addr, uchar *out, int *outSize, int **r_debug_addr, int *r_position ) {
 	int count;
 	hl_module **modules = hl_module_registry_snapshot(&count);
-	uchar *result = module_resolve_symbol_snapshot(modules,count,addr,out,outSize,r_debug_addr);
+	uchar *result = module_resolve_symbol_snapshot(modules,count,addr,out,outSize,r_debug_addr,r_position);
 	hl_module_registry_snapshot_free(modules,count);
 	return result;
 }
@@ -393,7 +395,7 @@ const char *hl_module_resolve_jit_location( void *addr ) {
 }
 
 static uchar *module_resolve_symbol( void *addr, uchar *out, int *outSize ) {
-	return hl_module_resolve_symbol_full(addr,out,outSize,NULL);
+	return hl_module_resolve_symbol_full(addr,out,outSize,NULL,NULL);
 }
 
 #if defined(HL_LINUX) || defined(HL_MAC)
@@ -429,13 +431,12 @@ int hl_module_resolve_crash_location( void *address, char *buffer, int size ) {
 			out = crash_uint(out,end,fun->findex);
 		}
 		if( m->code->hasdebug && fun->debug && opcode >= 0 && opcode < fun->nops ) {
-			int *debug = fun->debug + opcode * 2;
-			int file = debug[0] & 0x7fffffff;
-			if( file < m->code->ndebugfiles ) {
+			int file, line;
+			if( hl_function_position(m->code,fun,opcode,&file,&line) ) {
 				out = crash_text(out,end,"(");
 				out = crash_text(out,end,m->code->debugfiles[file]);
 				out = crash_text(out,end,":");
-				out = crash_uint(out,end,debug[1]);
+				out = crash_uint(out,end,line);
 				out = crash_text(out,end,")");
 			}
 		}
@@ -1235,15 +1236,15 @@ h_bool hl_module_init_vtune( hl_module *m ) {
 		jm.method_size = VTUNE_OFFSET(dbg,f->nops);
 
 		int j;
-		int file = f->debug[0] & 0x7FFFFFFF;
+		int file, first;
+		if( !hl_function_position(m->code,f,0,&file,&first) ) continue;
 		int curline = -1;
 		LineNumberInfo *lines = (LineNumberInfo*)malloc(sizeof(LineNumberInfo)*f->nops);
 		int nlines = 0;
 		jm.source_file_name = m->code->debugfiles[file];
 		for(j=0;j<f->nops;j++) {
-			int file2 = f->debug[j<<1] & 0x7FFFFFFF;
-			int line = f->debug[(j<<1)|1];
-			if( file2 != file || line == curline ) continue;
+			int file2, line;
+			if( !hl_function_position(m->code,f,j,&file2,&line) || file2 != file || line == curline ) continue;
 			if( nlines ) lines[nlines-1].Offset = VTUNE_OFFSET(dbg,j);
 			lines[nlines].LineNumber = line;
 			curline = line;
