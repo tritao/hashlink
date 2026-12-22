@@ -298,6 +298,8 @@ HL_PRIM double hl_sys_time() {
 	static double time_diff = 0.;
 	LARGE_INTEGER time;
 
+	if( qpcFrequency.QuadPart == 0 )
+		QueryPerformanceFrequency(&qpcFrequency);
 	double freq = (double)qpcFrequency.QuadPart;
 	QueryPerformanceCounter(&time);
 	if( time_diff == 0 ) {
@@ -319,6 +321,8 @@ HL_PRIM double hl_sys_time() {
 
 HL_PRIM int64 hl_sys_timestamp_ms() {
 #ifdef HL_WIN
+	if( qpcFrequency.QuadPart == 0 )
+		QueryPerformanceFrequency(&qpcFrequency);
 	LARGE_INTEGER time;
 	QueryPerformanceCounter(&time);
 
