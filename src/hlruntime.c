@@ -733,10 +733,16 @@ void hl_runtime_module_set_patch_failure_stage( hl_runtime_module *runtime, int 
 
 hl_runtime_status hl_runtime_module_release( hl_runtime_module *runtime ) {
 	if( runtime == NULL ) return HL_RUNTIME_BAD_ARGUMENT;
+	runtime_clear_exception_state();
 	hl_mutex_acquire(runtime->lock);
 	if( !hl_module_retire_try(runtime->module,NULL) ) {
 		hl_mutex_release(runtime->lock);
-		return HL_RUNTIME_RETIRE_BLOCKED;
+		hl_gc_major();
+		hl_mutex_acquire(runtime->lock);
+		if( !hl_module_retire_try(runtime->module,NULL) ) {
+			hl_mutex_release(runtime->lock);
+			return HL_RUNTIME_RETIRE_BLOCKED;
+		}
 	}
 	runtime->module = NULL;
 	hl_mutex_release(runtime->lock);
