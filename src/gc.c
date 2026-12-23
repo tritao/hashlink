@@ -22,6 +22,7 @@
 #include "hl.h"
 #include "hlprof.h"
 #include "gc_inline.h"
+#include <limits.h>
 #if defined(__GLIBC__)
 #	include <malloc.h>
 #elif defined(__APPLE__)
@@ -3487,19 +3488,54 @@ void hl_alloc_init( hl_alloc *a ) {
 	a->cur = NULL;
 }
 
+// A pool's blocks grow with it, up to a huge page where the system has them, and a large table takes whole ones. A large
+// program's types fill many megabytes at startup: in small pages, each takes a fault to enter and is given back alone at exit.
+#define ALLOC_BLOCK_FIRST	(1 << 12)
+#define ALLOC_BLOCK_GROWTH	4
+#define ALLOC_BLOCK_HUGE	(1 << 21)
+
+static hl_alloc_block *alloc_block_new( int total ) {
+	hl_alloc_block *b = NULL;
+#	if defined(__linux__) && defined(MADV_HUGEPAGE)
+	if( total % ALLOC_BLOCK_HUGE == 0 ) {
+		void *aligned;
+		if( posix_memalign(&aligned,ALLOC_BLOCK_HUGE,total) == 0 ) {
+			b = (hl_alloc_block*)aligned;
+			madvise(b,total,MADV_HUGEPAGE); // only advice: a system without them uses its small pages
+		}
+	} else
+#	endif
+	b = (hl_alloc_block*)malloc(total);
+	if( b == NULL ) out_of_memory("malloc");
+	b->p = ((unsigned char*)b) + sizeof(hl_alloc_block);
+	b->size = total - (int)sizeof(hl_alloc_block);
+	return b;
+}
+
 void *hl_malloc( hl_alloc *a, int size ) {
 	hl_alloc_block *b = a->cur;
 	void *p;
 	if( !size ) return NULL;
 	size += hl_pad_size(size,&hlt_dyn);
 	if( b == NULL || b->size <= size ) {
-		int alloc = size < 4096-(int)sizeof(hl_alloc_block) ? 4096-(int)sizeof(hl_alloc_block) : size;
-		b = (hl_alloc_block *)malloc(sizeof(hl_alloc_block) + alloc);
-		if( b == NULL ) out_of_memory("malloc");
-		b->p = ((unsigned char*)b) + sizeof(hl_alloc_block);
-		b->size = alloc;
-		b->next = a->cur;
-		a->cur = b;
+		hl_alloc_block *cur = b;
+		int total = ALLOC_BLOCK_FIRST, needed = size + (int)sizeof(hl_alloc_block);
+		if( cur != NULL ) {
+			total = (int)(cur->p + cur->size - (unsigned char*)cur);
+			total = total >= ALLOC_BLOCK_HUGE / ALLOC_BLOCK_GROWTH ? ALLOC_BLOCK_HUGE : total * ALLOC_BLOCK_GROWTH;
+		}
+		if( needed > total ) total = needed;
+		if( total > ALLOC_BLOCK_HUGE / 2 && total <= INT_MAX - ALLOC_BLOCK_HUGE )
+			total = (total + ALLOC_BLOCK_HUGE - 1) & ~(ALLOC_BLOCK_HUGE - 1);
+		b = alloc_block_new(total);
+		// The block with more room left serves what comes next.
+		if( cur != NULL && cur->size >= b->size - size ) {
+			b->next = cur->next;
+			cur->next = b;
+		} else {
+			b->next = cur;
+			a->cur = b;
+		}
 	}
 	p = b->p;
 	b->p += size;
@@ -3515,18 +3551,14 @@ void *hl_zalloc( hl_alloc *a, int size ) {
 
 void hl_free( hl_alloc *a ) {
 	hl_alloc_block *b = a->cur;
-	int_val prev = 0;
-	int size = 0;
+	bool inside = false; // our allocator may itself be in one of its blocks
 	while( b ) {
 		hl_alloc_block *n = b->next;
-		size = (int)(b->p + b->size - ((unsigned char*)b));
-		prev = (int_val)b;
+		if( (unsigned char*)a >= (unsigned char*)b && (unsigned char*)a < b->p + b->size ) inside = true;
 		free(b);
 		b = n;
 	}
-	// check if our allocator was not part of the last free block
-	if( (int_val)a < prev || (int_val)a > prev+size )
-		a->cur = NULL;
+	if( !inside ) a->cur = NULL;
 }
 
 #ifdef HL_ANDROID
