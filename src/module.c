@@ -1392,9 +1392,23 @@ vdynamic *hl_module_build_constant( hl_module *m, hl_code *code, hl_constant *c 
 	return v;
 }
 
-static void hl_module_init_constant( hl_module *m, hl_constant *c ) {
-	hl_module_build_constant(m, m->code, c);
-	hl_remove_root(m->globals_data + m->globals_indexes[c->global]);
+/*
+	Sets the module's globals from `first` on, whose memory is zero: builds the constants, then roots the others for the
+	collector. A constant is the module's own memory and is never assigned, so it needs no root, and most globals are constants.
+*/
+static void module_init_globals( hl_module *m, int first ) {
+	int i;
+	hl_code *code = m->code;
+	for(i=0;i<code->nconstants;i++)
+		if( code->constants[i].global >= first )
+			hl_module_build_constant(m, code, code->constants + i);
+	for(i=first;i<code->nglobals;i++) {
+		hl_type *t = code->globals[i];
+		void **global = (void**)(m->globals_data + m->globals_indexes[i]);
+		if( !hl_is_ptr(t) || *global != NULL ) continue;
+		if( t->kind == HFUN ) *global = null_function;
+		hl_add_root_owner(global,m);
+	}
 }
 
 /* Room for the String constants that patches add, allocated before the JIT bakes the globals' addresses into code. */
@@ -1469,29 +1483,12 @@ static bool module_init_prepare( hl_module *m, int flags ) {
 	}
 	else if( (flags & HL_MODULE_PATCHABLE) != 0 && !module_reserve_patch_globals(m) )
 		return false;
-	// RESET globals
-	for(i=0;i<m->code->nglobals;i++) {
-		hl_type *t = m->code->globals[i];
-		if( t->kind == HFUN ) *(void**)(m->globals_data + m->globals_indexes[i]) = null_function;
-		if( hl_is_ptr(t) )
-			hl_add_root_owner(m->globals_data+m->globals_indexes[i],m);
-	}
 	// inits
 	if( hot_reload ) m->hash = hl_code_hash_alloc(m->code);
 	hl_module_init_natives(m);
 	hl_module_init_indexes(m);
+	module_init_globals(m, 0);
 	return true;
-}
-
-/* What every module's initialization does once its functions have code: constants and the module registry. */
-static void module_init_publish( hl_module *m ) {
-	int i;
-	// INIT constants
-	for(i=0;i<m->code->nconstants;i++) {
-		hl_constant *c = m->code->constants + i;
-		hl_module_init_constant(m, c);
-	}
-	hl_module_add(m);
 }
 
 int hl_module_init( hl_module *m, int flags ) {
@@ -1533,7 +1530,7 @@ int hl_module_init( hl_module *m, int flags ) {
 		m->functions_ptrs[f->findex] = ((unsigned char*)m->jit_code) + ((int_val)m->functions_ptrs[f->findex]);
 	}
 	if( m->patchable && !module_init_patch_entries(m) ) return 0;
-	module_init_publish(m);
+	hl_module_add(m);
 	hl_gdb_jit_register(m);
 	hl_setup.resolve_symbol = module_resolve_symbol;
 	hl_setup.capture_stack = module_capture_stack;
@@ -1583,7 +1580,7 @@ int hl_module_init_aot( hl_module *m, void **functions ) {
 			return 0;
 		m->functions_ptrs[f->findex] = functions[f->findex];
 	}
-	module_init_publish(m);
+	hl_module_add(m);
 	return 1;
 }
 
@@ -1767,8 +1764,6 @@ h_bool hl_module_patch( hl_module *m1, hl_code *c ) {
 		gsize += hl_pad_size(gsize, t);
 		m2->globals_indexes[i] = gsize;
 		gsize += hl_type_size(t);
-		if( hl_is_ptr(t) )
-			hl_add_root_owner(m2->globals_data+m2->globals_indexes[i],m2);
 	}
 	memset(m2->globals_data+m1->globals_size,0,gsize - m1->globals_size);
 	m2->globals_size = gsize;
@@ -1778,11 +1773,7 @@ h_bool hl_module_patch( hl_module *m1, hl_code *c ) {
 	hl_jit_reset(ctx, m2);
 	hl_code_hash_finalize(m2->hash);
 
-	for(i=0;i<m2->code->nconstants;i++) {
-		hl_constant *c = m2->code->constants + i;
-		if( c->global >= m1->code->nglobals )
-			hl_module_init_constant(m2, c);
-	}
+	module_init_globals(m2, m1->code->nglobals);
 
 	for(i2=0;i2<m2->code->nfunctions;i2++) {
 		hl_function *f2 = m2->code->functions + i2;
