@@ -38,6 +38,9 @@ typedef struct {
 	int pos;
 	const char *error;
 	hl_code *code;
+	/* By string, the hash of the member name it is, 0 before it is read as one: the same names come up in type after type, and
+	   hashing one takes the lock of the runtime's names. */
+	int *name_hashes;
 } hl_reader;
 
 #undef ERROR
@@ -151,6 +154,20 @@ static const uchar *hl_read_ustring( hl_reader *r ) {
 	return hl_get_ustring(r->code,i);
 }
 
+/* The name of a field or method, and its hash, which the runtime then knows the name of. */
+static const uchar *hl_read_member_name( hl_reader *r, int *hash ) {
+	int i = INDEX();
+	const uchar *name;
+	if( i < 0 || i >= r->code->nstrings ) {
+		ERROR("Invalid string index");
+		i = 0;
+	}
+	name = hl_get_ustring(r->code,i);
+	if( r->name_hashes[i] == 0 ) r->name_hashes[i] = hl_hash_gen(name,true);
+	*hash = r->name_hashes[i];
+	return name;
+}
+
 static void hl_read_type( hl_reader *r, hl_type *t ) {
 	t->kind = READ();
 	t->class_id = -1;
@@ -206,14 +223,12 @@ static void hl_read_type( hl_reader *r, hl_type *t ) {
 			t->obj->implements = (hl_type**)hl_malloc(&r->code->alloc,sizeof(hl_type*)*nimplements);
 			for(i=0;i<nfields;i++) {
 				hl_obj_field *f = t->obj->fields + i;
-				f->name = hl_read_ustring(r);
-				f->hashed_name = hl_hash_gen(f->name,true);
+				f->name = hl_read_member_name(r,&f->hashed_name);
 				f->t = hl_get_type(r);
 			}
 			for(i=0;i<nproto;i++) {
 				hl_obj_proto *p = t->obj->proto + i;
-				p->name = hl_read_ustring(r);
-				p->hashed_name = hl_hash_gen(p->name,true);
+				p->name = hl_read_member_name(r,&p->hashed_name);
 				p->findex = UINDEX();
 				p->pindex = INDEX();
 			}
@@ -236,8 +251,7 @@ static void hl_read_type( hl_reader *r, hl_type *t ) {
 			t->virt->fields = (hl_obj_field*)hl_malloc(&r->code->alloc,sizeof(hl_obj_field)*nfields);
 			for(i=0;i<nfields;i++) {
 				hl_obj_field *f = t->virt->fields + i;
-				f->name = hl_read_ustring(r);
-				f->hashed_name = hl_hash_gen(f->name,true);
+				f->name = hl_read_member_name(r,&f->hashed_name);
 				f->t = hl_get_type(r);
 			}
 		}
@@ -614,13 +628,7 @@ static int *hl_read_debug_infos( hl_reader *r, int nops ) {
 	return debug;
 }
 
-hl_code *hl_code_read_patchable( const unsigned char *data, int size, char **error_msg ) {
-	if( size >= 4 && data[0] == 'H' && data[1] == 'L' && data[2] == 'B' && data[3] == 9 )
-		return hl_code_link_patchable(data, size, error_msg);
-	return hl_code_read(data, size, error_msg);
-}
-
-hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
+static hl_code *code_read( const unsigned char *data, int size, bool patchable, char **error_msg ) {
 	hl_reader _r = { data, size, 0, 0, NULL };
 	hl_reader *r = &_r;
 	hl_code *c;
@@ -630,7 +638,7 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 	int max_version = 11;
 	// HLB 9 holds per-module sections, which the linker joins into the same tables.
 	if( size >= 4 && data[0] == 'H' && data[1] == 'L' && data[2] == 'B' && data[3] == 9 )
-		return hl_code_link(data, size, error_msg);
+		return patchable ? hl_code_link_patchable(data, size, error_msg) : hl_code_link(data, size, error_msg);
 	hl_alloc_init(&alloc);
 	c = hl_zalloc(&alloc,sizeof(hl_code));
 	c->alloc = alloc;
@@ -688,8 +696,9 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 		ALLOC(c->debugplaces, hl_debug_place, c->ndebugplaces);
 		for(i=0;i<c->ndebugplaces;i++) c->debugplaces[i].file = i;
 	}
-	c->types_capacity = c->ntypes > 0x7FFFFFFF - HL_PATCH_TYPE_RESERVE ? c->ntypes : c->ntypes + HL_PATCH_TYPE_RESERVE;
+	c->types_capacity = hl_patch_capacity(c->ntypes,HL_PATCH_TYPE_RESERVE,0,patchable);
 	ALLOC(c->types, hl_type, c->types_capacity);
+	r->name_hashes = (int*)hl_zalloc(&c->falloc,c->nstrings*sizeof(int));
 	for(i=0;i<c->ntypes;i++) {
 		hl_read_type(r, c->types + i);
 		CHK_ERROR();
@@ -708,7 +717,7 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 		n->findex = UINDEX();
 	}
 	CHK_ERROR();
-	c->functions_capacity = c->nfunctions > 0x7FFFFFFF - HL_PATCH_FUNCTION_RESERVE - c->nnatives ? c->nfunctions : c->nfunctions + HL_PATCH_FUNCTION_RESERVE;
+	c->functions_capacity = hl_patch_capacity(c->nfunctions,HL_PATCH_FUNCTION_RESERVE,c->nnatives,patchable);
 	ALLOC(c->functions, hl_function, c->functions_capacity);
 	ALLOC(c->function_stable_ids, int, c->functions_capacity);
 	ALLOC(c->function_names, char*, c->functions_capacity);
@@ -786,6 +795,14 @@ hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
 	}
 	for(i=0;i<c->nfunctions;i++) if( c->function_stable_ids[i] < 0 ) c->function_stable_ids[i] = c->functions[i].findex;
 	return c;
+}
+
+hl_code *hl_code_read_patchable( const unsigned char *data, int size, char **error_msg ) {
+	return code_read(data,size,true,error_msg);
+}
+
+hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
+	return code_read(data,size,false,error_msg);
 }
 
 /*

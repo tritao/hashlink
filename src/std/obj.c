@@ -166,10 +166,36 @@ static hl_field_lookup *obj_resolve_field( hl_type_obj *o, int hfield ) {
 	return NULL;
 }
 
+/* The name of each cached field hash: open addressing with linear probing, a power of two of entries, at most half of them used
+   (a free one has no name). A program has tens of thousands of names, all registered as its types load. */
+typedef struct {
+	int hash;
+	uchar *name;
+} hl_cached_name;
+
 static int hl_cache_count = 0;
 static int hl_cache_size = 0;
 static hl_mutex *hl_cache_lock = NULL;
-static hl_field_lookup *hl_cache = NULL;
+static hl_cached_name *hl_cache = NULL;
+
+/* The entry of `hash`, or the free one it goes in. The table must have entries. */
+static hl_cached_name *hl_cache_entry( hl_cached_name *cache, int size, int hash ) {
+	unsigned int at = (unsigned int)hash * 2654435761u;
+	at ^= at >> 16;
+	while( cache[at &= size - 1].name != NULL && cache[at].hash != hash ) at++;
+	return cache + at;
+}
+
+static void hl_cache_grow() {
+	int size = hl_cache_size ? hl_cache_size * 2 : 1024;
+	hl_cached_name *cache = (hl_cached_name*)calloc(size,sizeof(hl_cached_name));
+	if( cache == NULL ) hl_fatal("Out of memory");
+	for(int i=0;i<hl_cache_size;i++)
+		if( hl_cache[i].name != NULL ) *hl_cache_entry(cache,size,hl_cache[i].hash) = hl_cache[i];
+	free(hl_cache);
+	hl_cache = cache;
+	hl_cache_size = size;
+}
 
 void hl_cache_init() {
 #	ifdef HL_THREADS
@@ -202,25 +228,19 @@ HL_PRIM int hl_hash_gen( const uchar *name, bool cache_name ) {
 	}
 	h %= 0x1FFFFF7B;
 	if( cache_name ) {
-		hl_field_lookup *l;
+		hl_cached_name *entry;
 		hl_mutex_acquire(hl_cache_lock);
-		l = hl_lookup_find(hl_cache, hl_cache_count, h);
+		if( hl_cache_count * 2 >= hl_cache_size ) hl_cache_grow();
+		entry = hl_cache_entry(hl_cache,hl_cache_size,h);
 		// check for potential conflict (see haxe#5572)
-		while( l && ucmp((uchar*)l->t,oname) != 0 ) {
+		while( entry->name != NULL && ucmp(entry->name,oname) != 0 ) {
 			h++;
-			l = hl_lookup_find(hl_cache, hl_cache_count, h);
+			entry = hl_cache_entry(hl_cache,hl_cache_size,h);
 		}
-		if( l == NULL ) {
-			if( hl_cache_size == hl_cache_count ) {
-				// resize
-				int newsize = hl_cache_size ? (hl_cache_size * 3) >> 1 : 16;
-				hl_field_lookup *cache = (hl_field_lookup*)malloc(sizeof(hl_field_lookup) * newsize);
-				memcpy(cache,hl_cache,sizeof(hl_field_lookup) * hl_cache_count);
-				free(hl_cache);
-				hl_cache = cache;
-				hl_cache_size = newsize;
-			}
-			hl_lookup_insert(hl_cache,hl_cache_count++,h,(hl_type*)ustrdup(oname),0);
+		if( entry->name == NULL ) {
+			entry->hash = h;
+			entry->name = ustrdup(oname);
+			hl_cache_count++;
 		}
 		hl_mutex_release(hl_cache_lock);
 	}
@@ -228,13 +248,11 @@ HL_PRIM int hl_hash_gen( const uchar *name, bool cache_name ) {
 }
 
 HL_PRIM vbyte *hl_field_name( int hash ) {
-	hl_field_lookup *l;
-	vbyte *name;
+	const uchar *name;
 	hl_mutex_acquire(hl_cache_lock);
-	l = hl_lookup_find(hl_cache, hl_cache_count, hash);
-	name = l ? (vbyte*)l->t : (vbyte*)USTR("???");
+	name = hl_cache_size ? hl_cache_entry(hl_cache,hl_cache_size,hash)->name : NULL;
 	hl_mutex_release(hl_cache_lock);
-	return name;
+	return (vbyte*)(name ? name : USTR("???"));
 }
 
 HL_PRIM void hl_cache_free() {
@@ -244,8 +262,8 @@ HL_PRIM void hl_cache_free() {
 	}
 	typed_slot_count = 0;
 	int i;
-	for(i=0;i<hl_cache_count;i++)
-		free(hl_cache[i].t);
+	for(i=0;i<hl_cache_size;i++)
+		free(hl_cache[i].name);
 	free(hl_cache);
 	hl_cache = NULL;
 	hl_cache_count = hl_cache_size = 0;

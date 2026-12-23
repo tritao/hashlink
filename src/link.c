@@ -2374,7 +2374,7 @@ static void link_file( link_ctx *L, const unsigned char *data, int size ) {
 		nconstants += s->nconstants;
 		nfiles += s->ndebugfiles;
 	}
-	c->types_capacity = ntypes > 0x7FFFFFFF - HL_PATCH_TYPE_RESERVE ? ntypes : ntypes + HL_PATCH_TYPE_RESERVE;
+	c->types_capacity = hl_patch_capacity(ntypes, HL_PATCH_TYPE_RESERVE, 0, L->keep);
 	c->types = (hl_type*)hl_zalloc(&c->alloc, sizeof(hl_type) * c->types_capacity);
 	c->ntypes = L->nowned_types;
 	c->globals = (hl_type**)hl_zalloc(&c->alloc, sizeof(hl_type*) * (c->nglobals + nconstants + 1));
@@ -2389,7 +2389,7 @@ static void link_file( link_ctx *L, const unsigned char *data, int size ) {
 	c->debugfiles = (char**)hl_zalloc(&c->alloc, sizeof(char*) * (nfiles + 1));
 	c->debugfiles_lens = (int*)hl_zalloc(&c->alloc, sizeof(int) * (nfiles + 1));
 	c->natives = (hl_native*)hl_zalloc(&c->alloc, sizeof(hl_native) * (c->nnatives + 1));
-	c->functions_capacity = c->nfunctions > 0x7FFFFFFF - HL_PATCH_FUNCTION_RESERVE - c->nnatives ? c->nfunctions : c->nfunctions + HL_PATCH_FUNCTION_RESERVE;
+	c->functions_capacity = hl_patch_capacity(c->nfunctions, HL_PATCH_FUNCTION_RESERVE, c->nnatives, L->keep);
 	c->functions = (hl_function*)hl_zalloc(&c->alloc, sizeof(hl_function) * c->functions_capacity);
 	c->function_stable_ids = (int*)hl_zalloc(&c->alloc, sizeof(int) * c->functions_capacity);
 	c->function_names = (char**)hl_zalloc(&c->alloc, sizeof(char*) * c->functions_capacity);

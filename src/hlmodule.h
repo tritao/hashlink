@@ -120,13 +120,19 @@ typedef struct {
 	unsigned char *data;
 } hl_debug_section;
 
-/* Extra contiguous type slots reserved at load time for non-moving patch metadata. */
+/* Extra contiguous type slots reserved, in a patchable module only, for non-moving patch metadata. */
 #define HL_PATCH_TYPE_RESERVE 65536
-/* Function slots reserved at load time for functions that patches add. */
+/* Function slots reserved, in a patchable module only, for functions that patches add. */
 #define HL_PATCH_FUNCTION_RESERVE 4096
 /* Pointer globals reserved at load time, in a patchable module only, for the String constants that patches add. A patch
    cannot move the globals once the JIT has baked their addresses into code, so the room is allocated up front. */
 #define HL_PATCH_GLOBAL_RESERVE 16384
+
+/* How many entries a table of `count` gets: with room for `reserve` more when the module takes patches, unless that, and the
+   `others` counted beside them, would not fit an int. */
+static inline int hl_patch_capacity( int count, int reserve, int others, bool patchable ) {
+	return patchable && count <= 0x7FFFFFFF - reserve - others ? count + reserve : count;
+}
 
 typedef struct {
 	int version;
