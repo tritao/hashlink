@@ -46,6 +46,7 @@ typedef struct {
 	hl_type *t;
 	int id;
 	int write_pos;
+	struct _reg_write *writes; // the blocks that assign it, unless referenced
 	int scope_end;
 	// Passed by reference somewhere in the function (ORef): a callee can change it through the address, so the constant it
 	// was last assigned does not describe what a later read sees.
@@ -112,6 +113,20 @@ struct _emit_block {
 	int written_count;
 	phi_arr phis;
 	emit_block *wait_seal_next;
+	// The innermost loop the block was emitted in, by the block it starts with (itself when it starts one).
+	emit_block *loop;
+	// The nearest block every path here goes through, NULL when there is none, and a further one of those to skip to.
+	emit_block *idom;
+	emit_block *dom_skip;
+	int dom_depth;
+	bool dom_known;
+};
+
+// The blocks that assign a register, the last one emitted first.
+typedef struct _reg_write reg_write;
+struct _reg_write {
+	emit_block *b;
+	reg_write *older;
 };
 
 struct _tmp_phi {
@@ -462,6 +477,7 @@ static emit_block *alloc_block( emit_ctx *ctx ) {
 	emit_block *b = hl_zalloc(&ctx->jit->falloc, sizeof(emit_block));
 	b->id = blocks_count(ctx->blocks);
 	b->start_pos = ctx->emit_pos;
+	b->loop = ctx->wait_seal;
 	blocks_add(ctx->blocks, b);
 	if( b->id > 0 ) emit_gen_size(ctx, BLOCK, b->id);
 	return b;
@@ -543,7 +559,71 @@ static void block_add_pred( emit_ctx *ctx, emit_block *b, emit_block *p ) {
 			return;
 	blocks_add(b->preds,p);
 	blocks_add(p->nexts,b);
+	// A jump back does not change what every path to the block goes through.
+	if( p->id < b->id ) b->dom_known = false;
 	emit_debug("  PRED #%d\n",p->id);
+}
+
+// The nearest block that every path to either goes through.
+static emit_block *dom_common( emit_block *a, emit_block *b ) {
+	while( a && b && a != b ) {
+		if( a->dom_depth < b->dom_depth ) {
+			emit_block *t = a;
+			a = b;
+			b = t;
+		}
+		if( a->dom_depth > b->dom_depth )
+			a = a->dom_skip && a->dom_skip->dom_depth >= b->dom_depth ? a->dom_skip : a->idom;
+		else if( a->dom_skip != b->dom_skip ) {
+			// equal depths skip to equal depths
+			a = a->dom_skip;
+			b = b->dom_skip;
+		} else {
+			a = a->idom;
+			b = b->idom;
+		}
+	}
+	return a && b ? a : NULL;
+}
+
+// Blocks are emitted after those that jump forward to them, whose own answers are therefore known.
+static void block_dominators( emit_block *b ) {
+	emit_block *d = NULL;
+	bool first = true;
+	for_iter(blocks,p,b->preds) {
+		if( p->id >= b->id ) continue;
+		d = first ? p : dom_common(d,p);
+		first = false;
+	}
+	b->idom = d;
+	b->dom_depth = d ? d->dom_depth + 1 : 0;
+	// Skips double up like the digits of a skew binary number, so any ancestor is a logarithmic number of steps away.
+	emit_block *s = d ? d->dom_skip : NULL;
+	b->dom_skip = s && s->dom_skip && d->dom_depth - s->dom_depth == s->dom_depth - s->dom_skip->dom_depth ? s->dom_skip : d;
+	b->dom_known = true;
+}
+
+static bool block_dominates( emit_block *a, emit_block *b ) {
+	if( !b->dom_known ) block_dominators(b);
+	while( b && b->dom_depth > a->dom_depth )
+		b = b->dom_skip && b->dom_skip->dom_depth >= a->dom_depth ? b->dom_skip : b->idom;
+	return a == b;
+}
+
+/*
+	An earlier block where the register has the value it has at the end of b, NULL when only the paths to b can tell.
+	Blocks between the last one that assigns the register and b leave it alone, so when every path goes through that
+	one, its value arrives, however many branches there are on the way. A loop around b is the exception: a later part
+	of it may assign the register and come back, so its start decides.
+*/
+static emit_block *block_var_source( emit_block *b, vreg *r ) {
+	reg_write *w = r->writes;
+	while( w && w->b->id > b->id )
+		w = w->older;
+	emit_block *from = w ? w->b : NULL;
+	if( b->loop && (!from || b->loop->id > from->id) )
+		from = b->loop;
+	return from && from != b && block_dominates(from,b) ? from : NULL;
 }
 
 static void store_block_var( emit_ctx *ctx, emit_block *b, vreg *r, ereg v ) {
@@ -558,6 +638,7 @@ static void store_block_var( emit_ctx *ctx, emit_block *b, vreg *r, ereg v ) {
 static bool split_block( emit_ctx *ctx ) {
 	if( ctx->current_block->start_pos == ctx->emit_pos-1 )
 		return false;
+	if( !ctx->current_block->dom_known ) block_dominators(ctx->current_block);
 	emit_block *b = alloc_block(ctx);
 	b->sealed = true;
 	emit_debug("BLOCK #%d@%X[%X]\n",b->id,b->start_pos,ctx->op_pos);
@@ -653,8 +734,15 @@ static void emit_store_reg( emit_ctx *ctx, vreg *to, ereg v ) {
 	if( IS_NULL(v) ) jit_assert();
 	if( to->referenced )
 		STORE_MEM(to->home, 0, v);
-	else
+	else {
 		store_block_var(ctx,ctx->current_block,to,v);
+		if( !to->writes || to->writes->b != ctx->current_block ) {
+			reg_write *w = (reg_write*)hl_malloc(&ctx->jit->falloc, sizeof(reg_write));
+			w->b = ctx->current_block;
+			w->older = to->writes;
+			to->writes = w;
+		}
+	}
 	if( ctx->trap_count > 0 ) {
 		for(int i=0;i<ctx->trap_count;i++) {
 			trap_inf *t = &ctx->traps[i];
@@ -809,6 +897,9 @@ static ereg emit_load_reg_block( emit_ctx *ctx, emit_block *b, vreg *r ) {
 	ereg v = get_block_var(ctx, b, r->id);
 	if( !IS_NULL(v) )
 		return v;
+	emit_block *from = block_var_source(b, r);
+	if( from )
+		return emit_load_reg_block(ctx, from, r);
 	if( !b->sealed || b->resolving ) {
 		tmp_phi *p = alloc_phi(ctx,b,r);
 		emit_debug("%sPHI-SEALED %s = R%d\n",phi_prefix(ctx),val_str(p->value,p->mode),r->id);
@@ -1625,6 +1716,7 @@ void hl_emit_function( jit_ctx *jit ) {
 		vreg *r = R(i);
 		r->t = f->regs[i];
 		r->write_pos = -1;
+		r->writes = NULL;
 		r->scope_end = SCOPE_NONE;
 		r->referenced = false;
 	}
@@ -1827,6 +1919,7 @@ static void prepare_loop_block( emit_ctx *ctx ) {
 			b->wait_nexts++;
 			if( b->sealed ) {
 				b->sealed = false;
+				b->loop = b;
 				b->wait_seal_next = ctx->wait_seal;
 				ctx->wait_seal = b;
 			}
