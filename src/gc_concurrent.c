@@ -758,37 +758,23 @@ static void gc_cm_unmark_unused( void ) {
 	}
 }
 
+static void gc_cm_note_unused_run( gc_pheader *ph, int bid, int count ) {
+	if( !gc_allocator_fixed_blocks(ph) ) return;
+	if( gc_cm_unused_count == gc_cm_unused_max ) {
+		gc_cm_unused_max = gc_cm_unused_max ? gc_cm_unused_max * 2 : 256;
+		gc_cm_unused_runs = (gc_cm_run_taken*)realloc(gc_cm_unused_runs,sizeof(gc_cm_run_taken) * gc_cm_unused_max);
+		if( !gc_cm_unused_runs ) out_of_memory("concurrent mark log");
+	}
+	gc_cm_run_taken *r = &gc_cm_unused_runs[gc_cm_unused_count++];
+	r->page = ph;
+	r->bid = bid;
+	r->count = count;
+}
+
 // With the world stopping for the remark: the blocks of `t`'s buffers that were taken during the mark and not handed out.
 static void gc_cm_note_unused( hl_thread_info *t ) {
 #	ifdef GC_TLAB
-	if( !gc_cm_finishing || !t || !t->gc_tlab ) return;
-	gc_tlab_slot *slots = (gc_tlab_slot*)t->gc_tlab;
-	gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
-	gc_tlab_used *used = GC_TLAB_USED(t);
-	for(int u=0;u<used->count;u++) {
-		int i = used->index[u];
-		unsigned char *ranges[1 + GC_TLAB_STASH][2];
-		int n = 0;
-		if( slots[i].cur < slots[i].end ) { ranges[n][0] = slots[i].cur; ranges[n][1] = slots[i].end; n++; }
-		gc_tlab_stash *stash = stashes[i];
-		if( stash && stash->epoch == gc_tlab_epoch )
-			for(int j=stash->next;j<stash->count;j++) { ranges[n][0] = stash->start[j]; ranges[n][1] = stash->end[j]; n++; }
-		for(int k=0;k<n;k++) {
-			gc_pheader *ph = GC_GET_PAGE(ranges[k][0]);
-			if( !ph || !gc_allocator_fixed_blocks(ph) ) continue;
-			int first = gc_allocator_block_index(ph,(size_t)(ranges[k][0] - ph->base));
-			int last = gc_allocator_block_index(ph,(size_t)(ranges[k][1] - ph->base));
-			if( gc_cm_unused_count == gc_cm_unused_max ) {
-				gc_cm_unused_max = gc_cm_unused_max ? gc_cm_unused_max * 2 : 256;
-				gc_cm_unused_runs = (gc_cm_run_taken*)realloc(gc_cm_unused_runs,sizeof(gc_cm_run_taken) * gc_cm_unused_max);
-				if( !gc_cm_unused_runs ) out_of_memory("concurrent mark log");
-			}
-			gc_cm_run_taken *r = &gc_cm_unused_runs[gc_cm_unused_count++];
-			r->page = ph;
-			r->bid = first;
-			r->count = last - first;
-		}
-	}
+	if( gc_cm_finishing ) gc_tlab_each_unused(t,gc_cm_note_unused_run);
 #	else
 	(void)t;
 #	endif

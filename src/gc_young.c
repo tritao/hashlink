@@ -371,16 +371,34 @@ static void gc_young_trace_referrers( unsigned char **young_marks ) {
 /* For the check, on each page (young_free): the free blocks, taken before the mark. A conservative word can mark a free
  * block, and a mark then follows its stale words to other free or reused blocks: what only free blocks reach is garbage
  * either way, so the check leaves free blocks out. The free blocks are those on the free list, and on a page not
- * allocated from since the last sweep (its free list not rebuilt yet), also every unmarked block.
+ * allocated from since the last sweep (its free list not rebuilt yet), also every unmarked block. The blocks the threads'
+ * allocation buffers had reserved and not handed out are free too, and on no list: they are noted when the
+ * buffers are emptied (gc_young_note_unused), as the world stops or their thread ends, and stay noted until a collection.
  * They are kept on the page, not by its place in the page lists: a full mark that evacuates takes empty pages out of the
  * lists, frees some and adds others. A page added during the mark has none. */
-static void gc_young_take_free_bits( void ) {
-	GC_EACH_PAGE(ph) {
-		free(ph->young_free);
+static unsigned char *gc_young_free_bits( gc_pheader *ph ) {
+	if( !ph->young_free ) {
 		ph->young_free = (unsigned char*)calloc((ph->block_count + 7) >> 3,1);
 		if( !ph->young_free ) out_of_memory("young check");
-		gc_allocator_free_bits(ph,ph->young_free);
 	}
+	return ph->young_free;
+}
+
+static void gc_young_take_free_bits( void ) {
+	GC_EACH_PAGE(ph) gc_allocator_free_bits(ph,gc_young_free_bits(ph));
+}
+
+static void gc_young_note_unused_run( gc_pheader *ph, int bid, int count ) {
+	gc_bits_set(gc_young_free_bits(ph),bid,count);
+}
+
+// Before thread `t`'s buffers are emptied: the world is stopping, or the thread is ending.
+static void gc_young_note_unused( hl_thread_info *t ) {
+#	ifdef GC_TLAB
+	if( gc_young_enabled && gc_young_verify ) gc_tlab_each_unused(t,gc_young_note_unused_run);
+#	else
+	(void)t;
+#	endif
 }
 
 static void gc_young_drop_free_bits( void ) {

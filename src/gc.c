@@ -257,6 +257,7 @@ static bool gc_young_full_due( void );
 static void gc_young_add_finalizer( void *block );
 static void gc_young_call_finalizers( void );
 static int gc_young_verify;
+static void gc_young_note_unused( hl_thread_info *t );
 static void gc_young_taken( gc_pheader *ph, int bid, int count );
 static void gc_cards_taken( gc_pheader *ph, int bid, int count );
 static bool gc_plausible_type( hl_type *t );
@@ -409,6 +410,31 @@ static void gc_tlab_reset( hl_thread_info *t ) {
 		used->listed[i] = 0;
 	}
 	used->count = 0;
+}
+
+// Calls `each` with every run of blocks thread `t` has reserved in its buffers and not handed out: free blocks that are on
+// no free list, and hold the words they held before they were reserved.
+static void gc_tlab_each_unused( hl_thread_info *t, void (*each)( gc_pheader *ph, int bid, int count ) ) {
+	if( t == NULL || t->gc_tlab == NULL ) return;
+	gc_tlab_slot *slots = (gc_tlab_slot*)t->gc_tlab;
+	gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
+	gc_tlab_used *used = GC_TLAB_USED(t);
+	for(int k=0;k<used->count;k++) {
+		int i = used->index[k];
+		gc_tlab_stash *stash = stashes[i];
+		int next = stash && stash->epoch == gc_tlab_epoch ? stash->next : 0;
+		int runs = stash && stash->epoch == gc_tlab_epoch ? stash->count : 0;
+		for(int j=next-1;j<runs;j++) {
+			// the run being handed out first, then the stashed ones
+			unsigned char *start = j < next ? slots[i].cur : stash->start[j];
+			unsigned char *end = j < next ? slots[i].end : stash->end[j];
+			if( start >= end ) continue;
+			gc_pheader *ph = GC_GET_PAGE(start);
+			if( !ph ) continue;
+			int bid = gc_allocator_block_index(ph,(size_t)(start - ph->base));
+			each(ph,bid,gc_allocator_block_index(ph,(size_t)(end - ph->base)) - bid);
+		}
+	}
 }
 
 // The blocks thread `t` has reserved in its buffers and not handed out yet. A refill counts a whole run as allocated, so
@@ -814,6 +840,7 @@ HL_API void hl_unregister_thread() {
 #	ifdef GC_TLAB
 	if( t->gc_tlab ) {
 		gc_free_batch_flush(t);
+		gc_young_note_unused(t);
 		gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
 		for(i=0;i<GC_TLAB_ALL_SLOTS;i++)
 			free(stashes[i]);
@@ -961,6 +988,7 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 			int64 unused_bytes, unused_count;
 			gc_tlab_unused(t,&unused_bytes,&unused_count);
 			gc_cm_note_unused(t);
+			gc_young_note_unused(t);
 			gc_stats.discarded_bytes += unused_bytes;
 			gc_stats.discarded_count += unused_count;
 			if( t->gc_tlab ) {
