@@ -170,7 +170,8 @@ static hl_field_lookup *obj_resolve_field( hl_type_obj *o, int hfield ) {
    (a free one has no name). A program has tens of thousands of names, all registered as its types load. */
 typedef struct {
 	int hash;
-	uchar *name;
+	const uchar *name;
+	bool owned; // a copy made for the table, and not text that lasts by itself
 } hl_cached_name;
 
 static int hl_cache_count = 0;
@@ -219,7 +220,7 @@ HL_PRIM int hl_hash_utf8( const char *name ) {
 	return h;
 }
 
-HL_PRIM int hl_hash_gen( const uchar *name, bool cache_name ) {
+static int hash_name( const uchar *name, bool cache_name, bool lasting ) {
 	int h = 0;
 	const uchar *oname = name;
 	while( *name ) {
@@ -239,12 +240,21 @@ HL_PRIM int hl_hash_gen( const uchar *name, bool cache_name ) {
 		}
 		if( entry->name == NULL ) {
 			entry->hash = h;
-			entry->name = ustrdup(oname);
+			entry->name = lasting ? oname : ustrdup(oname);
+			entry->owned = !lasting;
 			hl_cache_count++;
 		}
 		hl_mutex_release(hl_cache_lock);
 	}
 	return h;
+}
+
+HL_PRIM int hl_hash_gen( const uchar *name, bool cache_name ) {
+	return hash_name(name,cache_name,false);
+}
+
+HL_PRIM int hl_hash_lasting( const uchar *name ) {
+	return hash_name(name,true,true);
 }
 
 HL_PRIM vbyte *hl_field_name( int hash ) {
@@ -263,7 +273,7 @@ HL_PRIM void hl_cache_free() {
 	typed_slot_count = 0;
 	int i;
 	for(i=0;i<hl_cache_size;i++)
-		free(hl_cache[i].name);
+		if( hl_cache[i].owned ) free((void*)hl_cache[i].name);
 	free(hl_cache);
 	hl_cache = NULL;
 	hl_cache_count = hl_cache_size = 0;

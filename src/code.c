@@ -41,6 +41,8 @@ typedef struct {
 	/* By string, the hash of the member name it is, 0 before it is read as one: the same names come up in type after type, and
 	   hashing one takes the lock of the runtime's names. */
 	int *name_hashes;
+	/* The data is there for as long as the process: what is text in it is used where it is. */
+	bool lasting;
 } hl_reader;
 
 #undef ERROR
@@ -163,7 +165,7 @@ static const uchar *hl_read_member_name( hl_reader *r, int *hash ) {
 		i = 0;
 	}
 	name = hl_get_ustring(r->code,i);
-	if( r->name_hashes[i] == 0 ) r->name_hashes[i] = hl_hash_gen(name,true);
+	if( r->name_hashes[i] == 0 ) r->name_hashes[i] = r->lasting ? hl_hash_lasting(name) : hl_hash_gen(name,true);
 	*hash = r->name_hashes[i];
 	return name;
 }
@@ -565,12 +567,22 @@ const char *hl_code_function_name( hl_code *code, hl_function *function ) {
 static char **hl_read_strings( hl_reader *r, int nstrings, int **out_lens ) {
 	int size = hl_read_i32(r);
 	hl_code *c = r->code;
-	char *sbase = (char*)hl_malloc(&c->alloc,sizeof(char) * size);
-	char *sdata = sbase;
+	char *sbase, *sdata;
 	char **strings;
 	int *lens;
 	int i;
-	hl_read_bytes(r, sdata, size);
+	if( r->lasting ) {
+		if( size < 0 || size > r->size - r->pos ) {
+			ERROR("No more data");
+			return NULL;
+		}
+		sbase = (char*)r->b + r->pos;
+		r->pos += size;
+	} else {
+		sbase = (char*)hl_malloc(&c->alloc,sizeof(char) * size);
+		hl_read_bytes(r, sbase, size);
+	}
+	sdata = sbase;
 	ALLOC(strings, char*, nstrings);
 	ALLOC(lens, int, nstrings);
 	for(i=0;i<nstrings;i++) {
@@ -628,8 +640,8 @@ static int *hl_read_debug_infos( hl_reader *r, int nops ) {
 	return debug;
 }
 
-static hl_code *code_read( const unsigned char *data, int size, bool patchable, char **error_msg ) {
-	hl_reader _r = { data, size, 0, 0, NULL };
+static hl_code *code_read( const unsigned char *data, int size, bool patchable, bool lasting, char **error_msg ) {
+	hl_reader _r = { data, size, 0, 0, NULL, NULL, lasting };
 	hl_reader *r = &_r;
 	hl_code *c;
 	hl_alloc alloc;
@@ -798,11 +810,15 @@ static hl_code *code_read( const unsigned char *data, int size, bool patchable, 
 }
 
 hl_code *hl_code_read_patchable( const unsigned char *data, int size, char **error_msg ) {
-	return code_read(data,size,true,error_msg);
+	return code_read(data,size,true,false,error_msg);
 }
 
 hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
-	return code_read(data,size,false,error_msg);
+	return code_read(data,size,false,false,error_msg);
+}
+
+hl_code *hl_code_read_image( const unsigned char *data, int size, char **error_msg ) {
+	return code_read(data,size,false,true,error_msg);
 }
 
 /*

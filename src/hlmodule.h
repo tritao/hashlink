@@ -525,6 +525,9 @@ HL_EXTERN_C HL_EXPORT hl_code *hl_code_read( const unsigned char *data, int size
 /* Reads an HLB file for a module that takes patches: an HLB 9 file keeps its link state (`hl_code.link_state`), which HLP 14
    patches link against. */
 HL_EXTERN_C HL_EXPORT hl_code *hl_code_read_patchable( const unsigned char *data, int size, char **error_msg );
+/* Reads the module a program carries in its own executable, which is never unloaded: the module keeps to the data's text
+   instead of copying it. */
+HL_EXTERN_C HL_EXPORT hl_code *hl_code_read_image( const unsigned char *data, int size, char **error_msg );
 HL_EXTERN_C HL_EXPORT void hl_code_link_state_free( hl_code *c );
 /* Links the per-module sections of an HLB 9 file into one hl_code (link.c). On failure it returns NULL and sets error_msg to a
    message naming the section and the key involved, valid until the thread's next failed link. */

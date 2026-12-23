@@ -789,6 +789,8 @@ HL_API hl_obj_field *hl_obj_field_fetch( hl_type *t, int fid );
 HL_API int hl_hash( vbyte *name );
 HL_API int hl_hash_utf8( const char *str ); // no cache
 HL_API int hl_hash_gen( const uchar *name, bool cache_name );
+/* hl_hash_gen that caches a name which stays where it is for as long as the process, without copying it. */
+HL_API int hl_hash_lasting( const uchar *name );
 HL_API vbyte *hl_field_name( int hash );
 
 /* What a failed runtime check found, in the order of Haxeon's std.RuntimeErrorKind. */
