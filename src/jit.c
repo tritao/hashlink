@@ -24,6 +24,12 @@
 #if !defined(HL_WIN) && !defined(HL_CONSOLE)
 #include <unistd.h>
 #endif
+#if defined(HL_LINUX)
+#include <sched.h>
+#endif
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 static int hl_jit_os_page_size( void ) {
 #if defined(HL_WIN) || defined(HL_CONSOLE)
@@ -38,7 +44,7 @@ static int hl_jit_os_page_size( void ) {
 #endif
 }
 
-static jit_ctx *current_ctx = NULL;
+HL_THREAD_STATIC_VAR jit_ctx *current_ctx = NULL;
 
 int hl_jit_trampoline = -1;
 
@@ -54,6 +60,8 @@ bool hl_jit_is_callback( void *native ) {
 }
 
 void hl_jit_error( const char *msg, const char *func, int line ) {
+	// One thread reports and ends the process; another that fails meanwhile waits for that here.
+	if( current_ctx && current_ctx->error_lock ) hl_mutex_acquire(current_ctx->error_lock);
 	// The reason first, unbuffered: dumping a half-built function may itself fail.
 	fprintf(stderr, "*** JIT ERROR %s:%d (%s)****\n", func, line, msg);
 	fflush(stderr);
@@ -75,6 +83,9 @@ void hl_emit_alloc( jit_ctx *jit );
 void hl_emit_free( jit_ctx *jit );
 void hl_emit_function( jit_ctx *jit );
 bool hl_emit_final( jit_ctx *jit );
+bool hl_emit_prepare( jit_ctx *jit, hl_module *m, jit_shared *s );
+vclosure *hl_emit_take_closures( jit_ctx *jit );
+void hl_emit_add_closures( jit_ctx *jit, vclosure *list );
 
 void hl_regs_alloc( jit_ctx *jit );
 void hl_regs_free( jit_ctx *jit );
@@ -86,6 +97,11 @@ void hl_codegen_free( jit_ctx *jit );
 void hl_codegen_flush_consts( jit_ctx *jit );
 void hl_codegen_function( jit_ctx *jit );
 void hl_codegen_final( jit_ctx *jit );
+void hl_codegen_share( jit_ctx *jit, jit_ctx *main );
+void hl_codegen_join( jit_ctx *jit, code_ctx *run, unsigned char *output, int base );
+void hl_codegen_release( code_ctx *ctx );
+int hl_codegen_const_size( jit_ctx *jit );
+bool hl_codegen_same( jit_ctx *a, jit_ctx *b );
 
 void hl_jit_init_regs( regs_config *cfg );
 
@@ -187,6 +203,7 @@ void hl_jit_free( jit_ctx *ctx, h_bool can_reset ) {
 	hl_regs_free(ctx);
 	hl_emit_free(ctx);
 	hl_free(&ctx->falloc);
+	hl_free(&ctx->galloc);
 	/* Final code lives in executable memory; the assembly buffer is temporary. */
 	free(ctx->output);
 	free(ctx);
@@ -270,6 +287,346 @@ int hl_jit_function( jit_ctx *ctx, hl_module *m, hl_function *f ) {
 		return -1;
 	current_ctx = NULL;
 	return pos;
+}
+
+/*
+	Compiling a module on several threads. Its functions are split into runs of consecutive ones. Each thread compiles runs
+	into a context of its own, and the runs' code is then joined in order, which gives the code one thread makes, byte for byte
+	(jit_join.h). While the threads run nothing writes to the module but each function's own offset, debug information and
+	unwind entry: hl_emit_prepare creates before them what functions would share.
+*/
+
+// Fewer functions than this compile on the caller's thread alone, in less time than it takes to start others.
+#define JIT_THREADS_MIN_FUNCTIONS	256
+#define JIT_THREADS_MAX				8
+#define JIT_RUNS_PER_THREAD			16
+
+typedef struct {
+	int first;
+	int count;
+	int weight; // opcodes, which the time to compile follows
+	int base; // where the code goes in the module's
+	int size;
+	unsigned char *output;
+	hl_alloc alloc; // of `code`
+	code_ctx *code;
+	vclosure *closures;
+} jit_run;
+
+typedef struct {
+	hl_module *m;
+	jit_ctx *main;
+	jit_run *runs;
+	int count;
+	jit_run **order; // the largest first, so that no thread is left alone with one at the end
+	int next;
+	bool failed;
+	// Objects of the collector, which can run on another thread while the caller waits: jit_work is on its stack.
+	hl_mutex *lock; // of `next` and `failed`
+	hl_mutex *error_lock;
+	hl_semaphore *finished;
+} jit_work;
+
+typedef struct {
+	jit_work *work;
+	jit_ctx *ctx;
+} jit_worker;
+
+static int jit_cpu_count( void ) {
+#if defined(HL_WIN)
+	SYSTEM_INFO info;
+	GetSystemInfo(&info);
+	return (int)info.dwNumberOfProcessors;
+#else
+#	if defined(HL_LINUX) && defined(CPU_COUNT)
+	cpu_set_t cpus; // those this process may use
+	if( sched_getaffinity(0,sizeof(cpus),&cpus) == 0 ) return CPU_COUNT(&cpus);
+#	endif
+#	if defined(_SC_NPROCESSORS_ONLN)
+	return (int)sysconf(_SC_NPROCESSORS_ONLN);
+#	else
+	return 1;
+#	endif
+#endif
+}
+
+/* HL_JIT_THREADS is the number to use, for any module; 1 compiles on the caller's thread. */
+static int jit_thread_count( jit_ctx *ctx, int functions ) {
+#ifndef HL_THREADS
+	return 1;
+#else
+	const char *option = getenv("HL_JIT_THREADS");
+	int count = option ? atoi(option) : 0;
+	if( ctx->regstats_enabled ) return 1; // reports functions in order
+	if( count <= 0 ) {
+		if( functions < JIT_THREADS_MIN_FUNCTIONS ) return 1;
+		count = jit_cpu_count();
+		if( count > JIT_THREADS_MAX ) count = JIT_THREADS_MAX;
+	}
+	if( count > 64 ) count = 64;
+	if( count > functions ) count = functions;
+	return count < 1 ? 1 : count;
+#endif
+}
+
+static bool jit_compile_run( jit_work *w, jit_ctx *ctx, jit_run *r ) {
+	hl_module *m = w->m;
+	ctx->fdef_index = w->main->fdef_index + r->first;
+	for(int i=r->first;i<r->first+r->count;i++) {
+		hl_function *f = m->code->functions + i;
+		int pos = hl_jit_function(ctx,m,f);
+		if( pos < 0 ) return false;
+		m->functions_ptrs[f->findex] = (void*)(int_val)pos;
+	}
+	r->size = ctx->out_pos;
+	r->output = (unsigned char*)realloc(ctx->output,r->size); // it grows by three
+	if( r->output == NULL ) r->output = ctx->output;
+	r->code = ctx->code;
+	r->alloc = ctx->galloc;
+	r->closures = hl_emit_take_closures(ctx);
+	ctx->output = NULL;
+	ctx->out_pos = ctx->out_max = 0;
+	hl_alloc_init(&ctx->galloc);
+	hl_codegen_alloc(ctx);
+	hl_codegen_share(ctx,w->main);
+	return true;
+}
+
+static void jit_compile_runs( jit_worker *worker ) {
+	jit_work *w = worker->work;
+	while( true ) {
+		hl_mutex_acquire(w->lock);
+		jit_run *r = w->failed || w->next == w->count ? NULL : w->order[w->next++];
+		hl_mutex_release(w->lock);
+		if( r == NULL ) break;
+		if( !jit_compile_run(w,worker->ctx,r) ) {
+			hl_mutex_acquire(w->lock);
+			w->failed = true;
+			hl_mutex_release(w->lock);
+		}
+	}
+}
+
+static void jit_thread_entry( void *worker ) {
+	hl_semaphore *finished = ((jit_worker*)worker)->work->finished;
+	jit_compile_runs((jit_worker*)worker);
+	hl_semaphore_release(finished); // the last use of what the caller owns
+}
+
+static void jit_release_run( jit_run *r ) {
+	if( r->code ) hl_codegen_release(r->code);
+	r->code = NULL;
+	hl_free(&r->alloc);
+}
+
+static int compare_runs( const void *a, const void *b ) {
+	const jit_run *x = *(jit_run**)a, *y = *(jit_run**)b;
+	return x->weight != y->weight ? (x->weight > y->weight ? -1 : 1) : x->first - y->first;
+}
+
+/** Splits the functions into runs of about the same weight. */
+static bool jit_split_runs( jit_work *w, int threads ) {
+	hl_code *code = w->m->code;
+	double total = 0;
+	int i, max = threads * JIT_RUNS_PER_THREAD;
+	for(i=0;i<code->nfunctions;i++) total += code->functions[i].nops + 1;
+	double target = total / max;
+	// A run ends once it reaches the target, so all but the last one do.
+	w->runs = (jit_run*)calloc(max + 1,sizeof(jit_run));
+	w->order = (jit_run**)malloc(sizeof(jit_run*) * (max + 1));
+	if( w->runs == NULL || w->order == NULL ) return false;
+	jit_run *r = NULL;
+	for(i=0;i<code->nfunctions;i++) {
+		if( r == NULL || (r->weight >= target && w->count <= max) ) {
+			r = w->runs + w->count;
+			w->order[w->count++] = r;
+			r->first = i;
+		}
+		r->count++;
+		r->weight += code->functions[i].nops + 1;
+	}
+	qsort(w->order,w->count,sizeof(jit_run*),compare_runs);
+	return true;
+}
+
+static bool jit_join_runs( jit_work *w ) {
+	jit_ctx *ctx = w->main;
+	hl_module *m = w->m;
+	int i, pos = ctx->out_pos;
+	for(i=0;i<w->count;i++) {
+		jit_run *r = w->runs + i;
+		r->base = pos;
+		pos += r->size;
+		hl_codegen_join(ctx,r->code,r->output,r->base);
+		hl_emit_add_closures(ctx,r->closures);
+		jit_release_run(r);
+		for(int k=r->first;k<r->first+r->count;k++) {
+			void **offset = m->functions_ptrs + m->code->functions[k].findex;
+			*offset = (void*)((int_val)*offset + r->base);
+			if( m->jit_debug ) m->jit_debug[k].start += r->base;
+#ifdef WIN64_UNWIND_TABLES
+			m->unwind_table[ctx->fdef_index + k].BeginAddress += r->base;
+			m->unwind_table[ctx->fdef_index + k].EndAddress += r->base;
+#endif
+		}
+	}
+	// The code, then the constants that hl_jit_code adds.
+	int size = pos + hl_codegen_const_size(ctx) + 64;
+	unsigned char *output = (unsigned char*)malloc(size);
+	if( output == NULL ) return false;
+	memcpy(output,ctx->output,ctx->out_pos);
+	for(i=0;i<w->count;i++) {
+		jit_run *r = w->runs + i;
+		memcpy(output + r->base,r->output,r->size);
+		free(r->output);
+		r->output = NULL;
+	}
+	free(ctx->output);
+	ctx->output = output;
+	ctx->out_max = size;
+	ctx->out_pos = pos;
+#ifdef WIN64_UNWIND_TABLES
+	ctx->fdef_index += m->code->nfunctions;
+#endif
+	return true;
+}
+
+static bool jit_functions_threaded( jit_ctx *ctx, hl_module *m, int threads ) {
+	jit_work w = {0};
+	jit_worker *workers = (jit_worker*)calloc(threads,sizeof(jit_worker));
+	int i, started = 0;
+	w.m = m;
+	w.main = ctx;
+	bool ok = workers != NULL && jit_split_runs(&w,threads);
+	if( ok ) {
+		w.error_lock = hl_mutex_alloc(false);
+		w.lock = hl_mutex_alloc(false);
+		w.finished = hl_semaphore_alloc(0);
+		// Every context first: making one sets the backend's processor features, which compiling reads.
+		for(i=0;i<threads;i++) {
+			jit_ctx *c = hl_jit_alloc();
+			c->mod = m;
+			c->shared = ctx->shared;
+			c->error_lock = w.error_lock;
+			hl_codegen_share(c,ctx);
+			workers[i].work = &w;
+			workers[i].ctx = c;
+		}
+		// Not threads of the collector: they allocate nothing it owns. A thread that does not start leaves its work to the others.
+		for(i=1;i<threads;i++)
+			if( hl_thread_start(jit_thread_entry,workers + i,false) ) started++;
+		jit_compile_runs(workers);
+		for(i=0;i<started;i++) hl_semaphore_acquire(w.finished);
+		for(i=0;i<threads;i++) hl_jit_free(workers[i].ctx,false);
+		ok = !w.failed && jit_join_runs(&w);
+	}
+	for(i=0;i<w.count;i++) {
+		free(w.runs[i].output);
+		jit_release_run(w.runs + i);
+	}
+	free(w.runs);
+	free(w.order);
+	free(workers);
+#ifdef __GLIBC__
+	malloc_trim(0); // each thread had a heap of its own, which keeps what is freed: 220 MB for a program of 60,000 functions
+#endif
+	return ok;
+}
+
+static bool jit_functions_serial( jit_ctx *ctx, hl_module *m, bool dump ) {
+	for(int i=0;i<m->code->nfunctions;i++) {
+		hl_function *f = m->code->functions + i;
+		int pos = hl_jit_function(ctx,m,f);
+		if( pos < 0 ) return false;
+		m->functions_ptrs[f->findex] = (void*)(int_val)pos;
+		if( dump ) hl_emit_dump(ctx);
+	}
+	return true;
+}
+
+static void jit_free_debug( hl_module *m, hl_debug_infos *debug ) {
+	for(int i=0;i<m->code->nfunctions;i++) {
+		free(debug[i].offsets);
+		free(debug[i].opcodes);
+		free(debug[i].vars);
+	}
+	free(debug);
+}
+
+static bool same_debug( hl_debug_infos *a, hl_debug_infos *b, int nops ) {
+	return a->start == b->start && a->large == b->large && a->vars_size == b->vars_size
+		&& memcmp(a->offsets,b->offsets,(a->large ? sizeof(int) : sizeof(unsigned short)) * (nops + 1)) == 0
+		&& (nops == 0 || memcmp(a->opcodes,b->opcodes,nops) == 0)
+		&& (a->vars_size == 0 || memcmp(a->vars,b->vars,a->vars_size) == 0);
+}
+
+/*
+	HL_JIT_VERIFY=1: compiles the module again on this thread alone and ends the process unless the code, constants,
+	references, function offsets, debug information, unwind table and static closures are the same.
+*/
+static bool jit_verify( jit_ctx *ctx, hl_module *m, int threads ) {
+	int n = m->code->nfunctions, i, nclosures = 0;
+	const char *error = NULL;
+	hl_debug_infos *debug = m->jit_debug;
+	vclosure *list = hl_emit_take_closures(ctx), *c;
+	for(c=list;c;c=(vclosure*)c->value) nclosures++;
+	// The second compilation links the same closures again.
+	vclosure **closures = (vclosure**)malloc(sizeof(vclosure*) * (nclosures + 1));
+	int *offsets = (int*)malloc(sizeof(int) * (n + 1));
+	jit_ctx *ref = hl_jit_alloc();
+	if( closures == NULL || offsets == NULL ) return false;
+	for(i=0,c=list;c;c=(vclosure*)c->value) closures[i++] = c;
+	for(i=0;i<n;i++) offsets[i] = (int)(int_val)m->functions_ptrs[m->code->functions[i].findex];
+#ifdef WIN64_UNWIND_TABLES
+	int unwind_size = sizeof(RUNTIME_FUNCTION) * m->unwind_table_size;
+	void *unwind = malloc(unwind_size);
+	if( unwind == NULL ) return false;
+	memcpy(unwind,m->unwind_table,unwind_size);
+#endif
+	hl_jit_init(ref,m);
+	ref->shared = ctx->shared;
+	if( !jit_functions_serial(ref,m,false) ) return false;
+	for(i=0;i<n && !error;i++) {
+		hl_function *f = m->code->functions + i;
+		if( offsets[i] != (int)(int_val)m->functions_ptrs[f->findex] ) error = "function offset";
+		else if( !same_debug(debug + i,m->jit_debug + i,f->nops) ) error = "debug information";
+		if( error ) fprintf(stderr,"HL_JIT_VERIFY: function %d\n",f->findex);
+	}
+	if( !error && (ctx->out_pos != ref->out_pos || memcmp(ctx->output,ref->output,ctx->out_pos)) ) error = "code";
+	if( !error && !hl_codegen_same(ctx,ref) ) error = "constants or references";
+	list = hl_emit_take_closures(ref);
+	for(i=0,c=list;c && i<nclosures && closures[i] == c;c=(vclosure*)c->value) i++;
+	if( !error && (c || i != nclosures) ) error = "static closures";
+#ifdef WIN64_UNWIND_TABLES
+	if( !error && (ctx->fdef_index != ref->fdef_index || memcmp(unwind,m->unwind_table,unwind_size)) ) error = "unwind table";
+	free(unwind);
+#endif
+	if( error ) {
+		fprintf(stderr,"HL_JIT_VERIFY: %d threads make a different %s than one\n",threads,error);
+		exit(1);
+	}
+	fprintf(stderr,"HL_JIT_VERIFY: %d threads, %d functions, %d bytes: same as one thread\n",threads,n,ctx->out_pos + hl_codegen_const_size(ctx));
+	hl_emit_add_closures(ctx,list);
+	jit_free_debug(m,m->jit_debug);
+	m->jit_debug = debug;
+	hl_jit_free(ref,false);
+	free(closures);
+	free(offsets);
+	return true;
+}
+
+bool hl_jit_functions( jit_ctx *ctx, hl_module *m, bool dump ) {
+	jit_shared shared = {0};
+	int threads = dump ? 1 : jit_thread_count(ctx,m->code->nfunctions);
+	bool ok = hl_emit_prepare(ctx,m,&shared);
+	ctx->shared = &shared;
+	if( ok ) ok = threads > 1 ? jit_functions_threaded(ctx,m,threads) : jit_functions_serial(ctx,m,dump);
+	const char *verify = getenv("HL_JIT_VERIFY");
+	if( ok && verify && atoi(verify) ) ok = jit_verify(ctx,m,threads);
+	ctx->shared = NULL;
+	free(shared.first_closure);
+	free(shared.name_hashes);
+	return ok;
 }
 
 static void *call_jit_c2hl = hl_jit_assert;

@@ -1072,7 +1072,8 @@ static void regs_emit_instrs( regs_ctx *ctx ) {
 			if( e.op == CALL_REG )
 				e.a = VAL_REG(e.a)->reg;
 		} else {
-			ereg **regs = hl_emit_get_regs(&e,&nread);
+			ereg *regs[2];
+			nread = hl_emit_get_regs(&e,regs);
 			for(int k=0;k<nread;k++) {
 				ereg *r = regs[k];
 				if( !REG_IS_VAL(*r) ) continue;

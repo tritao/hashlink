@@ -272,6 +272,16 @@ typedef struct {
 #endif
 } jit_special_funs;
 
+// What compiling a module's functions would otherwise create on the way, made before the first one is compiled
+// (hl_emit_prepare): the functions then only read the module, so several threads can compile them, and what the code refers
+// to has the same address whichever thread compiles it.
+typedef struct {
+	vclosure *closures; // one for each OStaticClosure of the module, in order
+	int *first_closure; // by function, the index of its first one
+	int *name_hashes; // by function, the hash of its name where a null check names it, else 0
+	int length_hash;
+} jit_shared;
+
 struct _jit_ctx {
 	hl_module *mod;
 	hl_function *fun;
@@ -281,6 +291,9 @@ struct _jit_ctx {
 	regs_ctx *regs;
 	code_ctx *code;
 	regs_config cfg;
+	jit_shared *shared; // NULL when functions are compiled one by one into a patch
+	bool relocatable; // the output will move: positions relative to the code of hl_codegen_init are listed
+	hl_mutex *error_lock; // of the threads compiling the module, NULL when there is one
 	// emit output
 	int instr_count;
 	int block_count;
@@ -324,6 +337,9 @@ void hl_jit_free( jit_ctx *ctx, h_bool can_reset );
 void hl_jit_reset( jit_ctx *ctx, hl_module *m );
 void hl_jit_init( jit_ctx *ctx, hl_module *m );
 int hl_jit_function( jit_ctx *ctx, hl_module *m, hl_function *f );
+/* Compiles every function of the module, on several threads when there are enough of them, and leaves each one's offset in
+   functions_ptrs. The code is the same whatever the number of threads. */
+bool hl_jit_functions( jit_ctx *ctx, hl_module *m, bool dump );
 void hl_jit_define_function( jit_ctx *ctx, int start, int size );
 
 bool hl_jit_is_callback( void *native );
@@ -339,7 +355,7 @@ void hl_emit_store_args( emit_ctx *ctx, einstr *e, ereg *args, int count );
 void hl_emit_store_table( emit_ctx *ctx, einstr *e, ereg *targets, int count );
 void hl_emit_remap_jumps( emit_ctx *ctx, void *jumps, einstr *instrs, int *pos_map );
 ereg *hl_emit_get_args( emit_ctx *ctx, einstr *e );
-ereg **hl_emit_get_regs( einstr *e, int *count );
+int hl_emit_get_regs( einstr *e, ereg *regs[2] );
 void hl_emit_reg_iter( jit_ctx *jit, einstr *e, void *ctx, void (*iter_reg)( void *, ereg * ) );
 extern int hl_emit_mode_sizes[];
 extern vdynamic * const hl_emit_dyn_bools[2];

@@ -26,6 +26,10 @@ int hl_jit_function( jit_ctx *ctx, hl_module *m, hl_function *f ) {
 	return -1;
 }
 
+bool hl_jit_functions( jit_ctx *ctx, hl_module *m, bool dump ) {
+	return false;
+}
+
 void hl_emit_dump( jit_ctx *ctx ) {
 }
 

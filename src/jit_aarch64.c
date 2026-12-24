@@ -199,12 +199,6 @@ void hl_codegen_alloc( jit_ctx *jit ) {
 	ctx->jit = jit;
 }
 
-void hl_codegen_free( jit_ctx *jit ) {
-	code_ctx *ctx = jit->code;
-	if( ctx == NULL ) return;
-	free(ctx);
-}
-
 // ============================================================================
 // Helpers
 // ============================================================================
@@ -1459,29 +1453,18 @@ static void emit_push_addr( code_ctx *ctx, einstr *e ) {
 // Phase 4: constant-pool helpers.
 // ----------------------------------------------------------------------------
 
-static int reserve_const_segment( code_ctx *ctx, int size, int align ) {
-	int pos = byte_count(ctx->const_table);
-	if( align ) {
-		int k = pos & (align - 1);
-		if( k ) {
-			byte_reserve_impl(&ctx->jit->galloc, &ctx->const_table, align - k);
-			pos = byte_count(ctx->const_table);
-		}
-	}
-	byte_reserve_impl(&ctx->jit->galloc, &ctx->const_table, size);
-	return pos;
+#define JIT_FUN_REF 3
+static void near_ref_move( unsigned char *ref, int base ) {
+	unsigned int *insn = (unsigned int*)ref; // B or BL: imm26
+	*insn = (*insn & ~0x03FFFFFFu) | ((*insn - (unsigned)(base >> 2)) & 0x03FFFFFF);
 }
+#include "jit_join.h"
 
 // Insert (or find) a 64-bit value in the constant table; record the current
 // emission point as an ADRP+LDR (or ADRP+ADD) pair to be patched later.
 // Returns the byte offset of the value inside ctx->const_table.
 static int alloc_const( code_ctx *ctx, uint64_t value, int adrp_pos ) {
-	int pos = value_map_find(ctx->const_table_lookup, value);
-	if( pos < 0 ) {
-		pos = reserve_const_segment(ctx, 8, 8);
-		*(uint64_t*)byte_addr(ctx->const_table, pos) = value;
-		value_map_add_impl(&ctx->jit->galloc, &ctx->const_table_lookup, value, pos);
-	}
+	int pos = const_value(ctx, value);
 	int_arr_add_impl(&ctx->jit->galloc, &ctx->const_refs, ctx->jit->out_pos + adrp_pos);
 	int_arr_add_impl(&ctx->jit->galloc, &ctx->const_refs, pos);
 	return pos;
@@ -1557,6 +1540,7 @@ static void emit_call_ptr( code_ctx *ctx, einstr *e ) {
 		int pos = ctx->jit->out_pos + byte_count(ctx->code);
 		intptr_t delta = (intptr_t)near_pos - (intptr_t)pos;
 		int imm26 = (int)(delta >> 2);
+		if( ctx->jit->relocatable ) int_arr_add_impl(&ctx->jit->galloc, &ctx->near_refs, pos);
 		if( ctx->pending_push_addr )
 			encode_branch_uncond(ctx, imm26);
 		else
@@ -1664,7 +1648,7 @@ static bool codegen_function_pass( jit_ctx *jit );
 void hl_codegen_function( jit_ctx *jit ) {
 	code_ctx *ctx = jit->code;
 	int funs_start = int_arr_count(ctx->funs), const_refs_start = int_arr_count(ctx->const_refs),
-		const_addr_start = int_arr_count(ctx->const_addr);
+		const_addr_start = int_arr_count(ctx->const_addr), near_refs_start = int_arr_count(ctx->near_refs);
 	ctx->far_branches = false;
 	if( codegen_function_pass(jit) ) return;
 	// A conditional jump did not reach its target: emit the function again with far conditional jumps, dropping the
@@ -1672,6 +1656,7 @@ void hl_codegen_function( jit_ctx *jit ) {
 	ctx->funs.cur = funs_start;
 	ctx->const_refs.cur = const_refs_start;
 	ctx->const_addr.cur = const_addr_start;
+	ctx->near_refs.cur = near_refs_start;
 	ctx->far_branches = true;
 	if( !codegen_function_pass(jit) ) jit_error("aarch64 far conditional branch out of range");
 }

@@ -195,6 +195,7 @@ struct _emit_ctx {
 	emit_block *wait_seal;
 	linked_inf *arrival_points;
 	vclosure *closure_list;
+	vclosure *next_closure; // the function's next one of jit_shared.closures
 };
 
 #define R(i)	(ctx->vregs + (i))
@@ -1092,7 +1093,7 @@ static void emit_call_fun( emit_ctx *ctx, vreg *dst, int findex, int count, int 
 
 static vclosure *alloc_static_closure( emit_ctx *ctx, int fid ) {
 	hl_module *m = ctx->mod;
-	vclosure *c = hl_malloc(&m->ctx.alloc,sizeof(vclosure));
+	vclosure *c = ctx->jit->shared ? ctx->next_closure++ : (vclosure*)hl_malloc(&m->ctx.alloc,sizeof(vclosure));
 	int fidx = m->functions_indexes[fid];
 	c->hasValue = 0;
 	if( fidx >= m->code->nfunctions ) {
@@ -1588,8 +1589,8 @@ void hl_emit_reg_iter( jit_ctx *jit, einstr *e, void *ctx, void (*iter_reg)( voi
 	}
 }
 
-ereg **hl_emit_get_regs( einstr *e, int *count ) {
-	static ereg *tmp[2];
+/** The registers an instruction other than a call reads, and how many. */
+int hl_emit_get_regs( einstr *e, ereg *regs[2] ) {
 	int k = 0;
 	switch( e->op ) {
 	case CALL_REG:
@@ -1606,14 +1607,13 @@ ereg **hl_emit_get_regs( einstr *e, int *count ) {
 		break;
 	default:
 		if( !IS_NULL(e->a) ) {
-			tmp[k++] = &e->a;
+			regs[k++] = &e->a;
 			if( !IS_NULL(e->b) )
-				tmp[k++] = &e->b;
+				regs[k++] = &e->b;
 		}
 		break;
 	}
-	*count = k;
-	return tmp;
+	return k;
 }
 
 static void hl_emit_clean_phis( emit_ctx *ctx ) {
@@ -1647,6 +1647,50 @@ static void hl_emit_clean_phis( emit_ctx *ctx ) {
 		remap_phi_reg(ctx, ctx->live_ends.values + i);
 }
 
+static int function_name_hash( hl_module *m, int fid, jit_shared *shared, bool prepare ) {
+	if( shared && shared->name_hashes[fid] ) return shared->name_hashes[fid];
+	const uchar *name = fun_field_name(m->code->functions + fid);
+	int hash = name == NULL ? 0 : hl_hash_gen(name, true);
+	if( prepare ) shared->name_hashes[fid] = hash;
+	return hash;
+}
+
+/*
+	The hashed name a failed null check reports: the field, method or length the code goes on to read from the register it
+	checks, 0 when it is not known. With `prepare`, before the functions are compiled, it fills `shared` with the hashes.
+*/
+static int null_check_name( hl_module *m, hl_function *fun, int op_pos, jit_shared *shared, bool prepare ) {
+	hl_opcode *o = fun->ops + op_pos;
+	hl_opcode *next = o + 1;
+	hl_type *t = fun->regs[o->p1];
+	// skip const and operation between nullcheck and access
+	while( (next < fun->ops + fun->nops - 1) && (next->op >= OInt && next->op <= ODecr) ) {
+		next++;
+	}
+	if( (next->op == OField && next->p2 == o->p1) || (next->op == OSetField && next->p1 == o->p1) ) {
+		int fid = next->op == OField ? next->p3 : next->p2;
+		hl_obj_field *f = NULL;
+		if( t->kind == HOBJ || t->kind == HSTRUCT )
+			f = hl_obj_field_fetch(t, fid);
+		else if( t->kind == HVIRTUAL )
+			f = t->virt->fields + fid;
+		if( f == NULL ) jit_assert();
+		return f->hashed_name;
+	}
+	if( (next->op >= OCall1 && next->op <= OCallN) && next->p3 == o->p1 ) {
+		int fid = next->p2 < 0 ? -1 : m->functions_indexes[next->p2];
+		return fid >= 0 && fid < m->code->nfunctions ? function_name_hash(m, fid, shared, prepare) : 0;
+	}
+	if( next->op == OArraySize && next->p2 == o->p1 ) {
+		// An array's size is its `length` field in Haxe, which a null access names.
+		if( shared && shared->length_hash ) return shared->length_hash;
+		int hash = hl_hash_gen(USTR("length"), true);
+		if( prepare ) shared->length_hash = hash;
+		return hash;
+	}
+	return 0;
+}
+
 static void emit_null_checks( emit_ctx *ctx ) {
 	int count = int_arr_count(ctx->null_checks);
 	for(int i=0;i<count;i+=2) {
@@ -1677,6 +1721,7 @@ void hl_emit_function( jit_ctx *jit ) {
 	int i;
 	ctx->mod = jit->mod;
 	ctx->fun = f;
+	if( jit->shared ) ctx->next_closure = jit->shared->closures + jit->shared->first_closure[f - jit->mod->code->functions];
 	ctx->emit_pos = 0;
 	ctx->trap_count = 0;
 	ctx->phi_count = 0;
@@ -1818,9 +1863,85 @@ void hl_emit_free( jit_ctx *jit ) {
 	emit_ctx *ctx = jit->emit;
 	free(ctx->vregs);
 	free(ctx->instrs);
+	free(ctx->phis);
 	free(ctx->pos_map);
 	free(ctx);
 	jit->emit = NULL;
+}
+
+/** Hands over the static closures of the functions compiled since the last call, the last one first. */
+vclosure *hl_emit_take_closures( jit_ctx *jit ) {
+	vclosure *list = jit->emit->closure_list;
+	jit->emit->closure_list = NULL;
+	return list;
+}
+
+/** Adds the static closures of the functions that follow those compiled so far. */
+void hl_emit_add_closures( jit_ctx *jit, vclosure *list ) {
+	if( list == NULL ) return;
+	vclosure *last = list;
+	while( last->value ) last = (vclosure*)last->value;
+	last->value = jit->emit->closure_list;
+	jit->emit->closure_list = list;
+}
+
+static void prepare_layout( hl_type *t ) {
+	if( t->kind == HOBJ || t->kind == HSTRUCT ) hl_get_obj_rt(t);
+}
+
+/*
+	Creates what emit_opcode would otherwise create in the module or the runtime as it meets it, in the order it would: the
+	layouts of classes, decoded strings, hashed names (whose value depends on the order, as two names can collide) and static
+	closures. False when out of memory.
+*/
+bool hl_emit_prepare( jit_ctx *jit, hl_module *m, jit_shared *s ) {
+	hl_code *code = m->code;
+	int nclosures = 0;
+	s->first_closure = (int*)malloc(sizeof(int) * (code->nfunctions + 1));
+	s->name_hashes = (int*)calloc(code->nfunctions + 1, sizeof(int));
+	if( s->first_closure == NULL || s->name_hashes == NULL ) return false;
+	for(int i=0;i<code->nfunctions;i++) {
+		hl_function *f = code->functions + i;
+		s->first_closure[i] = nclosures;
+		for(int k=0;k<f->nops;k++) {
+			hl_opcode *o = f->ops + k;
+			switch( o->op ) {
+			case OString:
+				hl_get_ustring(code,o->p2);
+				break;
+			case ODynSet:
+				hl_hash_gen(hl_get_ustring(code,o->p2),true);
+				break;
+			case OStaticClosure:
+				nclosures++;
+				break;
+			case ONullCheck:
+				null_check_name(m,f,k,s,true);
+				break;
+			case OJEq: case OJNotEq: case OJSLt: case OJSGte: case OJSLte: case OJSGt:
+			case OJULt: case OJUGte: case OJNotLt: case OJNotGte:
+			case ONew: case OSetField: case OGetArray: case OPrefetch:
+				prepare_layout(f->regs[o->p1]);
+				break;
+			case OField:
+				prepare_layout(f->regs[o->p2]);
+				break;
+			case OSetArray:
+				prepare_layout(f->regs[o->p3]);
+				break;
+			case OGetThis: case OSetThis:
+				prepare_layout(f->regs[0]);
+				break;
+			case OStructGet: case OStructSet:
+				prepare_layout(code->types + o->extra[0]);
+				break;
+			default:
+				break;
+			}
+		}
+	}
+	if( nclosures ) s->closures = (vclosure*)hl_malloc(&m->ctx.alloc,sizeof(vclosure) * nclosures);
+	return true;
 }
 
 /*
@@ -2902,36 +3023,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			int jthrow = ctx->emit_pos;
 			emit_gen(ctx, JCOND, UNUSED, UNUSED, M_NORET);
 
-			// ----- DETECT FIELD ACCESS ----------------
-			hl_function *f = ctx->fun;
-			hl_opcode *next = f->ops + ctx->op_pos + 1;
-			int hashed_name = 0;
-			// skip const and operation between nullcheck and access
-			while( (next < f->ops + f->nops - 1) && (next->op >= OInt && next->op <= ODecr) ) {
-				next++;
-			}
-			if( (next->op == OField && next->p2 == o->p1) || (next->op == OSetField && next->p1 == o->p1) ) {
-				int fid = next->op == OField ? next->p3 : next->p2;
-				hl_obj_field *f = NULL;
-				if( dst->t->kind == HOBJ || dst->t->kind == HSTRUCT )
-					f = hl_obj_field_fetch(dst->t, fid);
-				else if( dst->t->kind == HVIRTUAL )
-					f = dst->t->virt->fields + fid;
-				if( f == NULL ) jit_assert();
-				hashed_name = f->hashed_name;
-			} else if( (next->op >= OCall1 && next->op <= OCallN) && next->p3 == o->p1 ) {
-				int fid = next->p2 < 0 ? -1 : m->functions_indexes[next->p2];
-				if( fid >= 0 && fid < m->code->nfunctions ) {
-					hl_function *cf = m->code->functions + fid;
-					const uchar *name = fun_field_name(cf);
-					if( name != NULL )
-						hashed_name = hl_hash_gen(name, true);
-				}
-			} else if( next->op == OArraySize && next->p2 == o->p1 ) {
-				// An array's size is its `length` field in Haxe, which a null access names.
-				hashed_name = hl_hash_gen(USTR("length"), true);
-			}
-			// -----------------------------------------
+			int hashed_name = null_check_name(m, ctx->fun, ctx->op_pos, ctx->jit->shared, false);
 			int_arr_add(ctx->null_checks, jthrow);
 			int_arr_add(ctx->null_checks, hashed_name);
 		}

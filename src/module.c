@@ -1510,15 +1510,9 @@ int hl_module_init( hl_module *m, int flags ) {
 	m->debug = (flags & HL_MODULE_DEBUG) != 0;
 	m->patchable = (flags & HL_MODULE_PATCHABLE) != 0;
 	hl_jit_init(ctx, m);
-	for(i=0;i<m->code->nfunctions;i++) {
-		hl_function *f = m->code->functions + i;
-		int fpos = hl_jit_function(ctx, m, f);
-		if( fpos < 0 ) {
-			hl_jit_free(ctx, false);
-			return 0;
-		}
-		m->functions_ptrs[f->findex] = (void*)(int_val)fpos;
-		if( dump ) hl_emit_dump(ctx);
+	if( !hl_jit_functions(ctx, m, dump) ) {
+		hl_jit_free(ctx, false);
+		return 0;
 	}
 	m->jit_code = hl_jit_code(ctx, m, &m->codesize, &m->jit_debug, NULL);
 	if( m->jit_code == NULL ) {
@@ -2020,6 +2014,7 @@ void hl_module_free_shutdown( hl_module *m ) {
 		int i;
 		for(i=0;i<m->code->nfunctions;i++) {
 			free(m->jit_debug[i].offsets);
+			free(m->jit_debug[i].vars);
 			free(m->jit_debug[i].opcodes);
 		}
 		free(m->jit_debug);

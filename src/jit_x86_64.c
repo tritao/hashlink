@@ -355,6 +355,8 @@ struct _code_ctx {
 	byte_arr const_table;
 	int_arr const_refs;
 	int_arr const_addr;
+	int_arr const_log; // see jit_join.h
+	int_arr near_refs; // the calls and jumps to hl_codegen_init's code, listed when jit_ctx.relocatable
 	int *pos_map;
 	int cur_op;
 	bool flushed;
@@ -1389,28 +1391,26 @@ static void align_function( code_ctx *ctx ) {
 		emit_nop(ctx,16 - (byte_count(ctx->code) & 15));
 }
 
-static int reserve_const_segment( code_ctx *ctx, int size, int align ) {
-	int pos = byte_count(ctx->const_table);
-	if( align ) {
-		int k = pos & (align-1);
-		if( k ) {
-			byte_reserve_impl(&ctx->jit->galloc,&ctx->const_table,align - k);
-			pos = byte_count(ctx->const_table);
-		}
-	}
-	byte_reserve_impl(&ctx->jit->galloc,&ctx->const_table,size);
-	return pos;
+#define JIT_FUN_REF 2
+static void near_ref_move( unsigned char *ref, int base ) {
+	int distance;
+	memcpy(&distance,ref,sizeof(int));
+	distance -= base;
+	memcpy(ref,&distance,sizeof(int));
 }
+#include "jit_join.h"
 
 static void alloc_const( code_ctx *ctx, uint64 value ) {
-	int pos = value_map_find(ctx->const_table_lookup, value);
-	if( pos < 0 ) {
-		pos = reserve_const_segment(ctx,8,8);
-		*(uint64*)byte_addr(ctx->const_table,pos) = value;
-		value_map_add_impl(&ctx->jit->galloc,&ctx->const_table_lookup,value,pos);
-	}
+	int pos = const_value(ctx,value);
 	int_arr_add_impl(&ctx->jit->galloc,&ctx->const_refs,ctx->jit->out_pos + byte_count(ctx->code) - 4);
 	int_arr_add_impl(&ctx->jit->galloc,&ctx->const_refs,pos);
+}
+
+/** The distance to the code of hl_codegen_init at `target`, which ends a call or jump instruction. */
+static void emit_near_ref( code_ctx *ctx, int target ) {
+	int pos = ctx->jit->out_pos + byte_count(ctx->code);
+	if( ctx->jit->relocatable ) int_arr_add_impl(&ctx->jit->galloc,&ctx->near_refs,pos);
+	W(target - (pos + 4));
 }
 
 static int emit_lea_rel( code_ctx *ctx, ereg out ) {
@@ -1855,13 +1855,13 @@ void hl_codegen_function( jit_ctx *jit ) {
 				// jump near : PUSH_ADDR already pushed the return address
 				int target = e->value == (uint64)hl_null_access ? ctx->null_access_pos : ctx->null_field_pos;
 				B(0xE9);
-				W(target - (jit->out_pos + byte_count(ctx->code) + 4));
+				emit_near_ref(ctx,target);
 			} else {
 				if( jit->mod->debug && e->size_offs <= TRAMPOLINE_STACK_ARGS && hl_jit_is_callback((void*)e->value) ) {
 					// call through the trampoline
 					emit_ext(ctx,_MOV,RTMP,VAL_CONST,M_PTR,(int_val)e->value);
 					B(0xE8);
-					W(jit->code_funs.trampoline - (jit->out_pos + byte_count(ctx->code) + 4));
+					emit_near_ref(ctx,jit->code_funs.trampoline);
 				} else {
 					// call near indirect
 					B(0xFF);
@@ -2393,12 +2393,6 @@ void hl_codegen_init( jit_ctx *jit ) {
 	}
 
 	hl_codegen_flush(jit);
-}
-
-void hl_codegen_free( jit_ctx *jit ) {
-	code_ctx *ctx = jit->code;
-	free(ctx->pos_map);
-	free(ctx);
 }
 
 void hl_codegen_flush_consts( jit_ctx *jit ) {

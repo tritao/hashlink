@@ -75,6 +75,8 @@ struct _code_ctx {
 	// In hl_codegen_final each entry becomes `final_code + target` written into
 	// `final_code + const_table_pos + table_offs`.
 	int_arr const_addr;
+	int_arr const_log; // see jit_join.h
+	int_arr near_refs; // branches to hl_codegen_init's code, listed when jit_ctx.relocatable
 	int const_table_pos;
 	// Direct-call shortcuts for null-access stubs (BL within ±128 MB).
 	int null_access_pos;
