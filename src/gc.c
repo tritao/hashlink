@@ -3440,7 +3440,9 @@ HL_API void hl_blocking( bool b ) {
 	if( b ) {
 #		ifdef HL_THREADS
 		if( t->gc_blocking == 0 )
-			gc_save_context(t,&b);
+			// This frame is dead once the call returns, and the C function called next reuses it while other threads
+			// collect: the caller's registers it saved are copied, and the stack is scanned from its frame upward.
+			gc_save_context(t,GC_CALLER_FRAME(&b));
 #		endif
 		gc_release_fence();
 		t->gc_blocking++;
