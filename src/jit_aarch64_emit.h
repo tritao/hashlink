@@ -78,9 +78,10 @@ struct _code_ctx {
 	int_arr const_log; // see jit_join.h
 	int_arr near_refs; // branches to hl_codegen_init's code, listed when jit_ctx.relocatable
 	int const_table_pos;
-	// Direct-call shortcuts for null-access stubs (BL within ±128 MB).
+	// Direct-call shortcuts for null-access and array-bounds stubs (BL within ±128 MB).
 	int null_access_pos;
 	int null_field_pos;
+	int array_bounds_pos;
 	// PUSH_ADDR is the ARM equivalent of the x86 null-access return-address
 	// push: the target is installed in LR and the following CALL_PTR branches
 	// to a stub without linking.

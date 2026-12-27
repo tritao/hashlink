@@ -359,11 +359,14 @@ struct _code_ctx {
 	int_arr near_refs; // the calls and jumps to hl_codegen_init's code, listed when jit_ctx.relocatable
 	int *pos_map;
 	int cur_op;
+	int cur_bc_op;
 	bool flushed;
 	int const_table_pos;
 	int null_access_pos;
 	int null_field_pos;
+	int array_bounds_pos;
 	int_arr array_fail_refs;
+	int_arr array_fail_stubs;
 };
 
 static int _incr( int*v, int n ) {
@@ -1117,8 +1120,9 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 	case OJitSpanGetU16:
 	case OJitSpanGetI16:
 		{
-			// Unsigned comparison rejects negative indices too; one shared cold stub per function. An array keeps its data
-			// after a header word; a span's base is its first element.
+			// Unsigned comparison rejects negative indices too; cold OOB stubs push this op's address before jumping to
+			// array_bounds_pos so stack traces resolve to this op. An array keeps its data after a header word; a span's base
+			// is its first element.
 			bool span = op != OJitArrayGet;
 			int size_offset = span ? (int)offsetof(vspan,length) : (int)offsetof(varray,size);
 			int data_offset = span ? (int)offsetof(vspan,base) : (int)offsetof(varray,data);
@@ -1132,7 +1136,9 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			}
 			EMIT(_CMP,index,MK_ADDR(REG_REG(array),size_offset),M_I32);
 			B(0x0F); B(0x83);
-			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,byte_count(ctx->code)); W(0);
+			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,byte_count(ctx->code));
+			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,ctx->cur_bc_op);
+			W(0);
 			emit_mov(ctx,RTMP,MK_ADDR(REG_REG(array),data_offset),M_PTR);
 			ereg d = IS_REG(out) ? out : get_tmp(mode);
 			int reg = REG_REG(d) - (IS_FLOAT(mode) ? 64 : 0);
@@ -1170,7 +1176,9 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			}
 			EMIT(_CMP,index,MK_ADDR(REG_REG(array),(int)offsetof(varray,size)),M_I32);
 			B(0x0F); B(0x83);
-			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,byte_count(ctx->code)); W(0);
+			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,byte_count(ctx->code));
+			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,ctx->cur_bc_op);
+			W(0);
 			ereg d = IS_REG(out) ? out : RTMP;
 			emit_mov(ctx,d,MK_ADDR(REG_REG(array),(int)offsetof(varray,data)),M_PTR);
 			if( save_index ) EMIT(_POP,index_tmp,UNUSED,M_PTR);
@@ -1659,6 +1667,7 @@ void hl_codegen_function( jit_ctx *jit ) {
 	int_arr_free(&ctx->near_jumps);
 	int_arr_free(&ctx->short_jumps);
 	int_arr_reset(&ctx->array_fail_refs);
+	int_arr_reset(&ctx->array_fail_stubs);
 	free(ctx->pos_map);
 	ctx->pos_map = (int*)malloc((jit->reg_instr_count + 1) * sizeof(int));
 	ctx->pos_map[0] = 0;
@@ -1672,6 +1681,7 @@ void hl_codegen_function( jit_ctx *jit ) {
 		emit_nop(ctx,entry_pad);
 		ctx->pos_map[0] = byte_count(ctx->code);
 	}
+	int dbg_op = 0;
 #	ifdef GEN_DEBUG
 	int reg_index = 0;
 	int emit_index = 0;
@@ -1683,6 +1693,11 @@ void hl_codegen_function( jit_ctx *jit ) {
 		ctx->code.cur -= (e->op == ALLOC_OBJECT || e->op == ALLOC_BOXED) ? 1024 : 64;
 		ctx->cur_op = cur_pos;
 		if( cur_pos > 0 ) ctx->pos_map[cur_pos] = ctx->code.cur;
+		if( jit->fun && jit->emit_pos_map && jit->reg_pos_map ) {
+			while( dbg_op + 1 < jit->fun->nops && jit->reg_pos_map[jit->emit_pos_map[dbg_op + 1]] <= cur_pos )
+				dbg_op++;
+		}
+		ctx->cur_bc_op = dbg_op;
 #		ifdef GEN_DEBUG
 		int rid = cur_pos | (jit->fun->findex << 16);
 		while( reg_index < jit->instr_count && jit->reg_pos_map[reg_index] <= cur_pos ) reg_index++;
@@ -2154,20 +2169,43 @@ void hl_codegen_function( jit_ctx *jit ) {
 		if( ctx->code.cur > ctx->code.max ) jit_assert();
 	}
 	if( int_arr_count(ctx->array_fail_refs) ) {
-		int stub = byte_count(ctx->code);
-		for(int i = 0; i < int_arr_count(ctx->array_fail_refs); i++) {
+		hl_function *f = jit->fun;
+		hl_code *code = jit->mod ? jit->mod->code : NULL;
+		bool has_debug = code != NULL && code->hasdebug && f != NULL && f->debug != NULL;
+		int count = int_arr_count(ctx->array_fail_refs);
+		// Emit one cold stub per distinct source (file, line) in this function (or per site without debug info).
+		// Each stub pushes the address right after its bounds-check branch and jumps to array_bounds_pos, matching
+		// hl_null_access so stack traces resolve to the failing array/span access instead of ORet.
+		for(int i = 0; i < count; i += 2) {
 			int pos = int_arr_get(ctx->array_fail_refs,i);
+			int bc_op = int_arr_get(ctx->array_fail_refs,i + 1);
+			int file = -1, line = -1;
+			int stub = -1;
+			if( has_debug && bc_op >= 0 && bc_op < f->nops && hl_function_position(code,f,bc_op,&file,&line) ) {
+				for(int k = 0; k < int_arr_count(ctx->array_fail_stubs); k += 3) {
+					if( int_arr_get(ctx->array_fail_stubs,k) == file && int_arr_get(ctx->array_fail_stubs,k + 1) == line ) {
+						stub = int_arr_get(ctx->array_fail_stubs,k + 2);
+						break;
+					}
+				}
+			}
+			if( stub < 0 ) {
+				byte_reserve(ctx->code,32);
+				ctx->code.cur -= 32;
+				stub = byte_count(ctx->code);
+				int disp_pos = emit_lea_rel(ctx,RTMP) - jit->out_pos;
+				*(int*)byte_addr(ctx->code,disp_pos) = (pos + 4) - (disp_pos + 4);
+				EMIT(_PUSH,RTMP,UNUSED,M_PTR);
+				B(0xE9);
+				emit_near_ref(ctx,ctx->array_bounds_pos);
+				if( file >= 0 ) {
+					int_arr_add_impl(&jit->galloc,&ctx->array_fail_stubs,file);
+					int_arr_add_impl(&jit->galloc,&ctx->array_fail_stubs,line);
+					int_arr_add_impl(&jit->galloc,&ctx->array_fail_stubs,stub);
+				}
+			}
 			*(int*)byte_addr(ctx->code,pos) = stub - pos - 4;
 		}
-		// This callee ignores its arguments and always raises. Align the cold call for either ABI.
-		EMIT(AND,R(RSP),MK_CONST(-16),M_PTR);
-#ifdef HL_WIN_CALL
-		EMIT(SUB,R(RSP),MK_CONST(32),M_PTR);
-#endif
-		emit_mov(ctx,jit->cfg.regs.arg[0],MK_CONST(0),M_PTR);
-		emit_mov(ctx,jit->cfg.regs.arg[1],MK_CONST(0),M_I32);
-		emit_ext(ctx,_MOV,RTMP,VAL_CONST,M_PTR,(int_val)hl_array_out_of_bounds);
-		EMIT(_CALL,RTMP,UNUSED,M_PTR); BREAK();
 	}
 	align_function(ctx);
 	hl_codegen_flush(jit);
@@ -2206,8 +2244,8 @@ static void flush_function( code_ctx *ctx, int start ) {
 
 void hl_codegen_init( jit_ctx *jit ) {
 	code_ctx *ctx = jit->code;
-	byte_reserve(ctx->code,1024);
-	ctx->code.cur -= 1024;
+	byte_reserve(ctx->code,1280);
+	ctx->code.cur -= 1280;
 
 	// generate hl_null_access stub
 	ctx->null_access_pos = jit->out_pos + byte_count(ctx->code);
@@ -2229,6 +2267,22 @@ void hl_codegen_init( jit_ctx *jit ) {
 	EMIT(_CALL,R(RAX),UNUSED,M_PTR);
 	BREAK();
 	flush_function(ctx, ctx->null_field_pos);
+
+	// generate hl_array_out_of_bounds stub (reached via per-site cold stubs that push the failing op's address)
+	ctx->array_bounds_pos = jit->out_pos + byte_count(ctx->code);
+	EMIT(_PUSH,R(RBP),UNUSED,M_PTR);
+	EMIT(_MOV,R(RBP),R(RSP),M_PTR);
+	// Align RSP for either ABI regardless of whether the bounds check pushed a scratch register first.
+	EMIT(AND,R(RSP),MK_CONST(-16),M_PTR);
+#ifdef HL_WIN_CALL
+	EMIT(SUB,R(RSP),MK_CONST(0x20),M_PTR);
+#endif
+	emit_mov(ctx,jit->cfg.regs.arg[0],MK_CONST(0),M_PTR);
+	emit_mov(ctx,jit->cfg.regs.arg[1],MK_CONST(0),M_I32);
+	emit_ext(ctx,_MOV,R(RAX),VAL_CONST,M_PTR,(int_val)hl_array_out_of_bounds);
+	EMIT(_CALL,R(RAX),UNUSED,M_PTR);
+	BREAK();
+	flush_function(ctx, ctx->array_bounds_pos);
 
 	// generate c2hl stub
 	jit->code_funs.c2hl = jit->out_pos + byte_count(ctx->code);
