@@ -259,8 +259,11 @@ static bool gc_young_collecting;
 static int64 gc_young_trigger = 0;
 // An optional, measured young allocation limit. Zero leaves the normal triggers alone.
 static int64 gc_young_budget;
+static int gc_young_auto_barred; // natives that may store without the barrier were loaded
+static int64 gc_young_old_growth;
 static void gc_young_collect( bool automatic );
 static bool gc_young_full_due( void );
+static int64 gc_min_trigger( void );
 static void gc_young_add_finalizer( void *block );
 static void gc_young_call_finalizers( void );
 static int gc_young_verify;
@@ -2050,6 +2053,16 @@ static float gc_mark_threshold = 0.2f;
 // few megabytes of garbage. Large heaps are unaffected: 20% of them is already above it.
 static int64 gc_min_trigger_bytes = 64 << 20;
 
+// Until the program or HL_GC_MIN_TRIGGER sets that least trigger, a small live heap of a program that can turn young
+// collections on (gc_small_triggers) gets GC_SMALL_TRIGGER: the garbage waiting for the next collection is most of such a
+// program's memory, and its mark is short. It stays as low through GC_SMALL_LIVE alive, so that a passing structure does not
+// raise the peak after it, and rises by two bytes for each byte alive from there to gc_min_trigger_bytes, past which a heap
+// is collected as often as with that one.
+#define GC_SMALL_TRIGGER (32 << 20)
+#define GC_SMALL_LIVE (32 << 20)
+static bool gc_min_trigger_adapts = true;
+static int64 gc_small_trigger = GC_SMALL_TRIGGER;
+
 // When positive, a collection starts once the bytes allocated since the last one exceed this multiple of what the last one
 // found alive, instead of a fraction of the heap. The heap keeps the pages a collection frees, so a heap-sized trigger lets
 // a growing live set drag ever more garbage along; a live-sized one bounds the peak at about (1 + ratio) times live.
@@ -2601,6 +2614,33 @@ static bool gc_sized_by_live( void ) {
 	return gc_live_ratio > 0 || gc_heap_target > 0;
 }
 
+// Whether the least trigger follows what is alive: only where young collections take over once marks cost much, as a program
+// marked in full each time would pay for every one of the collections it adds.
+static bool gc_small_triggers( void ) {
+	return gc_min_trigger_adapts && gc_young_auto && !gc_young_auto_barred && !gc_sized_by_live() && !gc_cm_enabled;
+}
+
+// The least allocation between two collections now.
+static int64 gc_min_trigger( void ) {
+	if( !gc_small_triggers() ) return gc_min_trigger_bytes;
+	// what young collections promoted since the last full one is mostly garbage a passing structure left: it counts too
+	int64 least = gc_young_auto_on ? gc_small_trigger - gc_young_old_growth : gc_small_trigger;
+	return least < GC_SMALL_TRIGGER ? GC_SMALL_TRIGGER : least;
+}
+
+// After a major collection's mark: counts what is alive, only as far as it matters, and sizes the next small trigger by it.
+static void gc_small_trigger_update( void ) {
+	if( !gc_small_triggers() ) return;
+	int64 most = GC_SMALL_LIVE + (gc_min_trigger_bytes - GC_SMALL_TRIGGER) / 2, live = 0;
+	GC_EACH_PAGE(ph) {
+		if( live >= most ) break;
+		if( ph->bmp && !ph->released ) live += gc_allocator_marked_bytes(ph,ph->bmp);
+	}
+	gc_small_trigger = GC_SMALL_TRIGGER;
+	if( live > GC_SMALL_LIVE ) gc_small_trigger += (live - GC_SMALL_LIVE) * 2;
+	if( gc_small_trigger > gc_min_trigger_bytes ) gc_small_trigger = gc_min_trigger_bytes;
+}
+
 static double gc_live_trigger( void ) {
 	double ratio = (double)gc_live_bytes * gc_live_ratio, left = gc_heap_target - (double)gc_live_bytes;
 	return left > ratio ? left : ratio;
@@ -2611,7 +2651,7 @@ HL_API double hl_gc_trigger_bytes( void ) {
 	double trigger = gc_stats.pages_total_memory * gc_mark_threshold;
 	if( gc_sized_by_live() )
 		trigger = gc_live_trigger();
-	if( trigger < gc_min_trigger_bytes ) trigger = (double)gc_min_trigger_bytes;
+	if( trigger < gc_min_trigger() ) trigger = (double)gc_min_trigger();
 	if( gc_young_auto_on ) return (double)gc_young_auto_limit((int64)trigger);
 	if( gc_young_budget && gc_young_budget < trigger ) return (double)gc_young_budget;
 	return trigger;
@@ -2902,6 +2942,7 @@ static void gc_major() {
 		gc_count_free_memory();
 		gc_live_bytes = gc_stats.pages_total_memory - gc_stats.free_memory;
 	}
+	gc_small_trigger_update();
 	double mark_ended = hl_sys_time();
 	gc_young_auto_note_full(mark_started,mark_ended);
 	double mark_ms = (mark_ended - mark_started) * 1000.0;
@@ -3493,9 +3534,10 @@ static void gc_check_mark() {
 		bytes_limit = (int64)gc_live_trigger();
 		blocks_limit = INT64_MAX;
 	}
-	if( bytes_limit < gc_min_trigger_bytes ) bytes_limit = gc_min_trigger_bytes;
+	int64 least = gc_min_trigger();
+	if( bytes_limit < least ) bytes_limit = least;
 	// the same floor for the block count, assuming the smallest blocks are 16 bytes
-	if( blocks_limit < gc_min_trigger_bytes / 16 ) blocks_limit = gc_min_trigger_bytes / 16;
+	if( blocks_limit < least / 16 ) blocks_limit = least / 16;
 	if( gc_cm_enabled ) {
 		gc_cm_check(gc_is_active && (m > bytes_limit || b > blocks_limit || (gc_flags & GC_FORCE_MAJOR)),m,bytes_limit);
 		return;
@@ -3669,10 +3711,12 @@ static void hl_gc_init() {
 		gc_flags |= GC_DUMP_MEM;
 	const char *free_verify = getenv("HL_GC_FREE_VERIFY");
 	if( free_verify ) gc_free_verify = atoi(free_verify);
-	// HL_GC_MIN_TRIGGER=<bytes>: the least allocation between two major collections (default 64 MB).
+	// HL_GC_MIN_TRIGGER=<bytes>: the least allocation between two major collections (default 64 MB, or less: gc_small_triggers).
 	const char *min_trigger = getenv("HL_GC_MIN_TRIGGER");
-	if( min_trigger && atoll(min_trigger) >= 0 )
+	if( min_trigger && atoll(min_trigger) >= 0 ) {
 		gc_min_trigger_bytes = atoll(min_trigger);
+		gc_min_trigger_adapts = false;
+	}
 	// HL_GC_MARK_THRESHOLD=<fraction>: a major collection runs once the bytes allocated since the last one exceed
 	// this fraction of the heap (see gc_check_mark). The heap settles near live / (1 - fraction).
 	const char *mark_threshold = getenv("HL_GC_MARK_THRESHOLD");
@@ -4577,10 +4621,11 @@ HL_PRIM double hl_gc_get_mark_threshold() {
 // large live heap, such as a compile, collects far less often with a larger one, for that much more peak memory.
 HL_PRIM void hl_gc_set_min_trigger( double bytes ) {
 	gc_min_trigger_bytes = bytes < 0 ? 0 : (int64)bytes;
+	gc_min_trigger_adapts = false;
 }
 
 HL_PRIM double hl_gc_get_min_trigger() {
-	return (double)gc_min_trigger_bytes;
+	return (double)gc_min_trigger();
 }
 
 // Collect once the bytes allocated since the last collection exceed `ratio` times what it found alive (0: the heap-sized

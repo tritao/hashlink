@@ -561,8 +561,6 @@ static void gc_young_check( void ) {
 
 static unsigned char *gc_young_auto_cards;
 static bool gc_young_auto_want_on, gc_young_auto_test;
-// natives that may store without the barrier were loaded
-static int gc_young_auto_barred;
 static int gc_young_auto_costly, gc_young_auto_needed, gc_young_auto_fulls;
 static double gc_young_auto_resumed;
 static double gc_young_auto_full_pause; // the last full collection's
@@ -675,12 +673,13 @@ static void gc_young_auto_note_full( double started, double ended ) {
 static int64 gc_young_auto_limit( int64 limit ) {
 	int64 left = limit - gc_young_old_growth;
 	if( left < limit / 4 ) left = limit / 4;
-	return left < gc_min_trigger_bytes ? gc_min_trigger_bytes : left;
+	int64 least = gc_min_trigger();
+	return left < least ? least : left;
 }
 
 static bool gc_young_auto_full_due( void ) {
 	double trigger = gc_sized_by_live() ? gc_live_trigger() : gc_stats.pages_total_memory * gc_mark_threshold;
-	if( trigger < gc_min_trigger_bytes ) trigger = (double)gc_min_trigger_bytes;
+	if( trigger < gc_min_trigger() ) trigger = (double)gc_min_trigger();
 	if( !gc_young_auto_test && gc_young_auto_collections >= 2 && gc_young_auto_unprofitable() ) return true;
 	return gc_young_auto_barred || gc_young_auto_want_off || gc_young_auto_collections >= GC_YOUNG_AUTO_CYCLE
 		|| gc_young_old_growth > trigger / GC_YOUNG_AUTO_GROWTH;
