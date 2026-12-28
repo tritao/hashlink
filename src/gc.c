@@ -278,6 +278,9 @@ static hl_semaphore *gc_sweeper_ready = NULL;
 static bool gc_sweep_in_pause = false;
 // Set under the GC lock for automatic collections eligible for lazy page release.
 static bool gc_allocation_triggered = false;
+// How long after a sweep, with no collection since, the sweeper gives back the memory of the empty pages kept for reuse
+// (gc_release_page_memory). HL_GC_IDLE_SECONDS sets it; 0 leaves them to the next collection, offered to the OS (MADV_FREE).
+static double gc_idle_seconds = 1;
 enum { GC_PAGE_DISCARDED = 1, GC_PAGE_LAZY_FREE = 2 };
 static void gc_release_page_memory( gc_pheader *ph, bool lazy );
 static void gc_return_malloc_memory( void );
@@ -3534,27 +3537,49 @@ static void gc_return_malloc_memory( void ) {
 #endif
 }
 
+// One walk of the sweeper over the pages, in slices (gc_sweeper_main).
+static void gc_sweeper_walk( void ) {
+	bool done = false;
+	while( !done ) {
+		hl_mutex_acquire(gc_threads.global_lock);
+		gc_unmap_deferring = true;
+		done = gc_allocator_sweep_slice(hl_sys_time() + 0.0002,true);
+		gc_unmap_deferring = false;
+		hl_mutex_release(gc_threads.global_lock);
+		gc_unmap_deferred();
+		// The mutex does not hand itself over: retaken at once, a sweep that flushes every page (gc_empty_sweep_flushes)
+		// could keep a thread waiting for it through many slices.
+		while( !done && gc_lock_waiters ) gc_stop_yield();
+	}
+}
+
 /* Gives the empty pages' memory back after the pause, a slice at a time under the global lock: freeing memory costs the
  * system time in proportion to it, which the pause would otherwise pay. Allocation flushes a page before using it, and
  * the deferred sweep looks only at pages still to flush, so it never takes a page from under the allocator. Not a
- * mutator: it allocates nothing and is not stopped or scanned, and takes the lock's mutex directly. */
+ * mutator: it allocates nothing and is not stopped or scanned, and takes the lock's mutex directly.
+ * It then waits for the next collection, and when none comes for gc_idle_seconds gives back what the sweep kept. */
 static void gc_sweeper_main( void *param ) {
 	(void)param;
+	vdynamic idle;
+	idle.t = &hlt_f64;
+	idle.v.d = gc_idle_seconds;
+	bool woken = false;
 	while( true ) {
-		hl_semaphore_acquire(gc_sweeper_ready);
-		bool done = false;
-		while( !done ) {
-			hl_mutex_acquire(gc_threads.global_lock);
-			gc_unmap_deferring = true;
-			done = gc_allocator_sweep_slice(hl_sys_time() + 0.0002,true);
-			gc_unmap_deferring = false;
-			hl_mutex_release(gc_threads.global_lock);
-			gc_unmap_deferred();
-			// The mutex does not hand itself over: retaken at once, a sweep that flushes every page (gc_empty_sweep_flushes)
-			// could keep a thread waiting for it through many slices.
-			while( !done && gc_lock_waiters ) gc_stop_yield();
-		}
+		if( !woken ) hl_semaphore_acquire(gc_sweeper_ready);
+		woken = false;
+		gc_sweeper_walk();
 		gc_return_malloc_memory();
+		if( gc_idle_seconds <= 0 ) continue;
+		hl_mutex_acquire(gc_threads.global_lock);
+		bool kept = gc_empty_lazy_pages > 0;
+		hl_mutex_release(gc_threads.global_lock);
+		if( !kept ) continue;
+		woken = hl_semaphore_try_acquire(gc_sweeper_ready,&idle);
+		if( woken ) continue;
+		hl_mutex_acquire(gc_threads.global_lock);
+		bool idles = gc_allocator_idle_begin();
+		hl_mutex_release(gc_threads.global_lock);
+		if( idles ) gc_sweeper_walk();
 	}
 }
 
@@ -3711,6 +3736,8 @@ static void hl_gc_init() {
 			t->tid = hl_thread_start(mark_thread_main, (void*)(int_val)i, false);
 		}
 	}
+	const char *idle = getenv("HL_GC_IDLE_SECONDS");
+	if( idle && atof(idle) >= 0 && atof(idle) <= 3600 ) gc_idle_seconds = atof(idle);
 	// HL_GC_SWEEPER=0 sweeps the empty pages in the pause instead.
 	const char *sweeper = getenv("HL_GC_SWEEPER");
 	if( !(sweeper && strcmp(sweeper,"0") == 0) ) {
@@ -4386,12 +4413,20 @@ static void gc_free_page_memory( void *ptr, int size ) {
 // mmap or page map update. The allocator zeroes or overwrites every block it hands out, and the only metadata in a page's
 // memory, the block sizes, is read on an empty page only to step over free blocks, so the page may come back zeroed, with
 // its old contents, or a mix of both.
+// A lazy release only notes the page while there is a sweeper thread: the program most likely allocates from it again
+// before the next collection, and a system call for each page at each collection costs more than the rest of the sweep.
+// What it does not reuse is given back by the next sweep, or by the sweeper after gc_idle_seconds without a collection.
 static void gc_release_page_memory( gc_pheader *ph, bool lazy ) {
 	(void)lazy;
 #if defined(GC_DEBUG)
 	// Debug builds check that free blocks keep their 0xDD fill.
 	(void)ph;
-#elif defined(HL_WIN)
+#else
+	if( lazy && gc_sweeper_ready && gc_idle_seconds > 0 ) {
+		ph->released = GC_PAGE_LAZY_FREE;
+		return;
+	}
+#if defined(HL_WIN)
 	VirtualAlloc(ph->base,ph->page_size,MEM_RESET,PAGE_READWRITE);
 #elif defined(HL_CONSOLE) || defined(HL_EMSCRIPTEN)
 	(void)ph;
@@ -4409,6 +4444,7 @@ static void gc_release_page_memory( gc_pheader *ph, bool lazy ) {
 	madvise(ph->base,ph->page_size,MADV_FREE);
 #else
 	posix_madvise(ph->base,ph->page_size,POSIX_MADV_DONTNEED);
+#endif
 #endif
 	ph->released = GC_PAGE_DISCARDED;
 }

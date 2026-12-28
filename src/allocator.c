@@ -883,6 +883,10 @@ static gc_pheader **gc_empty_link;
 static int64 gc_empty_budget, gc_empty_retained;
 // Captured before the sweep can be handed to the background thread.
 static bool gc_empty_lazy;
+// How many pages the last sweep kept with their memory (GC_PAGE_LAZY_FREE), and whether the walk under way is the one that
+// gives it back once the program has gone without a collection for a while (gc_allocator_idle_begin).
+static int gc_empty_lazy_pages;
+static bool gc_empty_idle;
 /*
 	Whether the deferred sweep under way also flushes the pages it passes that hold live blocks, on the sweeper's thread: with
 	concurrent marking, whose remark leaves every page to flush as a stop-the-world mark does. Left to the allocator, each
@@ -890,7 +894,7 @@ static bool gc_empty_lazy;
 	the stop-the-world collector's count of free bytes flushed them all after its pause. Cleared when the sweep is done.
 */
 static bool gc_empty_sweep_flushes = false;
-static void gc_empty_sweep_cancel(void) { gc_empty_link = NULL; gc_empty_pid = GC_PAGE_SLOTS; }
+static void gc_empty_sweep_cancel(void) { gc_empty_link = NULL; gc_empty_pid = GC_PAGE_SLOTS; gc_empty_idle = false; }
 
 // Takes ph out of the list pid, keeping the allocation cursor and the empty-page sweep's place valid.
 static void gc_allocator_unlink_page( int pid, gc_pheader *ph ) {
@@ -939,9 +943,20 @@ static void gc_empty_sweep_begin(void) {
 	gc_empty_lazy = gc_allocation_triggered;
 	gc_empty_budget = budget;
 	gc_empty_retained = 0;
+	gc_empty_lazy_pages = 0;
+	gc_empty_idle = false;
 	gc_empty_pid = 0;
 	gc_empty_link = NULL;
 	gc_empty_sweep_flushes = gc_cm_enabled;
+}
+// Starts the walk that gives back the memory of the pages the last sweep kept and nothing was allocated from since. False
+// when there are none, or when a sweep is still to end: its own wake-up of the sweeper follows.
+static bool gc_allocator_idle_begin( void ) {
+	if( !gc_empty_lazy_pages || gc_empty_link || gc_empty_pid < GC_PAGE_SLOTS ) return false;
+	gc_empty_lazy_pages = 0;
+	gc_empty_idle = true;
+	gc_empty_pid = 0;
+	return true;
 }
 static void gc_allocator_reclaim_page( int pid, gc_pheader *ph ) {
 	gc_allocator_unlink_page(pid,ph);
@@ -958,6 +973,11 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 		gc_pheader *ph = *gc_empty_link;
 		if( !ph ) { gc_empty_link = NULL; continue; }
 		gc_allocator_page_data *p = &ph->alloc;
+		if( gc_empty_idle ) {
+			if( ph->released == GC_PAGE_LAZY_FREE ) gc_release_page_memory(ph,false);
+			gc_empty_link = &ph->next_page;
+			continue;
+		}
 		// Allocation flushes the old marks and makes need_flush false before
 		// reusing slots. Such a page can contain fresh, unmarked live objects.
 		// Only allocated pages can become empty in a young collection. Revisit released pages too:
@@ -969,6 +989,7 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 					double release_started = gc_measure_now();
 					bool lazy = gc_empty_lazy && !ph->released && p->part < GC_FIXED_PARTS;
 					gc_release_page_memory(ph,lazy);
+					if( ph->released == GC_PAGE_LAZY_FREE ) gc_empty_lazy_pages++;
 					gc_measure_release += gc_measure_now() - release_started;
 				}
 			} else {
@@ -982,6 +1003,7 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 		gc_empty_link = &ph->next_page;
 	}
 	gc_empty_sweep_flushes = false;
+	gc_empty_idle = false;
 	return true;
 }
 /*
