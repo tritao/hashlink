@@ -1361,6 +1361,17 @@ static void emit_lea( code_ctx *ctx, ereg out, einstr *_e ) {
 	if( IS_REG(e.a) )
 		offs += REG_VALUE(e.a);
 
+	if( !IS_REG(e.a) && mult != 0 && !IS_REG(e.b) && out == RTMP ) {
+		// Base, index and result are all in memory, so the one temporary cannot hold both base and index: scale the
+		// index in it and add the base from its slot. This changes the flags, which no jump reads across a LEA
+		// (get_cond_jump).
+		emit_mov(ctx, RTMP, e.b, M_I32);
+		if( mult > 1 ) EMIT(SHL,RTMP,MK_CONST(SIB_MULT[mult]),M_PTR);
+		EMIT(ADD,RTMP,e.a,M_PTR);
+		if( offs != 0 ) emit_ext(ctx,_LEA,RTMP,MK_ADDR(RTMP,offs),M_PTR,0);
+		return;
+	}
+
 	if( !IS_REG(e.a) ) {
 		// a is always a mem address !
 		emit_mov(ctx, RTMP, e.a, M_PTR);
