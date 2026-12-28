@@ -243,6 +243,13 @@ static void gc_lines_check( bool ok, gc_pheader *ph, const char *what ) {
 	if( !ok ) hl_fatal2("GC line page %p: %s",(void*)ph->base,what);
 }
 
+// Before pages are flushed on several threads.
+static void gc_lines_read_options( void ) {
+	if( gc_lines_verify >= 0 ) return;
+	const char *verify = getenv("HL_GC_LINES_VERIFY");
+	gc_lines_verify = verify && strcmp(verify,"1") == 0;
+}
+
 /*
 	Sweeps a line page that the last mark has set the bits of: an unmarked block loses its extent, and the runs of lines no
 	marked block touches are appended to `fl`.
@@ -254,10 +261,7 @@ static void gc_lines_flush( gc_pheader *ph, gc_freelist *fl ) {
 	int first_line = first >> GC_LINE_GRANULE_BITS;
 	unsigned char live[(GC_LINES_PER_PAGE + 7) / 8];
 	if( lines > GC_LINES_PER_PAGE ) hl_fatal("GC line page too large");
-	if( gc_lines_verify < 0 ) {
-		const char *verify = getenv("HL_GC_LINES_VERIFY");
-		gc_lines_verify = verify && strcmp(verify,"1") == 0;
-	}
+	gc_lines_read_options();
 	MZERO(live,(lines + 7) >> 3);
 	unsigned char *bmp = ph->bmp;
 	gc_line_meta *meta = (gc_line_meta*)ph->base;

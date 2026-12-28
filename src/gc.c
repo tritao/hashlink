@@ -40,6 +40,7 @@ HL_API double hl_sys_time( void );
 #	include <sys/types.h>
 #	include <sys/mman.h>
 #	include <sched.h>
+#	include <unistd.h>
 #endif
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -131,7 +132,7 @@ static int_val gc_hash( void *ptr ) {
 #	define GC_MAX_MARK_THREADS 1
 #else
 #	ifndef GC_MAX_MARK_THREADS
-#	define GC_MAX_MARK_THREADS 4
+#	define GC_MAX_MARK_THREADS 8 // as many as the bits of mark_threads_active
 #	endif
 #endif
 
@@ -357,12 +358,22 @@ static bool gc_alloc_fast = true;
 	a slot's first short refill, and are emptied with the slots, by moving to a new epoch.
 */
 #	define GC_TLAB_STASH	8
+/*
+	A buffer that had to wait for the lock at its refill takes twice as much, up to 1 << GC_TLAB_GROW_MAX times GC_TLAB_RUN,
+	and up to GC_TLAB_STASH_GROWN further runs, so threads that allocate together come back for the lock less often the more
+	they get in each other's way. A thread that finds the lock free, as a program's only one does, keeps to the small
+	buffers. A size grows only once a buffer is used up, so what a thread holds and has not handed out stays under twice
+	what it did hand out, and under 64 KB for a size; the next collection takes it back and starts over from the small
+	buffers (gc_tlab_reset), and a thread that ends gives it back (gc_tlab_return_unused).
+*/
+#	define GC_TLAB_GROW_MAX		4
+#	define GC_TLAB_STASH_GROWN	32
 typedef struct {
 	int epoch;
 	int next;
 	int count;
-	unsigned char *start[GC_TLAB_STASH];
-	unsigned char *end[GC_TLAB_STASH];
+	unsigned char *start[GC_TLAB_STASH_GROWN];
+	unsigned char *end[GC_TLAB_STASH_GROWN];
 } gc_tlab_stash;
 #	define GC_TLAB_STASHES(th)	((gc_tlab_stash**)((gc_tlab_slot*)(th)->gc_tlab + GC_TLAB_ALL_SLOTS))
 static int gc_tlab_epoch = 0;
@@ -393,6 +404,8 @@ typedef struct {
 	int count;
 	unsigned short index[GC_TLAB_ALL_SLOTS];
 	unsigned char listed[GC_TLAB_ALL_SLOTS];
+	// how often the slot's buffer was doubled since the last collection (GC_TLAB_GROW_MAX)
+	unsigned char grown[GC_TLAB_ALL_SLOTS];
 } gc_tlab_used;
 typedef char gc_tlab_used_index_fits[GC_TLAB_ALL_SLOTS <= 65536 ? 1 : -1];
 #	define GC_TLAB_USED(th)	((gc_tlab_used*)(GC_TLAB_FREES(th) + 1))
@@ -413,10 +426,12 @@ static void gc_tlab_reset( hl_thread_info *t ) {
 	for(int k=0;k<used->count;k++) {
 		int i = used->index[k];
 		slots[i].cur = slots[i].end = NULL;
-		used->listed[i] = 0;
+		used->listed[i] = used->grown[i] = 0;
 	}
 	used->count = 0;
 }
+
+static void gc_tlab_return_unused( hl_thread_info *t );
 
 // Calls `each` with every run of blocks thread `t` has reserved in its buffers and not handed out: free blocks that are on
 // no free list, and hold the words they held before they were reserved.
@@ -640,6 +655,7 @@ static void gc_save_context(hl_thread_info *t, void *prev_stack ) {
 #	define gc_global_lock(_)
 #else
 // The threads waiting for the global lock: the sweeper lets them have it between its slices (gc_sweeper_main).
+// Changed atomically; also read by a waiter that spins.
 static volatile int gc_lock_waiters = 0;
 static HL_INLINE void gc_lock_waiters_add( int n ) {
 #	ifdef HL_VCC
@@ -649,30 +665,60 @@ static HL_INLINE void gc_lock_waiters_add( int n ) {
 #	endif
 }
 
-static void gc_global_lock( bool lock ) {
+static HL_INLINE void gc_cpu_pause( void ) {
+#	if defined(HL_VCC)
+	YieldProcessor();
+#	elif defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#	elif defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#	endif
+}
+
+/*
+	A refill holds the lock for a fraction of a microsecond, and going to sleep and being woken takes many: a waiter tries
+	again this often, pausing twice as long each time, a few microseconds together, before it sleeps. Not while a collection
+	runs, which takes milliseconds.
+*/
+#	define GC_LOCK_TRIES 7
+
+// Takes the global lock. Returns whether another thread held it.
+static bool gc_global_lock_take( void ) {
 	hl_thread_info *t = current_thread;
 	bool mt = (gc_flags & GC_NO_THREADS) == 0;
-	if( !t && gc_threads.count == 0 ) return;
-	if( lock ) {
-		if( !t )
-			hl_fatal("Can't lock GC in unregistered thread");
-		// Another thread can only be collecting while it holds this lock, and it then needs our registers and stack
-		// to scan before we block. When the lock is free nobody is: skip the context save, which is a setjmp and a
-		// stack copy on every allocation. A thread that goes on to collect saves its own context in gc_stop_world.
-		if( mt && !hl_mutex_try_acquire(gc_threads.global_lock) ) {
-			gc_save_context(t,&lock);
-			gc_release_fence();
-			t->gc_blocking++;
-			gc_lock_waiters_add(1);
-			hl_mutex_acquire(gc_threads.global_lock);
-			gc_lock_waiters_add(-1);
-			return;
-		}
+	if( !t && gc_threads.count == 0 ) return false;
+	if( !t )
+		hl_fatal("Can't lock GC in unregistered thread");
+	// Another thread can only be collecting while it holds this lock, and it then needs our registers and stack
+	// to scan before we block. When the lock is free nobody is: skip the context save, which is a setjmp and a
+	// stack copy on every allocation. A thread that goes on to collect saves its own context in gc_stop_world.
+	if( !mt || hl_mutex_try_acquire(gc_threads.global_lock) ) {
 		t->gc_blocking++;
-	} else {
-		t->gc_blocking--;
-		if( mt ) hl_mutex_release(gc_threads.global_lock);
+		return false;
 	}
+	bool taken = false;
+	gc_save_context(t,&taken);
+	gc_release_fence();
+	t->gc_blocking++; // from here a collection can stop the world without this thread, spinning or asleep
+	gc_lock_waiters_add(1);
+	for(int i=0;i<GC_LOCK_TRIES && !taken && !gc_threads.stopping_world;i++) {
+		for(int k=0;k<(4<<i);k++) gc_cpu_pause();
+		taken = hl_mutex_try_acquire(gc_threads.global_lock);
+	}
+	if( !taken ) hl_mutex_acquire(gc_threads.global_lock);
+	gc_lock_waiters_add(-1);
+	return true;
+}
+
+static void gc_global_lock( bool lock ) {
+	if( lock ) {
+		gc_global_lock_take();
+		return;
+	}
+	hl_thread_info *t = current_thread;
+	if( !t && gc_threads.count == 0 ) return;
+	t->gc_blocking--;
+	if( (gc_flags & GC_NO_THREADS) == 0 ) hl_mutex_release(gc_threads.global_lock);
 }
 #endif
 
@@ -846,6 +892,7 @@ HL_API void hl_unregister_thread() {
 #	ifdef GC_TLAB
 	if( t->gc_tlab ) {
 		gc_free_batch_flush(t);
+		gc_tlab_return_unused(t);
 		gc_young_note_unused(t);
 		gc_tlab_stash **stashes = GC_TLAB_STASHES(t);
 		for(i=0;i<GC_TLAB_ALL_SLOTS;i++)
@@ -1040,6 +1087,8 @@ static void *gc_will_collide( void *p, int size ) {
 }
 
 static void gc_free_page_memory( void *ptr, int page_size );
+static bool gc_unmap_deferring;
+static void gc_unmap_deferred( void );
 static void *gc_alloc_page_memory( int size );
 
 static gc_pheader *gc_alloc_page( int size, int kind, int block_count ) {
@@ -1627,12 +1676,15 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 			slot->end = stash->end[stash->next];
 			stash->next++;
 		} else {
-			int want = GC_TLAB_RUN / block, got;
+			int got;
 			unsigned char *run;
-			gc_global_lock(true);
+			unsigned char *grown = &GC_TLAB_USED(th)->grown[index];
+			bool waited = gc_global_lock_take();
 			if( GC_TLAB_FREES(th)->count ) gc_free_batch_flush(th);
 			gc_check_mark();
 			gc_tlab_note_used(th,index);
+			if( waited && *grown < GC_TLAB_GROW_MAX ) (*grown)++;
+			int want = (GC_TLAB_RUN << *grown) / block, stashed = *grown ? GC_TLAB_STASH_GROWN : GC_TLAB_STASH;
 			run = (unsigned char*)gc_allocator_alloc_run(oc,part,kind,want,&got,true);
 			gc_stats.allocation_count += got;
 			gc_stats.total_requested += (int64)got * block;
@@ -1650,7 +1702,7 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 				stash->epoch = gc_tlab_epoch;
 				stash->next = stash->count = 0;
 				int total = got;
-				while( total < want && stash->count < GC_TLAB_STASH ) {
+				while( total < want && stash->count < stashed ) {
 					unsigned char *more = (unsigned char*)gc_allocator_alloc_run(oc,part,kind,want - total,&got,false);
 					if( more == NULL )
 						break;
@@ -2010,12 +2062,20 @@ static int64 gc_live_bytes = 0;
 // The bytes of the blocks marked after the last mark, counted for young collections and HL_GC_MEASURE only.
 static int64 gc_marked_bytes = 0;
 static gc_mstack global_mark_stack = {0};
-static int gc_mark_threads = GC_MAX_MARK_THREADS;
+static int gc_mark_threads = GC_MAX_MARK_THREADS < 4 ? GC_MAX_MARK_THREADS : 4; // the threads there are
+// A heap under this many bytes is marked on GC_SMALL_MARK_THREADS at most: more threads spend processor time on so short a
+// mark and do not end it sooner. HL_GC_THREADS sets the number for every heap.
+#define GC_SMALL_MARK_HEAP (128 << 20)
+#define GC_SMALL_MARK_THREADS 4
+static int gc_small_mark_threads = GC_SMALL_MARK_THREADS;
 static gc_mthread mark_threads[GC_MAX_MARK_THREADS] = {0};
 static unsigned char mark_threads_active = 0;
+typedef char gc_mark_threads_fit_the_mask[GC_MAX_MARK_THREADS <= 8 ? 1 : -1];
 static int mark_threads_pending = 0;
 /* Protect the active mask and pending predicate, and wake the collector when no workers remain. */
 static hl_condition *mark_completion;
+/* Wakes the mark threads that sleep for want of work (gc_mark_pool). */
+static hl_condition *mark_work;
 static void (* volatile gc_parallel_fn)( int tid, void *ctx ) = NULL;
 static void * volatile gc_parallel_ctx = NULL;
 static void gc_run_parallel( void (*fn)(int tid, void *ctx), void *ctx ) {
@@ -2104,32 +2164,182 @@ static bool atomic_bit_set( unsigned char *addr, unsigned char bitmask ) {
 #	endif
 }
 
-static void gc_dispatch_mark( gc_mstack *st, bool all ) {
-	int nthreads = 0;
-	int i;
+/*
+	Work the mark threads share. Each marks from a stack of its own; one that runs out waits here, and a busy one that sees
+	it waiting gives away the oldest half of its stack, the blocks nearest the roots, which lead to the most work. A mark is
+	over once every thread waits and nothing is left: a thread gives work away only while it is not waiting, and takes some
+	and stops waiting under one take of the lock, so that state is final. The lock is held to link or unlink one chunk.
+	A thread that finds nothing for some microseconds sleeps on `mark_work` until work is given or the mark is over: a
+	structure that is followed one block at a time keeps a single thread busy, and the others off the processors.
+*/
+#define GC_MARK_CHUNK 512
+// Between two looks at whether a thread waits, in blocks.
+#define GC_MARK_SHARE_EVERY 64
+// How often a thread without work looks for some before it sleeps, pausing in between.
+#define GC_MARK_IDLE_SPINS 256
+typedef struct gc_mark_chunk {
+	struct gc_mark_chunk *next;
+	int count;
+	void *items[GC_MARK_CHUNK];
+} gc_mark_chunk;
+static struct {
+	int threads; // that take part in this mark
+	volatile int lock;
+	volatile int waiting; // threads without work
+	volatile int chunks; // on the work list
+	volatile int asleep; // of the waiting threads
+	gc_mark_chunk *work;
+	gc_mark_chunk *spare;
+} gc_mark_pool = {0};
+
+#ifdef HL_THREADS
+static HL_INLINE int gc_mark_load( volatile int *value ) {
+#	if defined(__GNUC__)
+	return __atomic_load_n(value,__ATOMIC_RELAXED);
+#	else
+	return *value;
+#	endif
+}
+
+// Changed under the pool's lock, read without it.
+static HL_INLINE void gc_mark_store( volatile int *value, int v ) {
+#	if defined(__GNUC__)
+	__atomic_store_n(value,v,__ATOMIC_RELAXED);
+#	else
+	*value = v;
+#	endif
+}
+
+static void gc_mark_pool_lock( void ) {
+	int spins = 0;
+#	if defined(HL_VCC)
+	while( InterlockedExchange((volatile LONG*)&gc_mark_pool.lock,1) != 0 )
+#	else
+	while( __atomic_exchange_n(&gc_mark_pool.lock,1,__ATOMIC_ACQUIRE) != 0 )
+#	endif
+		while( gc_mark_load(&gc_mark_pool.lock) ) {
+			gc_cpu_pause();
+			if( ++spins >= GC_STOP_SPINS ) {
+				gc_stop_yield();
+				spins = 0;
+			}
+		}
+}
+
+static void gc_mark_pool_unlock( void ) {
+#	if defined(HL_VCC)
+	InterlockedExchange((volatile LONG*)&gc_mark_pool.lock,0);
+#	else
+	__atomic_store_n(&gc_mark_pool.lock,0,__ATOMIC_RELEASE);
+#	endif
+}
+
+// Wakes one sleeping mark thread for a chunk just given, or all of them once the mark is over. A thread going to sleep
+// counts itself first and then looks at the pool again, so either it sees the change or this sees it.
+static void gc_mark_pool_wake( bool all ) {
+	gc_full_fence();
+	if( !gc_mark_load(&gc_mark_pool.asleep) ) return;
+	hl_condition_acquire(mark_work);
+	if( all )
+		hl_condition_broadcast(mark_work);
+	else
+		hl_condition_signal(mark_work);
+	hl_condition_release(mark_work);
+}
+
+static HL_INLINE bool gc_mark_pool_idle( void ) {
+	return !gc_mark_load(&gc_mark_pool.chunks) && gc_mark_load(&gc_mark_pool.waiting) != gc_mark_pool.threads;
+}
+
+// Whether a waiting thread has no chunk to take yet.
+static HL_INLINE bool gc_mark_pool_wanted( void ) {
+	return gc_mark_load(&gc_mark_pool.waiting) > gc_mark_load(&gc_mark_pool.chunks);
+}
+
+static GC_ALLOC_NOINLINE void gc_mark_pool_give( gc_mstack *st ) {
+	int count = GC_STACK_COUNT(st), give = count >> 1;
+	if( give < 2 ) return;
+	if( give > GC_MARK_CHUNK ) give = GC_MARK_CHUNK;
+	gc_mark_pool_lock();
+	gc_mark_chunk *c = gc_mark_pool.spare;
+	if( c ) gc_mark_pool.spare = c->next;
+	gc_mark_pool_unlock();
+	if( !c ) {
+		c = (gc_mark_chunk*)malloc(sizeof(gc_mark_chunk));
+		if( !c ) out_of_memory("mark work");
+	}
+	// The entry at the bottom is the NULL that ends the stack. The newest entries fill the oldest's places.
+	void **oldest = st->cur - count;
+	memcpy(c->items,oldest,give * sizeof(void*));
+	st->cur -= give;
+	for(int i=0;i<give;i++) oldest[i] = st->cur[i];
+	c->count = give;
+	gc_mark_pool_lock();
+	c->next = gc_mark_pool.work;
+	gc_mark_pool.work = c;
+	gc_mark_store(&gc_mark_pool.chunks,gc_mark_pool.chunks + 1);
+	gc_mark_pool_unlock();
+	gc_mark_pool_wake(false);
+}
+
+// Waits for work and pushes it on the empty stack of the calling mark thread. False once the mark is over.
+static bool gc_mark_pool_take( gc_mstack *st ) {
+	gc_mark_pool_lock();
+	gc_mark_store(&gc_mark_pool.waiting,gc_mark_pool.waiting + 1);
+	while( true ) {
+		gc_mark_chunk *c = gc_mark_pool.work;
+		if( c ) {
+			gc_mark_pool.work = c->next;
+			gc_mark_store(&gc_mark_pool.chunks,gc_mark_pool.chunks - 1);
+			gc_mark_store(&gc_mark_pool.waiting,gc_mark_pool.waiting - 1);
+			gc_mark_pool_unlock();
+			while( st->size <= c->count )
+				hl_gc_mark_grow(st);
+			memcpy(st->cur,c->items,c->count * sizeof(void*));
+			st->cur += c->count;
+			gc_mark_pool_lock();
+			c->next = gc_mark_pool.spare;
+			gc_mark_pool.spare = c;
+			gc_mark_pool_unlock();
+			return true;
+		}
+		bool over = gc_mark_pool.waiting == gc_mark_pool.threads;
+		gc_mark_pool_unlock();
+		if( over ) {
+			gc_mark_pool_wake(true);
+			return false;
+		}
+		for(int i=0;i<GC_MARK_IDLE_SPINS && gc_mark_pool_idle();i++) gc_cpu_pause();
+		if( gc_mark_pool_idle() ) {
+			hl_condition_acquire(mark_work);
+			gc_mark_store(&gc_mark_pool.asleep,gc_mark_pool.asleep + 1);
+			gc_full_fence();
+			while( gc_mark_pool_idle() ) hl_condition_wait(mark_work);
+			gc_mark_store(&gc_mark_pool.asleep,gc_mark_pool.asleep - 1);
+			hl_condition_release(mark_work);
+		}
+		gc_mark_pool_lock();
+	}
+}
+#else
+#	define gc_mark_pool_wanted() false
+#	define gc_mark_pool_give(st)
+#	define gc_mark_pool_take(st) false
+#endif
+
+// Deals the blocks pushed so far out to the mark threads this heap is worth, which are all idle, and starts them.
+static void gc_dispatch_mark( gc_mstack *st ) {
+	if( GC_STACK_COUNT(st) <= 0 ) return; // -1 before the first block was ever pushed
 	hl_condition_acquire(mark_completion);
-	if( mark_threads_active == (1<<gc_mark_threads) - 1 ) {
-		hl_condition_release(mark_completion);
-		return;
-	}
-	for(i=0;i<gc_mark_threads;i++)
-		if( (mark_threads_active&(1<<i)) == 0 )
-			nthreads++;
-	if( nthreads == 0 ) {
-		hl_condition_release(mark_completion);
-		return;
-	}
-	int count = all ? (GC_STACK_COUNT(st) + nthreads - 1) / nthreads : GC_STACK_COUNT(st) / (nthreads + 1);
-	if( count == 0 ) {
-		hl_condition_release(mark_completion);
-		return;
-	}
-	for(i=0;i<gc_mark_threads;i++) {
+	if( mark_threads_active != 0 ) hl_fatal("assert");
+	int threads = gc_mark_threads;
+	if( threads > gc_small_mark_threads && gc_stats.pages_total_memory < GC_SMALL_MARK_HEAP ) threads = gc_small_mark_threads;
+	gc_mark_pool.threads = threads;
+	gc_mark_pool.waiting = 0;
+	int count = (GC_STACK_COUNT(st) + threads - 1) / threads;
+	for(int i=0;i<threads;i++) {
 		gc_mthread *t = &mark_threads[i];
-		unsigned char bit = 1 << i;
-		if( mark_threads_active & bit )
-			continue;
-		mark_threads_active |= bit;
+		mark_threads_active |= 1 << i;
 		mark_threads_pending++;
 		int push = GC_STACK_COUNT(st);
 		if( push > count ) push = count;
@@ -2140,16 +2350,9 @@ static void gc_dispatch_mark( gc_mstack *st, bool all ) {
 		st->cur -= push;
 		memcpy(t->stack.cur, st->cur, push * sizeof(void*));
 		t->stack.cur += push;
-		if( !all )
-			hl_semaphore_release(t->ready);
 	}
-	if( all ) {
-		if( nthreads != gc_mark_threads ) hl_fatal("assert");
-		for(i=0;i<gc_mark_threads;i++) {
-			gc_mthread *t = &mark_threads[i];
-			hl_semaphore_release(t->ready);
-		}
-	}
+	for(int i=0;i<threads;i++)
+		hl_semaphore_release(mark_threads[i].ready);
 	hl_condition_release(mark_completion);
 }
 
@@ -2161,7 +2364,6 @@ static void gc_wait_mark_threads( void ) {
 	hl_condition_release(mark_completion);
 }
 
-#define REGULAR_BITS 16
 #define GC_MARK_AHEAD 8
 
 // Precise layouts for closures (vclosure / vclosure_wrapper) and pointer-holding vdynamic boxes.
@@ -2180,7 +2382,6 @@ static int gc_flush_mark( gc_mstack *stack ) {
 	GC_STACK_BEGIN(stack);
 	if( !__current_stack ) return 0;
 	int count = 0;
-	int regular_mask = 1 << REGULAR_BITS;
 	/* Scan prefetched blocks oldest first. Newly discovered children fill open slots directly.
 	 * The mark stack supplies roots and overflow when the queue has room. */
 	struct { void *block; gc_pheader *page; } ahead[GC_MARK_AHEAD];
@@ -2214,10 +2415,9 @@ static int gc_flush_mark( gc_mstack *stack ) {
 		vdynamic *ptr = (vdynamic*)block;
 		ptr += 0; // prevent unreferenced warning
 #		endif
-		if( (count++ & (1 << REGULAR_BITS)) != regular_mask && GC_MAX_MARK_THREADS > 1 && gc_mark_threads > 1 ) {
-			regular_mask = regular_mask ? 0 : 1 << REGULAR_BITS;
+		if( (++count & (GC_MARK_SHARE_EVERY - 1)) == 0 && gc_mark_pool_wanted() ) {
 			GC_STACK_END();
-			gc_dispatch_mark(stack,false);
+			gc_mark_pool_give(stack);
 			GC_STACK_RESUME();
 		}
 		int size;
@@ -2473,7 +2673,7 @@ static void gc_mark_drain() {
 		else
 			gc_flush_mark(st);
 	} else {
-		gc_dispatch_mark(st, true);
+		gc_dispatch_mark(st);
 		if( GC_STACK_COUNT(st) > 0 )
 			hl_fatal("assert");
 		gc_wait_mark_threads();
@@ -2594,6 +2794,50 @@ static void count_free_memory( gc_pheader *page, int size ) {
 	gc_stats.free_memory += gc_allocator_free_bytes(page);
 }
 
+typedef struct {
+	gc_pheader **pages;
+	int count;
+	volatile int next;
+	int64 free_bytes[GC_MAX_MARK_THREADS];
+} gc_free_count;
+
+static void gc_free_count_worker( int tid, void *param ) {
+	gc_free_count *all = (gc_free_count*)param;
+	int64 bytes = 0;
+	while( true ) {
+		int from = gc_evac_claim_batch(&all->next,16);
+		if( from >= all->count ) break;
+		int to = from + 16 < all->count ? from + 16 : all->count;
+		for(int i=from;i<to;i++) bytes += gc_allocator_free_bytes(all->pages[i]);
+	}
+	all->free_bytes[tid] = bytes;
+}
+
+/*
+	Sums the pages' free bytes into gc_stats.free_memory, which rebuilds the free list of every page that holds live blocks.
+	The threads the pause stopped wait for the lock meanwhile, so the mark threads share the pages. A page's free list, marks
+	and block sizes are the page's own, and the arrays of its list come from the thread's cache (gc_freelist_cache). The
+	caller holds the global lock.
+*/
+static void gc_count_free_memory( void ) {
+	gc_stats.free_memory = 0;
+	gc_free_count all = {0};
+	if( gc_mark_threads > 1 && gc_stats.pages_count >= 64 && !gc_measure_level )
+		all.pages = (gc_pheader**)malloc(sizeof(gc_pheader*) * gc_stats.pages_count);
+	if( !all.pages ) {
+		gc_iter_pages(count_free_memory);
+		return;
+	}
+	GC_EACH_PAGE(ph) {
+		if( all.count == gc_stats.pages_count ) hl_fatal("assert");
+		all.pages[all.count++] = ph;
+	}
+	gc_lines_read_options();
+	gc_run_parallel(gc_free_count_worker,&all);
+	for(int i=0;i<GC_MAX_MARK_THREADS;i++) gc_stats.free_memory += all.free_bytes[i];
+	free(all.pages);
+}
+
 #include "gc_young.c"
 #include "gc_concurrent.c"
 
@@ -2652,8 +2896,7 @@ static void gc_major() {
 	gc_stats.mark_time += dt;
 	if( gc_sized_by_live() ) {
 		// Sweeping is lazy, so the pages' free space already reflects this mark.
-		gc_stats.free_memory = 0;
-		gc_iter_pages(count_free_memory);
+		gc_count_free_memory();
 		gc_live_bytes = gc_stats.pages_total_memory - gc_stats.free_memory;
 	}
 	double mark_ended = hl_sys_time();
@@ -2763,6 +3006,40 @@ static void gc_free_batch_flush( hl_thread_info *t ) {
 	for(int i=0;i<count;i++) gc_free_now(batch->blocks[i]);
 }
 
+#ifndef HL_GC_LINES
+static void gc_tlab_return_run( gc_pheader *ph, int bid, int count ) {
+	gc_allocator_return_run(ph,bid,count);
+}
+#endif
+
+/*
+	A thread that ends gives back the blocks its buffers hold, for the others to allocate before the next collection finds
+	them. They were counted as allocated when the thread took them, and no longer bring that collection closer. With
+	concurrent marking they stay taken until then, as the run's mark says they are. The caller holds the global lock.
+*/
+static void gc_tlab_return_unused( hl_thread_info *t ) {
+#ifndef HL_GC_LINES
+	if( gc_cm_enabled ) return;
+	int64 bytes, count;
+	gc_tlab_unused(t,&bytes,&count);
+	gc_tlab_each_unused(t,gc_tlab_return_run);
+	gc_tlab_used *used = GC_TLAB_USED(t);
+	for(int k=0;k<used->count;k++) {
+		gc_tlab_stash *stash = GC_TLAB_STASHES(t)[used->index[k]];
+		if( stash ) stash->next = stash->count = 0;
+	}
+	gc_tlab_reset(t);
+	gc_stats.discarded_bytes += bytes;
+	gc_stats.discarded_count += count;
+	int64 since = gc_stats.total_allocated - gc_stats.last_mark;
+	gc_stats.last_mark += bytes < since ? bytes : (since > 0 ? since : 0);
+	since = gc_stats.allocation_count - gc_stats.last_mark_allocs;
+	gc_stats.last_mark_allocs += count < since ? count : (since > 0 ? since : 0);
+#else
+	(void)t;
+#endif
+}
+
 /*
 	A small block a thread frees goes back to that thread's own allocation buffer for its size class: onto the front of the
 	buffer's run when it lies just before it, as a just-grown array's old storage often does, else as a run of its own in the
@@ -2802,7 +3079,7 @@ static bool gc_tlab_take_back( hl_thread_info *t, unsigned char *block ) {
 		stash->epoch = gc_tlab_epoch;
 		stash->next = stash->count = 0;
 	}
-	if( stash->count == GC_TLAB_STASH ) return false;
+	if( stash->count >= (GC_TLAB_USED(t)->grown[index] ? GC_TLAB_STASH_GROWN : GC_TLAB_STASH) ) return false;
 	for(int i=stash->next;i<stash->count;i++)
 		if( block >= stash->start[i] && block < stash->end[i] ) hl_fatal("hl_gc_free_block: the block is free already");
 	gc_tlab_note_used(t,index);
@@ -3268,8 +3545,11 @@ static void gc_sweeper_main( void *param ) {
 		bool done = false;
 		while( !done ) {
 			hl_mutex_acquire(gc_threads.global_lock);
+			gc_unmap_deferring = true;
 			done = gc_allocator_sweep_slice(hl_sys_time() + 0.0002,true);
+			gc_unmap_deferring = false;
 			hl_mutex_release(gc_threads.global_lock);
+			gc_unmap_deferred();
 			// The mutex does not hand itself over: retaken at once, a sweep that flushes every page (gc_empty_sweep_flushes)
 			// could keep a thread waiting for it through many slices.
 			while( !done && gc_lock_waiters ) gc_stop_yield();
@@ -3284,16 +3564,16 @@ static void mark_thread_main( void *param ) {
 	char name[32];
 	snprintf(name,sizeof(name),"hl.gc.mark.%d",index);
 	hl_thread_set_name(hl_thread_current(),name);
+	gc_worker_freelists_own(index);
 	// Marking runs while a collection holds the GC lock, which the profiler's consumer can be waiting for.
 	hl_prof_no_wait(true);
 	while( true ) {
 		hl_semaphore_acquire(inf->ready);
 		if( gc_parallel_fn )
 			gc_parallel_fn(index, gc_parallel_ctx);
-		else if( gc_evac_active )
-			inf->mark_count += gc_flush_mark_evac(&inf->stack, index);
-		else
-			inf->mark_count += gc_flush_mark(&inf->stack);
+		else do {
+			inf->mark_count += gc_evac_active ? gc_flush_mark_evac(&inf->stack,index) : gc_flush_mark(&inf->stack);
+		} while( gc_mark_pool_take(&inf->stack) );
 		hl_condition_acquire(mark_completion);
 		unsigned char bit = 1 << index;
 		if( !(mark_threads_active & bit) || mark_threads_pending <= 0 ) hl_fatal("assert");
@@ -3313,6 +3593,26 @@ HL_API int hl_gc_get_mark_threads( hl_thread **tids ) {
 	}
 	return gc_mark_threads;
 }
+
+#ifdef HL_THREADS
+// The processors the process may use, or 0 when the system does not say.
+static int gc_processors( void ) {
+#	if defined(HL_CONSOLE) || defined(HL_EMSCRIPTEN)
+	return 0;
+#	elif defined(HL_WIN)
+	SYSTEM_INFO info;
+	GetSystemInfo(&info);
+	return (int)info.dwNumberOfProcessors;
+#	else
+#		if defined(__linux__) && defined(CPU_COUNT) && !defined(HL_ANDROID)
+	cpu_set_t cpus;
+	if( sched_getaffinity(0,sizeof(cpus),&cpus) == 0 ) return CPU_COUNT(&cpus);
+#		endif
+	long count = sysconf(_SC_NPROCESSORS_ONLN);
+	return count > 0 ? (int)count : 0;
+#	endif
+}
+#endif
 
 static void hl_gc_init() {
 	gc_timeline_open();
@@ -3371,17 +3671,23 @@ static void hl_gc_init() {
 	hl_add_root(&gc_threads.global_lock);
 	hl_add_root(&gc_threads.exclusive_lock);
 	hl_add_root(&mark_completion);
+	hl_add_root(&mark_work);
 #	endif
 	gc_threads.global_lock = hl_mutex_alloc(false);
 	gc_threads.exclusive_lock = hl_mutex_alloc(false);
 #	ifdef HL_THREADS
 	char *nthreads = getenv("HL_GC_THREADS");
+	// Half the processors, from four mark threads to GC_MAX_MARK_THREADS: a mark runs while the program's threads are stopped.
+	if( !nthreads ) {
+		int half = gc_processors() / 2;
+		if( half > GC_MAX_MARK_THREADS ) half = GC_MAX_MARK_THREADS;
+		if( half > gc_mark_threads ) gc_mark_threads = half;
+	}
 #if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && defined(CPU_COUNT) && !defined(HL_ANDROID)
 	// Mark workers inherit this thread's affinity. On one CPU they can only time-slice the same work.
 	// Keep explicit worker and bitmap settings independent, and retain the defaults if affinity is unknown.
 	if( !nthreads ) {
-		cpu_set_t cpus;
-		if( sched_getaffinity(0,sizeof(cpus),&cpus) == 0 && CPU_COUNT(&cpus) == 1 ) {
+		if( gc_processors() == 1 ) {
 			gc_mark_threads = 1;
 			if( !mark_serial ) gc_mark_serial = true;
 		}
@@ -3391,9 +3697,11 @@ static void hl_gc_init() {
 		gc_mark_threads = atoi(nthreads);
 		if( gc_mark_threads < 1 ) gc_mark_threads = 1;
 		if( gc_mark_threads > GC_MAX_MARK_THREADS ) gc_mark_threads = GC_MAX_MARK_THREADS;
+		gc_small_mark_threads = gc_mark_threads;
 	}
 	if( gc_mark_threads > 1 ) {
 		mark_completion = hl_condition_alloc();
+		mark_work = hl_condition_alloc();
 		mark_threads_active = 0;
 		mark_threads_pending = 0;
 		for(int i=0;i<gc_mark_threads;i++) {
@@ -4003,6 +4311,51 @@ static void *gc_alloc_page_memory( int size ) {
 #endif
 }
 
+/*
+	Unmapping a page takes the system time in proportion to its memory: the sweeper does it once it has let go of the global
+	lock (gc_sweeper_main). The pages have left the heap and the page map by then, and stay mapped until they are unmapped, so
+	no new page can lie there. The list is the sweeper's; `gc_unmap_deferring` is set and read under the lock.
+*/
+typedef struct {
+	char *base;
+	size_t size;
+} gc_unmap_range;
+static bool gc_unmap_deferring = false;
+static gc_unmap_range *gc_unmaps = NULL;
+static int gc_unmap_count = 0, gc_unmap_max = 0;
+
+#if !defined(HL_WIN) && !defined(HL_CONSOLE) && !defined(HL_EMSCRIPTEN)
+static bool gc_unmap_defer( void *ptr, int size ) {
+	gc_unmap_range *last = gc_unmap_count ? &gc_unmaps[gc_unmap_count - 1] : NULL;
+	if( last && last->base + last->size == (char*)ptr ) {
+		last->size += size;
+		return true;
+	}
+	if( last && (char*)ptr + size == last->base ) {
+		last->base = (char*)ptr;
+		last->size += size;
+		return true;
+	}
+	if( gc_unmap_count == gc_unmap_max ) {
+		int max = gc_unmap_max ? gc_unmap_max * 2 : 256;
+		gc_unmap_range *grown = (gc_unmap_range*)realloc(gc_unmaps,sizeof(gc_unmap_range) * max);
+		if( !grown ) return false;
+		gc_unmaps = grown;
+		gc_unmap_max = max;
+	}
+	gc_unmaps[gc_unmap_count].base = (char*)ptr;
+	gc_unmaps[gc_unmap_count++].size = size;
+	return true;
+}
+#endif
+
+static void gc_unmap_deferred( void ) {
+#if !defined(HL_WIN) && !defined(HL_CONSOLE) && !defined(HL_EMSCRIPTEN)
+	for(int i=0;i<gc_unmap_count;i++) munmap(gc_unmaps[i].base,gc_unmaps[i].size);
+#endif
+	gc_unmap_count = 0;
+}
+
 static void gc_free_page_memory( void *ptr, int size ) {
 #ifdef HL_WIN
 	VirtualFree(ptr, 0, MEM_RELEASE);
@@ -4012,6 +4365,7 @@ static void gc_free_page_memory( void *ptr, int size ) {
 	emscripten_builtin_free(ptr);
 #else
 	pextra *e = extra_pages, *prev = NULL;
+	if( !e && gc_unmap_deferring && gc_unmap_defer(ptr,size) ) return;
 	while( e ) {
 		if( e->page_ptr == ptr ) {
 			if( prev )

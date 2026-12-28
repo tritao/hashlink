@@ -683,6 +683,17 @@ static HL_INLINE void gc_evac_cleanup_push( gc_evac_cleanup_buf *b, void *old_pt
 	b->count++;
 }
 
+// What one mark thread counts and keeps for the cleanup, on cache lines of its own: it writes here for every reference it
+// rewrites, and threads that shared a line would wait for each other each time.
+typedef struct {
+	gc_evac_cleanup_buf cleanup;
+	int64 moved;
+	int64 moved_bytes;
+	int64 pinned;
+	int64 rewritten;
+	char padding[128];
+} gc_evac_local;
+
 static struct {
 	gc_pheader **cand_pages;
 	int cand_count;
@@ -695,11 +706,8 @@ static struct {
 	double t_start;
 	double t_select;
 	double t_pin;
-	gc_evac_cleanup_buf local_cleanup[GC_MAX_MARK_THREADS];
-	int64 local_moved[GC_MAX_MARK_THREADS];
-	int64 local_moved_bytes[GC_MAX_MARK_THREADS];
-	int64 local_pinned[GC_MAX_MARK_THREADS];
-	int64 local_rewritten[GC_MAX_MARK_THREADS];
+	char padding[128];
+	gc_evac_local local[GC_MAX_MARK_THREADS];
 } gc_evac_ctx;
 
 static HL_INLINE int gc_evac_claim_batch( volatile int *next_idx, int batch ) {
@@ -1168,7 +1176,7 @@ static HL_INLINE void *gc_evac_handle_cand_ptr( gc_pheader *page, void **slot, v
 			if( !can_move ) {
 				atomic_bit_set(&page->bmp[bid >> 3], 1 << (bid & 7));
 				gc_evac_state_publish(page, bid, EVAC_PINNED);
-				gc_evac_ctx.local_pinned[tid]++;
+				gc_evac_ctx.local[tid].pinned++;
 				if( MEM_HAS_PTR(page->page_kind) ) {
 					*out_push_page = page;
 					return old_ptr;
@@ -1190,11 +1198,11 @@ static HL_INLINE void *gc_evac_handle_cand_ptr( gc_pheader *page, void **slot, v
 			*(void**)old_ptr = new_ptr;
 			gc_evac_state_publish(page, bid, EVAC_MOVED);
 			if( gc_evac_ctx.stress_all || is_dyn )
-				gc_evac_cleanup_push(&gc_evac_ctx.local_cleanup[tid], old_ptr, size, is_dyn);
-			gc_evac_ctx.local_moved[tid]++;
-			gc_evac_ctx.local_moved_bytes[tid] += size;
+				gc_evac_cleanup_push(&gc_evac_ctx.local[tid].cleanup, old_ptr, size, is_dyn);
+			gc_evac_ctx.local[tid].moved++;
+			gc_evac_ctx.local[tid].moved_bytes += size;
 			*slot = (char*)new_ptr + interior_off;
-			gc_evac_ctx.local_rewritten[tid]++;
+			gc_evac_ctx.local[tid].rewritten++;
 			if( MEM_HAS_PTR(dest_p->page_kind) ) {
 				*out_push_page = dest_p;
 				return new_ptr;
@@ -1207,12 +1215,12 @@ static HL_INLINE void *gc_evac_handle_cand_ptr( gc_pheader *page, void **slot, v
 	if( st == EVAC_MOVED ) {
 		void *new_ptr = *(void**)old_ptr;
 		*slot = (char*)new_ptr + interior_off;
-		gc_evac_ctx.local_rewritten[tid]++;
+		gc_evac_ctx.local[tid].rewritten++;
 		return NULL;
 	}
 	// EVAC_PINNED: mark in place (pre-mark pin left bmp == 0 so dead pinned blocks are still reclaimed).
 	if( atomic_bit_set(&page->bmp[bid >> 3], 1 << (bid & 7)) ) {
-		gc_evac_ctx.local_pinned[tid]++;
+		gc_evac_ctx.local[tid].pinned++;
 		if( MEM_HAS_PTR(page->page_kind) ) {
 			*out_push_page = page;
 			return old_ptr;
@@ -1248,7 +1256,6 @@ static int gc_flush_mark_evac( gc_mstack *stack, int tid ) {
 	GC_STACK_BEGIN(stack);
 	if( !__current_stack ) return 0;
 	int count = 0;
-	int regular_mask = 1 << REGULAR_BITS;
 	void *ahead[GC_MARK_AHEAD];
 	int ahead_first = 0, ahead_count = 0;
 	while( true ) {
@@ -1264,10 +1271,9 @@ static int gc_flush_mark_evac( gc_mstack *stack, int tid ) {
 		gc_pheader *page = GC_GET_PAGE(block);
 		unsigned int *mark_bits = NULL;
 		int pos = 0, nwords;
-		if( (count++ & (1 << REGULAR_BITS)) != regular_mask && GC_MAX_MARK_THREADS > 1 && gc_mark_threads > 1 ) {
-			regular_mask = regular_mask ? 0 : 1 << REGULAR_BITS;
+		if( (++count & (GC_MARK_SHARE_EVERY - 1)) == 0 && gc_mark_pool_wanted() ) {
 			GC_STACK_END();
-			gc_dispatch_mark(stack, false);
+			gc_mark_pool_give(stack);
 			GC_STACK_RESUME();
 		}
 		int size;
@@ -1391,11 +1397,11 @@ static int gc_flush_mark_evac( gc_mstack *stack, int tid ) {
 			ptrdiff_t delta = (char*)map_words[1] - (char*)map_old_cells;
 			if( map_words[2] ) {
 				map_words[2] = (char*)map_words[2] + delta;
-				gc_evac_ctx.local_rewritten[tid]++;
+				gc_evac_ctx.local[tid].rewritten++;
 			}
 			if( map_words[3] ) {
 				map_words[3] = (char*)map_words[3] + delta;
-				gc_evac_ctx.local_rewritten[tid]++;
+				gc_evac_ctx.local[tid].rewritten++;
 			}
 		}
 	}
@@ -1406,14 +1412,14 @@ static int gc_flush_mark_evac( gc_mstack *stack, int tid ) {
 // ------------------------- POST-MARK EVACUATION CLEANUP -------------------------------
 
 typedef struct {
-	gc_evac_cleanup_buf *bufs;
+	gc_evac_local *locals;
 	bool stress_all;
 } gc_evac_cleanup_ctx;
 
 static void gc_evac_cleanup_worker( int tid, void *raw_ctx ) {
 	gc_evac_cleanup_ctx *ctx = (gc_evac_cleanup_ctx*)raw_ctx;
-	gc_evac_cleanup_item *items = ctx->bufs[tid].items;
-	size_t n = ctx->bufs[tid].count;
+	gc_evac_cleanup_item *items = ctx->locals[tid].cleanup.items;
+	size_t n = ctx->locals[tid].cleanup.count;
 	if( !items ) return;
 	if( ctx->stress_all ) {
 		for(size_t i = 0; i < n; i++) {
@@ -1432,9 +1438,9 @@ static void gc_evac_cleanup_worker( int tid, void *raw_ctx ) {
 			*(void**)items[i].old_ptr = NULL;
 	}
 	free(items);
-	ctx->bufs[tid].items = NULL;
-	ctx->bufs[tid].count = 0;
-	ctx->bufs[tid].cap = 0;
+	ctx->locals[tid].cleanup.items = NULL;
+	ctx->locals[tid].cleanup.count = 0;
+	ctx->locals[tid].cleanup.cap = 0;
 }
 
 static void gc_evac_finish( void ) {
@@ -1445,7 +1451,7 @@ static void gc_evac_finish( void ) {
 	gc_evac_active = false;
 	gc_allocator_evac_end();
 
-	gc_evac_cleanup_ctx cctx = { gc_evac_ctx.local_cleanup, stress_all };
+	gc_evac_cleanup_ctx cctx = { gc_evac_ctx.local, stress_all };
 	gc_run_parallel(gc_evac_cleanup_worker, &cctx);
 
 	for(int i = 0; i < gc_evac_ctx.cand_count; i++) {
@@ -1464,10 +1470,10 @@ static void gc_evac_finish( void ) {
 
 	int64 moved = 0, moved_bytes = 0, pinned = 0, rewritten = 0;
 	for(int t = 0; t < GC_MAX_MARK_THREADS; t++) {
-		moved += gc_evac_ctx.local_moved[t];
-		moved_bytes += gc_evac_ctx.local_moved_bytes[t];
-		pinned += gc_evac_ctx.local_pinned[t];
-		rewritten += gc_evac_ctx.local_rewritten[t];
+		moved += gc_evac_ctx.local[t].moved;
+		moved_bytes += gc_evac_ctx.local[t].moved_bytes;
+		pinned += gc_evac_ctx.local[t].pinned;
+		rewritten += gc_evac_ctx.local[t].rewritten;
 	}
 
 	double t_end = log_stats ? hl_sys_time() : 0.0;

@@ -104,12 +104,35 @@ typedef struct {
 	gc_fl *data[MAX_FL_CACHED];
 } cached_slot;
 
-static cached_slot cached_slots[32] = {0};
-static int free_lists_size = 0;
-static int free_lists_count = 0;
+/*
+	Free-list arrays kept for reuse, with the bytes of those allocated less those freed. The allocator's own cache is used
+	under the global lock; each mark thread has one for the pages it flushes beside the others (gc_flush_all_pages).
+*/
+typedef struct {
+	cached_slot slots[32];
+	int64 bytes;
+} gc_freelist_cache;
+static gc_freelist_cache gc_shared_freelists = {0};
+#ifdef HL_THREADS
+static gc_freelist_cache gc_worker_freelists[GC_MAX_MARK_THREADS] = {0};
+HL_THREAD_STATIC_VAR gc_freelist_cache *gc_thread_freelists = NULL; // a mark thread's own; NULL on every other thread
+#	define gc_freelists() (gc_thread_freelists ? gc_thread_freelists : &gc_shared_freelists)
+#else
+#	define gc_freelists() (&gc_shared_freelists)
+#endif
+
+// Gives mark thread `index`, the caller, the cache it uses from now on.
+static void gc_worker_freelists_own( int index ) {
+#ifdef HL_THREADS
+	gc_thread_freelists = &gc_worker_freelists[index];
+#else
+	(void)index;
+#endif
+}
 
 static void alloc_freelist( gc_freelist *fl, int size ) {
-	cached_slot *slot = &cached_slots[size];
+	gc_freelist_cache *cache = gc_freelists();
+	cached_slot *slot = &cache->slots[size];
 	if( slot->count ) {
 		fl->data = slot->data[--slot->count];
 		fl->size_bits = size;
@@ -119,8 +142,7 @@ static void alloc_freelist( gc_freelist *fl, int size ) {
 		return;
 	}
 	int bytes = (int)sizeof(gc_fl) * (1<<size);
-	free_lists_size += bytes;
-	free_lists_count++;
+	cache->bytes += bytes;
 	fl->data = (gc_fl*)malloc(bytes);
 	fl->count = 0;
 	fl->current = 0;
@@ -129,10 +151,11 @@ static void alloc_freelist( gc_freelist *fl, int size ) {
 }
 
 static void free_freelist( gc_freelist *fl ) {
-	cached_slot *slot = &cached_slots[fl->size_bits];
+	gc_freelist_cache *cache = gc_freelists();
+	cached_slot *slot = &cache->slots[fl->size_bits];
 	if( slot->count == MAX_FL_CACHED ) {
 		free(fl->data);
-		free_lists_size -= (int)sizeof(gc_fl) * (1 << fl->size_bits);
+		cache->bytes -= (int)sizeof(gc_fl) * (1 << fl->size_bits);
 		return;
 	}
 	slot->data[slot->count++] = fl->data;
@@ -1073,7 +1096,11 @@ static void gc_allocator_reset_page( gc_pheader *ph ) {
 }
 
 static int64 gc_allocator_private_memory() {
-	return free_lists_size;
+	int64 bytes = gc_shared_freelists.bytes;
+#ifdef HL_THREADS
+	for(int i=0;i<GC_MAX_MARK_THREADS;i++) bytes += gc_worker_freelists[i].bytes;
+#endif
+	return bytes;
 }
 
 static int gc_allocator_free_bytes( gc_pheader *ph ) {
@@ -1605,6 +1632,53 @@ static bool freelist_insert( gc_freelist *fl, int from, int pos, int count ) {
 		run->count = (fl_cursor)count;
 		fl->count++;
 	}
+	return true;
+}
+
+/*
+	Puts a run of fixed-size blocks that was reserved for a thread and never handed out back on its page's free list. False
+	when the page keeps no such list to put it on: the next collection finds the blocks unmarked instead. The caller holds
+	the global lock.
+*/
+static bool gc_allocator_return_run( gc_pheader *ph, int bid, int count ) {
+	gc_allocator_page_data *p = &ph->alloc;
+	if( p->need_flush || !gc_page_splits_runs(p) ) return false;
+	gc_freelist *fl = &p->free;
+	int long_end = fl->count - fl->shorts, pid = GC_PID(ph->owner_class,p->part,ph->page_kind);
+	if( freelist_overlaps(fl,fl->current,long_end,bid,count) || freelist_overlaps(fl,long_end,fl->count,bid,count) )
+		hl_fatal("GC allocation buffer held blocks that are free");
+	// a block freed into the buffer can still have its mark (gc_tlab_take_back)
+	if( ph->bmp ) gc_bits_clear(ph->bmp,bid,count);
+	gc_pheader **cursor = &gc_free_pages[pid];
+	if( count < GC_SHORT_RUN ) {
+		int before = fl->count;
+		if( !freelist_insert(fl,long_end,bid,count) ) return false;
+		fl->shorts += fl->count - before;
+		cursor = &gc_short_pages[pid];
+	} else {
+		int at = freelist_search(fl,fl->current,long_end,bid);
+		gc_fl *next = at < long_end ? GET_FL(fl,at) : NULL;
+		if( next && bid + count == (int)next->pos ) {
+			// a buffer's run is taken from the front of a longer one, which it most often goes back to
+			next->pos = (fl_cursor)bid;
+			next->count += (fl_cursor)count;
+		} else {
+			if( fl->count == 1<<fl->size_bits ) {
+				gc_freelist grown;
+				alloc_freelist(&grown,fl->size_bits + 1);
+				memcpy(GET_FL(&grown,0),GET_FL(fl,0),sizeof(gc_fl) * fl->count);
+				free_freelist(fl);
+				fl->size_bits++;
+				fl->data = grown.data;
+			}
+			memmove(GET_FL(fl,at + 1),GET_FL(fl,at),sizeof(gc_fl) * (fl->count - at));
+			GET_FL(fl,at)->pos = (fl_cursor)bid;
+			GET_FL(fl,at)->count = (fl_cursor)count;
+			fl->count++;
+		}
+	}
+	// allocation looks from its cursor on, and a newer page lies before it (gc_allocator_free_block)
+	if( !*cursor || p->serial > (*cursor)->alloc.serial ) *cursor = ph;
 	return true;
 }
 
