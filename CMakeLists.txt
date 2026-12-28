@@ -179,19 +179,38 @@ if (WITH_VM)
             )
         endif()
     endif()
-    add_executable(hl ${HL_VM_SOURCES} ${HL_JIT_SOURCES} src/main.c)
+    # The VM in parts, for hosts that link it into a program or library of their own: everything but main.c and the JIT
+    # (hl_vm_objects), and the JIT (hl_jit_objects), in whose place a VM that runs only code compiled ahead of time takes
+    # HL_NO_JIT_SOURCES. What a source of the host's own needs to compile as the VM's do (its headers, definitions and
+    # options, main.c included) is hl_vm_interface, which both parts pass on.
+    add_library(hl_vm_interface INTERFACE)
+    target_include_directories(hl_vm_interface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(hl_vm_interface INTERFACE c_std_11)
+    if(HL_LIBHL_IN_VM)
+        target_compile_definitions(hl_vm_interface INTERFACE HL_LIBHL_IN_VM)
+    endif()
+    # This directory's own settings (above), which a target of another directory does not inherit.
+    if(MSVC)
+        target_compile_definitions(hl_vm_interface INTERFACE UNICODE _UNICODE)
+        target_compile_options(hl_vm_interface INTERFACE /permissive-)
+    else()
+        target_compile_options(hl_vm_interface INTERFACE -fno-omit-frame-pointer)
+    endif()
+    if(MINGW)
+        target_compile_options(hl_vm_interface INTERFACE -municode)
+    endif()
+    add_library(hl_vm_objects OBJECT ${HL_VM_SOURCES})
+    target_link_libraries(hl_vm_objects PUBLIC hl_vm_interface)
+    add_library(hl_jit_objects OBJECT ${HL_JIT_SOURCES})
+    target_link_libraries(hl_jit_objects PUBLIC hl_vm_interface)
+
+    add_executable(hl src/main.c)
+    # Private: a library that links hl to import its API is not compiled as a part of the VM.
+    target_link_libraries(hl PRIVATE hl_vm_objects hl_jit_objects)
     if(APPLE)
         set_target_properties(hl PROPERTIES
             INSTALL_RPATH "@executable_path;@executable_path/../${CMAKE_INSTALL_LIBDIR}"
         )
-        if(HL_JIT_AARCH64)
-            add_custom_command(TARGET hl POST_BUILD
-                COMMAND codesign --force --sign - --entitlements
-                    "${CMAKE_CURRENT_SOURCE_DIR}/other/osx/hl_jit.entitlements"
-                    "$<TARGET_FILE:hl>"
-                COMMENT "Signing hl with allow-jit entitlement"
-            )
-        endif()
         # On Apple Silicon, MAP_JIT pages require the binary to carry the
         # com.apple.security.cs.allow-jit entitlement. ad-hoc-sign with the
         # entitlement file shipped in other/osx/hl_jit.entitlements so a
@@ -212,19 +231,18 @@ if (WITH_VM)
 
     # The boundary hooks on Linux x86-64: their patcher, and the stubs and thunk (see src/prof_boundary_linux.c).
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-        target_sources(hl PRIVATE src/prof_boundary_linux.c src/prof_boundary_x64_sysv.c)
+        target_sources(hl_vm_objects PRIVATE src/prof_boundary_linux.c src/prof_boundary_x64_sysv.c)
     endif()
 
     # With HL_LIBHL_IN_VM, libhl is an object library: linking it puts all of its objects, compiled with LIBHL_EXPORTS,
     # into hl, which exports them.
-    target_link_libraries(hl libhl)
+    target_link_libraries(hl PUBLIC libhl)
     if(HL_LIBHL_IN_VM)
-        target_compile_definitions(hl PRIVATE HL_LIBHL_IN_VM)
         set_target_properties(hl PROPERTIES ENABLE_EXPORTS ON)
     endif()
 
     if (WIN32)
-        target_link_libraries(hl user32 dbghelp)
+        target_link_libraries(hl PUBLIC user32 dbghelp)
     endif()
     # MinGW gives an executable an import library too, named libhl.dll.a like libhl's: relinking hl would overwrite the
     # one it links against.
@@ -249,8 +267,8 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD6
     target_compile_options(hlprof_penter PRIVATE $<$<COMPILE_LANGUAGE:C>:/Zl /GS->)
     # The boundary hooks' common thunk (see src/prof_boundary.c).
     if(TARGET hl)
-        target_sources(hl PRIVATE src/prof_boundary_x64.asm)
-        target_link_libraries(hl dxguid)
+        target_sources(hl_vm_objects PRIVATE src/prof_boundary_x64.asm)
+        target_link_libraries(hl PUBLIC dxguid)
     endif()
 endif()
 
