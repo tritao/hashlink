@@ -648,9 +648,6 @@ static hl_code *code_read( const unsigned char *data, int size, bool patchable, 
 	int i;
 	int flags;
 	int max_version = 11;
-	// HLB 9 holds per-module sections, which the linker joins into the same tables.
-	if( size >= 4 && data[0] == 'H' && data[1] == 'L' && data[2] == 'B' && data[3] == 9 )
-		return patchable ? hl_code_link_patchable(data, size, error_msg) : hl_code_link(data, size, error_msg);
 	hl_alloc_init(&alloc);
 	c = hl_zalloc(&alloc,sizeof(hl_code));
 	c->alloc = alloc;
@@ -659,7 +656,8 @@ static hl_code *code_read( const unsigned char *data, int size, bool patchable, 
 		EXIT("Invalid HL bytecode header");
 	r->code = c;
 	c->version = READ();
-	// 9 is the module of sections, linked above; 10 adds each object type's class id, 11 the interfaces it implements.
+	// 9 is the module of sections, which is linked instead (is_sectioned); 10 adds each object type's class id, 11 the interfaces
+	// it implements.
 	if( c->version <= 1 || c->version == 9 || c->version > max_version ) {
 		printf("Found version %d while HL %d.%d supports up to %d\n",c->version,HL_VERSION>>16,(HL_VERSION>>8)&0xFF,max_version);
 		EXIT("Unsupported bytecode version");
@@ -809,14 +807,22 @@ static hl_code *code_read( const unsigned char *data, int size, bool patchable, 
 	return c;
 }
 
+// Whether the module is an HLB 9 file: per-module sections, which the linker (link.c) joins into the tables of the others.
+static bool is_sectioned( const unsigned char *data, int size ) {
+	return size >= 4 && data[0] == 'H' && data[1] == 'L' && data[2] == 'B' && data[3] == 9;
+}
+
 hl_code *hl_code_read_patchable( const unsigned char *data, int size, char **error_msg ) {
+	if( is_sectioned(data,size) ) return hl_code_link_patchable(data,size,error_msg);
 	return code_read(data,size,true,false,error_msg);
 }
 
 hl_code *hl_code_read( const unsigned char *data, int size, char **error_msg ) {
+	if( is_sectioned(data,size) ) return hl_code_link(data,size,error_msg);
 	return code_read(data,size,false,false,error_msg);
 }
 
+// An image is never sectioned, so a program compiled ahead of time, which reads nothing else, links without link.c.
 hl_code *hl_code_read_image( const unsigned char *data, int size, char **error_msg ) {
 	return code_read(data,size,false,true,error_msg);
 }

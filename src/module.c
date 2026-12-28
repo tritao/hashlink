@@ -1284,19 +1284,47 @@ static void modules_init_vtune() {
 }
 #endif
 
-static void hl_module_init_natives( hl_module *m ) {
+// Points native `i` at the C function its registration gives, whose signature must be the module's.
+static void register_native( hl_module *m, int i, hl_native_registration registration ) {
+	char tmp[256];
+	const char *sign;
+	char *p = tmp;
+	hl_native *n = m->code->natives + i;
+	m->functions_ptrs[n->findex] = registration(&sign);
+	append_type(&p,n->t);
+	*p++ = 0;
+	if( sign ) {
+		int slen = (int)strlen(sign);
+		if( slen && sign[slen-1] == *HL_CALLB ) {
+			hl_jit_tag_callback(m->functions_ptrs[n->findex]);
+			slen--;
+		}
+		if( slen != (int)strlen(tmp) || memcmp(sign,tmp,slen) != 0 )
+			hl_fatal4("Invalid signature for function %s@%s : %s required but %s found in hdll",n->lib,n->name,tmp,sign);
+	}
+}
+
+/*
+	Points each native of the module at its C function. `linked`, unless NULL, has for each native, by position, the
+	registration function (`hlp_NAME`) the program links, or NULL for one to find by name in its library.
+*/
+static void hl_module_init_natives( hl_module *m, const hl_native_registration *linked ) {
 	char tmp[256];
 	int i;
 	void *libHandler = NULL;
-	const char *curlib = NULL, *sign;
+	const char *curlib = NULL;
 	for(i=0;i<m->code->nnatives;i++) {
 		hl_native *n = m->code->natives + i;
 		const char *lib = n->lib;
 		bool is_opt = *lib == '?';
 		// A plain C function (HL_PLAIN_C_LIBRARY): its own symbol, typed by the bytecode's signature, with no hlp_ registration.
 		bool is_c = *lib == HL_PLAIN_C_LIBRARY;
-		char *p = tmp;
 		void *f;
+		if( linked != NULL && linked[i] != NULL ) {
+			// `native_noreturn` stays unset: only the JIT reads it, and it has no code to compile here.
+			register_native(m,i,linked[i]);
+			continue;
+		}
 		if( is_opt || is_c ) lib++;
 		if( curlib != lib ) {
 			curlib = lib;
@@ -1315,11 +1343,8 @@ static void hl_module_init_natives( hl_module *m ) {
 			m->functions_ptrs[n->findex] = disabled_primitive;
 			continue;
 		}
-		strcpy(p,"hlp_");
-		p += 4;
-		strcpy(p,n->name);
-		p += strlen(n->name);
-		*p++ = 0;
+		strcpy(tmp,"hlp_");
+		strcpy(tmp + 4,n->name);
 		f = dlsym(libHandler,tmp);
 		if( f == NULL ) {
 			if( is_opt ) {
@@ -1328,22 +1353,10 @@ static void hl_module_init_natives( hl_module *m ) {
 			}
 			hl_fatal2("Failed to load function %s@%s",n->lib,n->name);
 		}
-		m->functions_ptrs[n->findex] = ((void *(*)( const char **p ))f)(&sign);
 		strcpy(tmp,"hlnr_");
 		strcpy(tmp + 5,n->name);
 		m->native_noreturn[i] = dlsym(libHandler,tmp) != NULL;
-		p = tmp;
-		append_type(&p,n->t);
-		*p++ = 0;
-		if( sign ) {
-			int slen = (int)strlen(sign);
-			if( slen && sign[slen-1] == *HL_CALLB ) {
-				hl_jit_tag_callback(m->functions_ptrs[n->findex]);
-				slen--;
-			}
-			if( slen != (int)strlen(tmp) || memcmp(sign,tmp,slen) != 0 )
-				hl_fatal4("Invalid signature for function %s@%s : %s required but %s found in hdll",n->lib,n->name,tmp,sign);
-		}
+		register_native(m,i,(hl_native_registration)f);
 	}
 }
 
@@ -1461,7 +1474,7 @@ static void hl_module_add( hl_module *m ) {
 }
 
 /* What every module's initialization does before its functions have code: GC ownership, globals, natives and indexes. */
-static bool module_init_prepare( hl_module *m, int flags ) {
+static bool module_init_prepare( hl_module *m, int flags, const hl_native_registration *linked ) {
 	int i;
 	// Only runtime-owned (patchable) modules are ever retired against their allocations. Their objects live in
 	// pages of their own, so counting what a module still holds costs nothing until the module is retired.
@@ -1489,7 +1502,7 @@ static bool module_init_prepare( hl_module *m, int flags ) {
 		return false;
 	// inits
 	if( hot_reload ) m->hash = hl_code_hash_alloc(m->code);
-	hl_module_init_natives(m);
+	hl_module_init_natives(m,linked);
 	hl_module_init_indexes(m);
 	module_init_globals(m, 0);
 	return true;
@@ -1499,7 +1512,7 @@ int hl_module_init( hl_module *m, int flags ) {
 	int i;
 	jit_ctx *ctx;
 	bool hot_reload = (flags & HL_MODULE_HOT_RELOAD) != 0;
-	if( !module_init_prepare(m, flags) )
+	if( !module_init_prepare(m, flags, NULL) )
 		return 0;
 #	ifdef WIN64_UNWIND_TABLES
 	m->unwind_table_size = m->code->nfunctions + 10; // extra space for jit internals
@@ -1563,13 +1576,14 @@ void hl_jit_null_field_access( int fhash ) {
 /*
 	Initializes a module whose functions were compiled ahead of time: `functions[findex]` is the code of each function of the
 	module, as the JIT would have made it. Nothing is compiled; the module is otherwise initialized as `hl_module_init` does
-	without flags. The caller provides `hl_setup.static_call`, `get_wrapper`, `resolve_symbol` and `capture_stack`, which the
-	JIT would have set.
+	without flags. `natives`, unless NULL, gives the registration function of each native the program links, by position in the
+	native table, so none is found by name in the executable; a NULL one is looked for in its library. The caller provides
+	`hl_setup.static_call`, `get_wrapper`, `resolve_symbol` and `capture_stack`, which the JIT would have set.
 */
-int hl_module_init_aot( hl_module *m, void **functions ) {
+int hl_module_init_aot( hl_module *m, void **functions, const hl_native_registration *natives ) {
 	int i;
 	hl_gc_young_compiled_code();
-	if( !module_init_prepare(m, 0) )
+	if( !module_init_prepare(m, 0, natives) )
 		return 0;
 	m->debug = false;
 	m->patchable = false;
@@ -1767,7 +1781,7 @@ h_bool hl_module_patch( hl_module *m1, hl_code *c ) {
 	memset(m2->globals_data+m1->globals_size,0,gsize - m1->globals_size);
 	m2->globals_size = gsize;
 
-	hl_module_init_natives(m2);
+	hl_module_init_natives(m2,NULL);
 	hl_module_init_indexes(m2);
 	hl_jit_reset(ctx, m2);
 	hl_code_hash_finalize(m2->hash);
