@@ -2807,7 +2807,16 @@ static void gc_free_verify_after_full_mark( void ) {
 	if( reached && gc_free_verify >= 2 ) hl_fatal("A freed block was still reached (GC-FREE-REACHED)");
 }
 
+static void gc_cm_abort( void );
+
+/*
+	A full mark from scratch, with the world stopped: a collection's, or that of a walk of the live heap (hl_gc_live_instances,
+	hl_gc_live_closures, hl_gc_find_referrer, a dump). It clears the marks and lets the allocator hand out what it does not
+	reach, so a concurrent mark under way is dropped first: that one's snapshot still counts on those blocks, and finishing
+	it would free live ones.
+*/
 static void gc_mark() {
+	gc_cm_abort();
 	gc_young_before_full_mark();
 	gc_allocator_before_mark();
 	if( (gc_move_stress || gc_evac_mode || gc_compact_count) && !gc_cards_verify )
@@ -2926,8 +2935,6 @@ static void gc_major() {
 	MZERO(gc_class_allocations,sizeof(gc_class_allocations));
 	gc_measure_stamps[0] = gc_measure_now();
 	gc_stop_world(true);
-	// a concurrent mark under way is dropped: this one marks from scratch
-	gc_cm_abort();
 	gc_young_auto_before_full();
 	gc_measure_stamps[1] = gc_measure_now();
 	gc_mark();
