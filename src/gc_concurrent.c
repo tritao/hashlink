@@ -1057,7 +1057,7 @@ static const char *gc_cm_incompatible( void ) {
 #	ifdef HL_GC_LINES
 	return "line pages";
 #	endif
-	if( gc_young_enabled ) return "HL_GC_YOUNG";
+	if( gc_young_enabled && !gc_young_auto_on ) return "HL_GC_YOUNG";
 	if( gc_cards_enabled ) return "HL_GC_CARDS";
 	if( gc_measure_level ) return "HL_GC_MEASURE";
 	if( gc_flags & GC_STRESS ) return "HL_GC_STRESS";
@@ -1135,6 +1135,7 @@ static bool gc_cm_set_enabled( bool on ) {
 	if( on && gc_cm_unavailable() ) return false;
 	gc_global_lock(true);
 	if( on ) {
+		gc_young_auto_want_off = true; // this collection turns them off, if they are on
 		gc_major();
 		gc_cm_turn_on();
 		gc_cm_start_workers();

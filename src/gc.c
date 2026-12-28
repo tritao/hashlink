@@ -237,6 +237,12 @@ static void gc_young_note_old( void *block, int size );
 static void gc_young_before_full_mark( void );
 static void gc_young_after_full_mark( void );
 static void gc_young_init( void );
+// gc_young.c: turning young collections on and off at run time, where they pay (gc_young_auto).
+static bool gc_young_auto, gc_young_auto_on, gc_young_auto_want_off;
+static void gc_young_auto_init( void );
+static void gc_young_auto_before_full( void );
+static void gc_young_auto_note_full( double started, double ended );
+static int64 gc_young_auto_limit( int64 limit );
 // gc_move.c: stable identity hash, native pin table, and movability classification.
 static void gc_move_free_page( gc_pheader *ph );
 // Concurrent marking (gc_concurrent.c): on for the process, and a mark under way.
@@ -2403,6 +2409,7 @@ HL_API double hl_gc_trigger_bytes( void ) {
 	if( gc_sized_by_live() )
 		trigger = gc_live_trigger();
 	if( trigger < gc_min_trigger_bytes ) trigger = (double)gc_min_trigger_bytes;
+	if( gc_young_auto_on ) return (double)gc_young_auto_limit((int64)trigger);
 	if( gc_young_budget && gc_young_budget < trigger ) return (double)gc_young_budget;
 	return trigger;
 }
@@ -2634,6 +2641,7 @@ static void gc_major() {
 	gc_stop_world(true);
 	// a concurrent mark under way is dropped: this one marks from scratch
 	gc_cm_abort();
+	gc_young_auto_before_full();
 	gc_measure_stamps[1] = gc_measure_now();
 	gc_mark();
 	gc_census_after_mark(gc_stats.mark_count + 1);
@@ -2648,7 +2656,9 @@ static void gc_major() {
 		gc_iter_pages(count_free_memory);
 		gc_live_bytes = gc_stats.pages_total_memory - gc_stats.free_memory;
 	}
-	double mark_ms = (hl_sys_time() - mark_started) * 1000.0;
+	double mark_ended = hl_sys_time();
+	gc_young_auto_note_full(mark_started,mark_ended);
+	double mark_ms = (mark_ended - mark_started) * 1000.0;
 	gc_stats.mark_duration_ms += mark_ms;
 	gc_stats.last_mark_ms = mark_ms;
 	if( mark_ms > gc_stats.max_mark_ms ) gc_stats.max_mark_ms = mark_ms;
@@ -3212,6 +3222,7 @@ static void gc_check_mark() {
 	}
 	if( gc_young_enabled ) {
 		// at the points the default collector would collect, each collection costing what is young
+		if( gc_young_auto_on ) bytes_limit = gc_young_auto_limit(bytes_limit);
 		if( gc_young_budget && gc_young_budget < bytes_limit ) bytes_limit = gc_young_budget;
 		bool due = gc_young_trigger ? m > gc_young_trigger : m > bytes_limit || b > blocks_limit;
 		if( gc_is_active && (due || gc_stress_due() || (gc_flags & GC_FORCE_MAJOR)) ) {
@@ -3348,6 +3359,7 @@ static void hl_gc_init() {
 #	endif
 	// before anything is allocated: with concurrent marking every run is marked as it is handed out
 	gc_cm_init();
+	gc_young_auto_init();
 #ifdef HL_GC_LIFETIME
 	if( gc_cm_enabled || gc_young_enabled || gc_move_stress || gc_evac_mode || gc_free_verify )
 		hl_fatal("Lifetime profiling requires the default nonmoving collector");

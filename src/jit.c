@@ -106,6 +106,8 @@ bool hl_codegen_same( jit_ctx *a, jit_ctx *b );
 void hl_jit_init_regs( regs_config *cfg );
 
 jit_ctx *hl_jit_alloc() {
+	// its code would store past a card table set later (gc_young.c)
+	if( !hl_gc_young_jit_code() ) hl_gc_undeclared_natives();
 	jit_ctx *ctx = (jit_ctx*)malloc(sizeof(jit_ctx));
 	memset(ctx,0,sizeof(jit_ctx));
 	hl_jit_init_regs(&ctx->cfg);

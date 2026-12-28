@@ -43,6 +43,9 @@ static int gc_young_count, gc_young_full_count;
 // the bytes of those over a card
 static int64 gc_young_dirty_cards, gc_young_card_blocks, gc_young_card_bytes, gc_young_card_large_bytes;
 static int64 gc_young_misses;
+// young collections since the last full one, and the seconds they paused the program
+static double gc_young_auto_paused;
+static int gc_young_auto_collections;
 // the bytes the last young collection marked
 static int64 gc_young_marked;
 // The finalizer blocks allocated since the last collection: the only ones a young collection can find dead.
@@ -110,6 +113,22 @@ static void gc_young_free_page( gc_pheader *ph ) {
 	ph->young_free = NULL;
 }
 
+static void gc_young_open_log( void ) {
+	gc_young_log = gc_cards_open(getenv("HL_GC_YOUNG_LOG"));
+	if( gc_young_log ) gc_cards_print_process(gc_young_log,"GC-YOUNG-PROCESS");
+}
+
+// Only the entries of the heap's addresses are ever written. NULL when the system has no room for it.
+static unsigned char *gc_young_map_cards( void ) {
+	size_t table = (size_t)HL_GC_CARD_MASK + 1;
+#	ifdef HL_WIN
+	return (unsigned char*)VirtualAlloc(NULL,table,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+#	else
+	void *cards = mmap(NULL,table,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+	return cards == MAP_FAILED ? NULL : (unsigned char*)cards;
+#	endif
+}
+
 static void gc_young_init( void ) {
 	const char *young = getenv("HL_GC_YOUNG");
 	gc_young_delay = false;
@@ -129,16 +148,8 @@ static void gc_young_init( void ) {
 	}
 	const char *verify = getenv("HL_GC_YOUNG_VERIFY");
 	gc_young_verify = verify ? atoi(verify) : 0;
-	gc_young_log = gc_cards_open(getenv("HL_GC_YOUNG_LOG"));
-	if( gc_young_log ) gc_cards_print_process(gc_young_log,"GC-YOUNG-PROCESS");
-	// only the entries of the heap's addresses are ever written
-	size_t table = (size_t)HL_GC_CARD_MASK + 1;
-#	ifdef HL_WIN
-	hl_gc_card_table = (unsigned char*)VirtualAlloc(NULL,table,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
-#	else
-	void *cards = mmap(NULL,table,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
-	hl_gc_card_table = cards == MAP_FAILED ? NULL : (unsigned char*)cards;
-#	endif
+	gc_young_open_log();
+	hl_gc_card_table = gc_young_map_cards();
 	if( !hl_gc_card_table ) out_of_memory("card table");
 	hl_gc_write_barrier_active = 1;
 }
@@ -395,7 +406,7 @@ static void gc_young_note_unused_run( gc_pheader *ph, int bid, int count ) {
 // Before thread `t`'s buffers are emptied: the world is stopping, or the thread is ending.
 static void gc_young_note_unused( hl_thread_info *t ) {
 #	ifdef GC_TLAB
-	if( gc_young_enabled && gc_young_verify ) gc_tlab_each_unused(t,gc_young_note_unused_run);
+	if( (gc_young_enabled || gc_young_auto) && gc_young_verify ) gc_tlab_each_unused(t,gc_young_note_unused_run);
 #	else
 	(void)t;
 #	endif
@@ -510,6 +521,184 @@ static void gc_young_check( void ) {
 	if( gc_young_verify >= 2 && gc_young_misses > misses ) hl_fatal("A young collection left a live block unmarked (GC-YOUNG-MISS)");
 }
 
+/* Young collections turned on at run time.
+ *
+ * Programs compiled to C may turn them on unless HL_GC_YOUNG is set (on Linux x86-64; not on Android, where nothing checks
+ * the natives of the host's library): their stores test for a card table in any case. JIT code marks cards only with
+ * HL_GC_YOUNG=auto, as that makes each store's code longer, which a large program pays in compile time and memory even when
+ * they are never turned on. JIT code without it bars them.
+ *
+ * The write barrier costs every pointer store a little more while young collections are on, and most programs collect
+ * too seldom, or keep too little, to win that back. So a process starts with full collections only, and its stores cost
+ * what they always did. When four automatic collections in a row (more after each time it did not pay) paused it for at
+ * least GC_YOUNG_AUTO_SHARE of the time since the one before, what it keeps is being marked over and over: the next full
+ * collection turns young collections on.
+ *
+ * They are turned on and off only inside a full collection, with the world stopped, before its mark. Turning on, that mark
+ * leaves every live block marked, hence old, and gives its card an entry, so no store made before matters. Turning off, it
+ * marks from scratch and reads no card. No thread is between a barrier's test and its store then: neither has a safepoint.
+ * Compiled code tests hl_gc_write_barrier_active, then hl_gc_card_table, on every store (jit_emit.c, gc_write.h), so code
+ * compiled before keeps working.
+ *
+ * Memory: the bytes promoted since the last full collection count against the allocation the next young one waits for
+ * (gc_young_auto_limit), down to the minimum trigger the program set, which is never undercut. A full collection comes once
+ * they are over 1/GC_YOUNG_AUTO_GROWTH of the trigger, so the heap outgrows what full collections alone would need by
+ * about that much, and after GC_YOUNG_AUTO_CYCLE young ones in any case: old blocks that die, and their finalizers, wait no
+ * longer than that. When two or more young collections paused the program for over half as long as the same number of full
+ * ones would have, or little is alive, they are turned off again, for longer each time.
+ *
+ * Never with a native library, or natives of the host program, that do not declare HL_GC_BARRIER_STORES; with concurrent
+ * marking; or with a setting that owns the barrier or checks full collections (gc_cm_incompatible).
+ *
+ * HL_GC_YOUNG_AUTO_TEST=1 ignores what they cost: on at the first full collection, off and on again every fourth one. It
+ * also takes HL_GC_YOUNG_TRIGGER, the allocation between two young collections.
+ * The log says GC-YOUNG-AUTO,on=0|1,n=N. */
+// The barrier took 6% (compiled ahead of time) to 12% (JIT) of the time of a program that does little but store pointers.
+#define GC_YOUNG_AUTO_SHARE 0.10
+#define GC_YOUNG_AUTO_CYCLE 8
+#define GC_YOUNG_AUTO_GROWTH 8
+#define GC_YOUNG_AUTO_LEAST_LIVE (1 << 20)
+
+static unsigned char *gc_young_auto_cards;
+static bool gc_young_auto_want_on, gc_young_auto_test;
+// natives that may store without the barrier were loaded
+static int gc_young_auto_barred;
+static int gc_young_auto_costly, gc_young_auto_needed, gc_young_auto_fulls;
+static double gc_young_auto_resumed;
+static double gc_young_auto_full_pause; // the last full collection's
+// JIT code marks cards when the program turned young collections on after it was compiled
+static bool gc_young_auto_jit;
+
+static void gc_young_auto_allow( void ) {
+	gc_young_auto = true;
+	const char *test = getenv("HL_GC_YOUNG_AUTO_TEST");
+	gc_young_auto_test = test && strcmp(test,"1") == 0;
+	const char *trigger = getenv("HL_GC_YOUNG_TRIGGER");
+	if( gc_young_auto_test && trigger && atoll(trigger) > 0 ) gc_young_trigger = atoll(trigger);
+	const char *verify = getenv("HL_GC_YOUNG_VERIFY");
+	gc_young_verify = verify ? atoi(verify) : 0;
+	gc_young_open_log();
+	gc_young_auto_resumed = hl_sys_time();
+}
+
+static void gc_young_auto_init( void ) {
+	gc_young_auto = gc_young_auto_on = gc_young_auto_want_on = gc_young_auto_want_off = false;
+	gc_young_auto_costly = gc_young_auto_fulls = 0;
+	gc_young_auto_needed = 4;
+	gc_young_auto_jit = false;
+	if( gc_young_enabled || !hl_gc_satb_enabled() || gc_evac_mode ) return;
+	const char *young = getenv("HL_GC_YOUNG");
+	gc_young_auto_jit = young && strcmp(young,"auto") == 0;
+	if( gc_young_auto_jit ) gc_young_auto_allow();
+}
+
+// A program compiled to C starts (hl_module_init_aot).
+HL_API void hl_gc_young_compiled_code( void ) {
+#	if defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__) && !defined(HL_GC_LINES) && !defined(HL_GC_LIFETIME)
+	const char *young = getenv("HL_GC_YOUNG");
+	if( gc_young_auto || gc_young_enabled || !hl_gc_satb_enabled() || gc_evac_mode || (young && *young) ) return;
+	gc_young_auto_allow();
+#	endif
+}
+
+HL_API bool hl_gc_young_jit_code( void ) {
+	return gc_young_auto_jit;
+}
+
+static void gc_young_auto_switch( bool on ) {
+	if( on && !gc_young_auto_cards ) {
+		gc_young_auto_cards = gc_young_map_cards();
+		if( !gc_young_auto_cards ) {
+			gc_young_auto = false;
+			return;
+		}
+	}
+	gc_young_enabled = gc_young_auto_on = on;
+	hl_gc_card_table = on ? gc_young_auto_cards : NULL;
+	hl_gc_write_barrier_active = on ? 1 : 0;
+	gc_young_finalizer_count = 0; // this full collection walks every finalizer block
+	gc_young_old_growth = 0;
+	gc_young_budget = 0;
+	if( !on ) {
+		GC_EACH_PAGE(ph) gc_young_free_page(ph);
+	}
+	if( gc_young_log ) {
+		fprintf(gc_young_log,"GC-YOUNG-AUTO,on=%d,n=%d\n",on ? 1 : 0,gc_young_count + gc_young_full_count);
+		fflush(gc_young_log);
+	}
+}
+
+// Whether the young collections since the last full one left too much of its marking to do, or too little is alive to matter.
+static bool gc_young_auto_unprofitable( void ) {
+	if( !gc_young_auto_collections ) return false;
+	if( gc_young_live_after_full < GC_YOUNG_AUTO_LEAST_LIVE ) return true;
+	return gc_young_auto_paused * 2 > gc_young_auto_full_pause * gc_young_auto_collections;
+}
+
+// In every full collection, with the world stopped and before its mark.
+static void gc_young_auto_before_full( void ) {
+	if( !gc_young_auto ) return;
+	gc_young_auto_fulls++;
+	if( gc_young_auto_test ) {
+		gc_young_auto_want_on = true;
+		if( gc_young_auto_on && (gc_young_auto_fulls & 3) == 0 ) gc_young_auto_want_off = true;
+	}
+	if( gc_young_auto_on ) {
+		bool unprofitable = !gc_young_auto_test && gc_young_auto_unprofitable();
+		if( unprofitable && gc_young_auto_needed < 64 ) gc_young_auto_needed *= 2;
+		if( unprofitable || gc_young_auto_want_off || gc_young_auto_barred ) {
+			gc_young_auto_switch(false);
+			gc_young_auto_costly = 0;
+		}
+	} else if( gc_young_auto_want_on && !gc_young_auto_want_off && !gc_young_auto_barred && !gc_cm_enabled )
+		gc_young_auto_switch(true);
+	gc_young_auto_want_on = gc_young_auto_want_off = false;
+	gc_young_auto_collections = 0;
+	gc_young_auto_paused = 0;
+	// blocks the stop noted as reserved are only of use to the check of young collections
+	if( gc_young_verify && !gc_young_enabled ) gc_young_drop_free_bits();
+}
+
+// After every full collection: whether marking what is alive costs enough to turn young collections on at the next.
+static void gc_young_auto_note_full( double started, double ended ) {
+	if( !gc_young_auto ) return;
+	gc_young_auto_full_pause = ended - started;
+	if( !gc_young_auto_on && gc_allocation_triggered ) {
+		bool costly = ended - started >= (started - gc_young_auto_resumed) * GC_YOUNG_AUTO_SHARE;
+		gc_young_auto_costly = costly ? gc_young_auto_costly + 1 : 0;
+		gc_young_auto_want_on = gc_young_auto_costly >= gc_young_auto_needed;
+	}
+	gc_young_auto_resumed = ended;
+}
+
+// The allocation to wait for, of the `limit` a full collection would: what was promoted since the last full one counts.
+static int64 gc_young_auto_limit( int64 limit ) {
+	int64 left = limit - gc_young_old_growth;
+	if( left < limit / 4 ) left = limit / 4;
+	return left < gc_min_trigger_bytes ? gc_min_trigger_bytes : left;
+}
+
+static bool gc_young_auto_full_due( void ) {
+	double trigger = gc_sized_by_live() ? gc_live_trigger() : gc_stats.pages_total_memory * gc_mark_threshold;
+	if( trigger < gc_min_trigger_bytes ) trigger = (double)gc_min_trigger_bytes;
+	if( !gc_young_auto_test && gc_young_auto_collections >= 2 && gc_young_auto_unprofitable() ) return true;
+	return gc_young_auto_barred || gc_young_auto_want_off || gc_young_auto_collections >= GC_YOUNG_AUTO_CYCLE
+		|| gc_young_old_growth > trigger / GC_YOUNG_AUTO_GROWTH;
+}
+
+HL_API void hl_gc_undeclared_natives( void ) {
+	// With young collections on, the next collection is full and turns them off. The lock waits for one under way: it
+	// may have been chosen young already, and would stop this thread after a store of these natives that no card tells of.
+	if( gc_young_auto_barred ) return;
+	if( !current_thread ) { // before the program's first thread is registered: nothing is collecting for it
+		gc_young_auto_barred = 1;
+		return;
+	}
+	gc_global_lock(true);
+	gc_young_auto_barred = 1;
+	gc_global_lock(false);
+}
+
 // The last young collection's stages: stop, prepare, cards, roots and stacks, drain, finalizers and empty pages.
 static double gc_young_stages[6];
 
@@ -572,6 +761,12 @@ static void gc_young_collect( bool automatic ) {
 	gc_young_stages[4] = drained - rooted;
 	gc_young_stages[5] = swept - checked;
 	double pause = ended - started - (checked - drained);
+	gc_young_auto_collections++;
+	gc_young_auto_paused += pause;
+	gc_stats.mark_count++;
+	gc_stats.mark_duration_ms += pause * 1000.0;
+	gc_stats.last_mark_ms = pause * 1000.0;
+	if( gc_stats.last_mark_ms > gc_stats.max_mark_ms ) gc_stats.max_mark_ms = gc_stats.last_mark_ms;
 	if( automatic && gc_young_target_pct && gc_young_resumed > 0 && started > gc_young_resumed && allocated > 0 ) {
 		double rate = allocated / (started - gc_young_resumed);
 		double target = rate * pause * (100 - gc_young_target_pct) / gc_young_target_pct;
@@ -596,9 +791,11 @@ static void gc_young_collect( bool automatic ) {
 static char *gc_young_off_by;
 
 HL_API void hl_gc_native_library( const char *name, bool barrier_stores ) {
-	if( !gc_young_enabled || barrier_stores ) return;
+	if( barrier_stores ) return;
+	hl_gc_undeclared_natives();
+	if( !gc_young_enabled ) return;
 	gc_global_lock(true);
-	if( !gc_young_off_by ) {
+	if( gc_young_enabled && !gc_young_auto_on && !gc_young_off_by ) {
 		gc_young_off_by = strdup(name);
 		gc_young_budget = 0;
 		gc_young_trigger = 0; // collect at the default collector's points, as it would
@@ -609,6 +806,7 @@ HL_API void hl_gc_native_library( const char *name, bool barrier_stores ) {
 
 // Whether the old blocks kept since the last full collection call for one now.
 static bool gc_young_full_due( void ) {
+	if( gc_young_auto_on ) return gc_young_auto_full_due();
 	if( gc_young_off_by ) return true;
 	double ratio = gc_live_ratio > 0 ? gc_live_ratio : 0.5;
 	int64 limit = (int64)(gc_young_live_after_full * ratio);

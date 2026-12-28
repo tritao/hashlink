@@ -1181,6 +1181,20 @@ static void emit_store_size( emit_ctx *ctx, ereg dst, int dst_offset, ereg src, 
 }
 
 
+// Makes the card of the byte at dst + offset dirty if it holds an old block, given the card table (gc_young.c). Returns the
+// jump taken when it does not, for the caller to patch.
+static int emit_card_mark( emit_ctx *ctx, ereg table, ereg dst, int offset ) {
+	hl_type *word = HL_WSIZE == 8 ? &hlt_i64 : &hlt_i32;
+	ereg address = OFFSET(dst,UNUSED,0,offset);
+	ereg index = emit_gen_ext(ctx,BINOP,address,LOAD_CONST(HL_GC_CARD_BITS,word),hl_type_mode(word),OUShr);
+	index = emit_gen_ext(ctx,BINOP,index,LOAD_CONST(HL_GC_CARD_MASK,word),hl_type_mode(word),OAnd);
+	ereg entry = OFFSET(table,index,1,0);
+	emit_cmp(ctx,LOAD_MEM(entry,0,&hlt_ui8),LOAD_CONST(HL_GC_CARD_OLD,&hlt_ui8),OJNotEq);
+	int clean = emit_jump(ctx,true);
+	STORE_MEM(entry,0,LOAD_CONST(HL_GC_CARD_DIRTY,&hlt_ui8));
+	return clean;
+}
+
 /* The guard avoids native calls while no barrier is on (gc.c's hl_gc_write_barrier). This hook does not
  * allocate or introduce a GC safepoint; globals/stack destinations are ignored. `family` is the opcode, which
  * HL_GC_CARDS_TEST_DROP can name to leave its barrier out (gc_write.h). */
@@ -1189,14 +1203,7 @@ static void emit_managed_barrier(emit_ctx *ctx, ereg dst, int offset, int bytes,
 	if( hl_gc_card_table ) {
 		// Young collections (gc_young.c): the card of the first byte stored becomes dirty if it holds an old block. One
 		// card is enough, as a young collection follows the whole of an old block on a dirty card.
-		hl_type *word = HL_WSIZE == 8 ? &hlt_i64 : &hlt_i32;
-		ereg address = OFFSET(dst,UNUSED,0,offset);
-		ereg index = emit_gen_ext(ctx,BINOP,address,LOAD_CONST(HL_GC_CARD_BITS,word),hl_type_mode(word),OUShr);
-		index = emit_gen_ext(ctx,BINOP,index,LOAD_CONST(HL_GC_CARD_MASK,word),hl_type_mode(word),OAnd);
-		ereg entry = OFFSET(LOAD_CONST_PTR(hl_gc_card_table),index,1,0);
-		emit_cmp(ctx,LOAD_MEM(entry,0,&hlt_ui8),LOAD_CONST(HL_GC_CARD_OLD,&hlt_ui8),OJNotEq);
-		int clean = emit_jump(ctx,true);
-		STORE_MEM(entry,0,LOAD_CONST(HL_GC_CARD_DIRTY,&hlt_ui8));
+		int clean = emit_card_mark(ctx,LOAD_CONST_PTR(hl_gc_card_table),dst,offset);
 		split_block(ctx);
 		patch_jump(ctx,clean);
 		return;
@@ -1210,15 +1217,35 @@ static void emit_managed_barrier(emit_ctx *ctx, ereg dst, int offset, int bytes,
 }
 /* Concurrent marking (gc_concurrent.c): while a mark runs, the value a pointer store overwrites is shaded, so what
  * the mark's snapshot reached stays marked. Only read the overwritten value during a mark.
- * A mark starts and ends with the world stopped. Neither path has a safepoint between the test and store. */
+ * A mark starts and ends with the world stopped. Neither path has a safepoint between the test and store.
+ * Young collections turned on at run time (gc_young.c) set the same flag, and a card table: the store's card is marked
+ * instead, before the store, which the lack of a safepoint also allows. */
+static void emit_young_barrier( emit_ctx *ctx, ereg dst, int offset, int done[2] ) {
+	ereg table = LOAD_MEM_PTR(LOAD_CONST_PTR(&hl_gc_card_table),0);
+	emit_test(ctx,table,OJNull);
+	int concurrent = emit_jump(ctx,true);
+	done[0] = emit_card_mark(ctx,table,dst,offset); // most stores: into a new block, or a card dirty already
+	// Always taken. An unconditional emit_jump makes this block a predecessor of the next opcode's, but the jump lands
+	// within this one, before the store: the values' moves on that edge would be placed where nothing passes.
+	emit_test(ctx,table,OJNotNull);
+	done[1] = emit_jump(ctx,true);
+	patch_jump(ctx,concurrent);
+}
 static void emit_managed_store(emit_ctx *ctx, ereg dst, int offset, ereg value, hl_type *type, const char *family) {
 	if( hl_is_ptr(type) && hl_gc_satb_enabled() ) {
-		emit_test(ctx,LOAD_MEM(LOAD_CONST_PTR(&hl_gc_satb_active),0,&hlt_i32),OJFalse);
+		bool young = hl_gc_young_jit_code();
+		emit_test(ctx,LOAD_MEM(LOAD_CONST_PTR(young ? &hl_gc_write_barrier_active : &hl_gc_satb_active),0,&hlt_i32),OJFalse);
 		int inactive = emit_jump(ctx,true);
+		int marked[2];
+		if( young ) emit_young_barrier(ctx,dst,offset,marked);
 		ereg old = LOAD_MEM_PTR(dst,offset);
 		emit_native_call(ctx,hl_gc_satb_shade,&old,1,&hlt_void);
 		split_block(ctx);
 		patch_jump(ctx,inactive);
+		if( young ) {
+			patch_jump(ctx,marked[0]);
+			patch_jump(ctx,marked[1]);
+		}
 		STORE_MEM(dst,offset,value);
 		return;
 	}
@@ -1229,12 +1256,19 @@ static void emit_managed_copy(emit_ctx *ctx, ereg dst, int dst_offset, ereg src,
 	(void)layout; (void)packed;
 	if( hl_gc_satb_enabled() ) {
 		// several words: the call shades them in place before the copy
-		emit_test(ctx,LOAD_MEM(LOAD_CONST_PTR(&hl_gc_satb_active),0,&hlt_i32),OJFalse);
+		bool young = hl_gc_young_jit_code();
+		emit_test(ctx,LOAD_MEM(LOAD_CONST_PTR(young ? &hl_gc_write_barrier_active : &hl_gc_satb_active),0,&hlt_i32),OJFalse);
 		int skip = emit_jump(ctx,true);
+		int marked[2];
+		if( young ) emit_young_barrier(ctx,dst,dst_offset,marked);
 		ereg args[2] = { OFFSET(dst,UNUSED,0,dst_offset), LOAD_CONST(bytes,HL_WSIZE == 8 ? &hlt_i64 : &hlt_i32) };
 		emit_native_call(ctx,hl_gc_write_barrier_pre,args,2,&hlt_void);
 		split_block(ctx);
 		patch_jump(ctx,skip);
+		if( young ) {
+			patch_jump(ctx,marked[0]);
+			patch_jump(ctx,marked[1]);
+		}
 		emit_store_size(ctx,dst,dst_offset,src,src_offset,bytes);
 		return;
 	}

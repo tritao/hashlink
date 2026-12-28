@@ -29,6 +29,12 @@ HL_API bool hl_gc_write_barrier_dropped(const char *family);
 #	define HL_GC_BARRIER_STORES HL_EXPORT int hl_gc_barrier_stores = 1;
 #endif
 HL_API void hl_gc_native_library(const char *name, bool barrier_stores);
+/* Natives that make no such declaration may run from now on: the collector does not turn young collections on by itself. */
+HL_API void hl_gc_undeclared_natives(void);
+/* A program compiled to C is starting: young collections may be turned on where they pay (gc_young.c). */
+HL_API void hl_gc_young_compiled_code(void);
+/* Whether JIT code marks the cards of a table set after it was compiled. */
+HL_API bool hl_gc_young_jit_code(void);
 #ifndef HL_GC_WRITE_FAMILY
 #	define HL_GC_WRITE_FAMILY "native"
 #endif

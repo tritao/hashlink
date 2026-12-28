@@ -990,8 +990,12 @@ static void *resolve_library( const char *lib, bool is_opt ) {
 	}
 #	endif
 
-	if( strcmp(lib,"builtin") == 0 )
-		return dlopen(NULL,RTLD_LAZY);
+	if( strcmp(lib,"builtin") == 0 ) {
+		// The host program's own natives: declared as a library's are, by a symbol the program exports.
+		h = dlopen(NULL,RTLD_LAZY);
+		if( h != NULL && dlsym(h,"hl_gc_barrier_stores") == NULL ) hl_gc_undeclared_natives();
+		return h;
+	}
 
 	/* Android packages the Haxeon intrinsics into the host shared library. */
 #if defined(HL_ANDROID) && defined(HAXEON_ANDROID_HOST)
@@ -1564,6 +1568,7 @@ void hl_jit_null_field_access( int fhash ) {
 */
 int hl_module_init_aot( hl_module *m, void **functions ) {
 	int i;
+	hl_gc_young_compiled_code();
 	if( !module_init_prepare(m, 0) )
 		return 0;
 	m->debug = false;
