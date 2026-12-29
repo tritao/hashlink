@@ -33,6 +33,8 @@ HL_API void hl_gc_native_library(const char *name, bool barrier_stores);
 HL_API void hl_gc_undeclared_natives(void);
 /* A program compiled to C is starting: young collections may be turned on where they pay (gc_young.c). */
 HL_API void hl_gc_young_compiled_code(void);
+/* The JIT is about to compile: the first call decides whether its code lets young collections turn on (gc_young.c). */
+HL_API void hl_gc_young_jit_starts(void);
 /* Whether JIT code marks the cards of a table set after it was compiled. */
 HL_API bool hl_gc_young_jit_code(void);
 #ifndef HL_GC_WRITE_FAMILY

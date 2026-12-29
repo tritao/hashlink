@@ -727,6 +727,9 @@ typedef struct {
 	bool (*value_text)( struct hl_buffer *b, vdynamic *v );
 	/* Enable startup SATB concurrent marking (--gc-concurrent-mark); overridden by HL_GC_CONCURRENT_MARK when set. */
 	bool gc_concurrent_mark;
+	/* Compile JIT code without the card marks young collections need, which keeps them off (--gc-full-only): for a program that
+	 * gains nothing by them, as its stores' code is shorter. HL_GC_YOUNG=auto wins over it. */
+	bool gc_full_only;
 } hl_setup_t;
 
 HL_API hl_setup_t hl_setup;

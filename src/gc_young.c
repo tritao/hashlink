@@ -523,10 +523,12 @@ static void gc_young_check( void ) {
 
 /* Young collections turned on at run time.
  *
- * Programs compiled to C may turn them on unless HL_GC_YOUNG is set (on Linux x86-64; not on Android, where nothing checks
- * the natives of the host's library): their stores test for a card table in any case. JIT code marks cards only with
- * HL_GC_YOUNG=auto, as that makes each store's code longer, which a large program pays in compile time and memory even when
- * they are never turned on. JIT code without it bars them.
+ * Programs may turn them on unless HL_GC_YOUNG is set to something else than auto: those compiled to C on Linux x86-64, those
+ * the JIT compiles on Linux and macOS (gc_young_jit_default). Not on Android, where nothing checks the natives of the host's
+ * library. C code's stores test for a card table in any case. In JIT code that makes each store longer, which a large program
+ * pays in compile time and memory even when they are never turned on, so the process decides once, before the JIT compiles its
+ * first function: not with hl --gc-full-only, nor when concurrent marking is on or natives bar them by then. JIT code without
+ * it bars them.
  *
  * The write barrier costs every pointer store a little more while young collections are on, and most programs collect
  * too seldom, or keep too little, to win that back. So a process starts with full collections only, and its stores cost
@@ -566,6 +568,7 @@ static double gc_young_auto_resumed;
 static double gc_young_auto_full_pause; // the last full collection's
 // JIT code marks cards when the program turned young collections on after it was compiled
 static bool gc_young_auto_jit;
+static bool gc_young_jit_decided;
 
 static void gc_young_auto_allow( void ) {
 	gc_young_auto = true;
@@ -583,7 +586,7 @@ static void gc_young_auto_init( void ) {
 	gc_young_auto = gc_young_auto_on = gc_young_auto_want_on = gc_young_auto_want_off = false;
 	gc_young_auto_costly = gc_young_auto_fulls = 0;
 	gc_young_auto_needed = 4;
-	gc_young_auto_jit = false;
+	gc_young_auto_jit = gc_young_jit_decided = false;
 	if( gc_young_enabled || !hl_gc_satb_enabled() || gc_evac_mode ) return;
 	const char *young = getenv("HL_GC_YOUNG");
 	gc_young_auto_jit = young && strcmp(young,"auto") == 0;
@@ -597,6 +600,26 @@ HL_API void hl_gc_young_compiled_code( void ) {
 	if( gc_young_auto || gc_young_enabled || !hl_gc_satb_enabled() || gc_evac_mode || (young && *young) ) return;
 	gc_young_auto_allow();
 #	endif
+}
+
+/* Whether the JIT's programs may turn them on without HL_GC_YOUNG=auto: where the collector's tests run JIT code with every
+ * young collection checked against a full mark, which they do not on Windows. */
+static bool gc_young_jit_default( void ) {
+#	if (defined(__linux__) || defined(__APPLE__)) && defined(HL_64) && defined(HL_THREADS) && !defined(__ANDROID__) && !defined(HL_GC_LINES) && !defined(HL_GC_LIFETIME)
+	const char *young = getenv("HL_GC_YOUNG");
+	return !hl_setup.gc_full_only && !(young && *young) && !gc_cm_enabled && !gc_young_auto_barred;
+#	else
+	return false;
+#	endif
+}
+
+// The JIT is about to compile (hl_jit_alloc, on one thread before the module's others): the first time decides for all its code.
+HL_API void hl_gc_young_jit_starts( void ) {
+	if( gc_young_jit_decided ) return;
+	gc_young_jit_decided = true;
+	if( gc_young_auto_jit || gc_young_enabled || !hl_gc_satb_enabled() || gc_evac_mode || !gc_young_jit_default() ) return;
+	gc_young_auto_jit = true;
+	if( !gc_young_auto ) gc_young_auto_allow();
 }
 
 HL_API bool hl_gc_young_jit_code( void ) {
