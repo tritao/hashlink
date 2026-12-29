@@ -1300,7 +1300,7 @@ static void gc_allocator_init() {
 		hl_fatal("Invalid builtin tl0");
 }
 
-static int gc_allocator_get_block_id( gc_pheader *page, void *block ) {
+static HL_INLINE int gc_allocator_get_block_id( gc_pheader *page, void *block ) {
 	// For an exact start, rounding the reciprocal up changes the quotient
 	// by less than one (the offset fits in 32 bits), so the high half is exact.
 	// An interior offset can round up. Reject it by multiplying back after

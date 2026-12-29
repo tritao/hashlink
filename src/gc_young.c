@@ -129,7 +129,7 @@ static unsigned char *gc_young_map_cards( void ) {
 #	endif
 }
 
-static void gc_young_init( void ) {
+GC_COLD static void gc_young_init( void ) {
 	const char *young = getenv("HL_GC_YOUNG");
 	gc_young_delay = false;
 	gc_young_enabled = young && strcmp(young,"1") == 0;
@@ -198,7 +198,7 @@ static void gc_young_record( void *address, size_t bytes ) {
 }
 
 // Track stores into every scanned block, including first survivors that can promote at the next mark.
-static void gc_young_note_old( void *block, int size ) {
+static HL_INLINE void gc_young_note_old( void *block, int size ) {
 	uintptr_t first = (uintptr_t)block >> GC_YOUNG_CARD_BITS, last = ((uintptr_t)block + size - 1) >> GC_YOUNG_CARD_BITS;
 	for(uintptr_t card=first;card<=last;card++) {
 		unsigned char *entry = hl_gc_card_table + (card & HL_GC_CARD_MASK);
@@ -303,7 +303,7 @@ static void gc_young_clear_cards( void ) {
 }
 
 // The image holding `code` and the offset into its file, from /proc/self/maps.
-static void gc_young_code_location( void *code, char *out, int size ) {
+GC_COLD static void gc_young_code_location( void *code, char *out, int size ) {
 #	ifdef __linux__
 	FILE *f = fopen("/proc/self/maps","r");
 	if( !f ) return;
@@ -327,7 +327,7 @@ static void gc_young_code_location( void *code, char *out, int size ) {
 static void *gc_young_missed[GC_YOUNG_MISS_TRACE];
 static int gc_young_missed_count;
 
-static void gc_young_report_miss( gc_pheader *ph, int bid ) {
+GC_COLD static void gc_young_report_miss( gc_pheader *ph, int bid ) {
 	if( gc_young_missed_count < GC_YOUNG_MISS_TRACE )
 		gc_young_missed[gc_young_missed_count++] = gc_allocator_block(ph,bid);
 	hl_type *t = ph->page_kind == MEM_KIND_DYNAMIC ? *(hl_type**)(gc_allocator_block(ph,bid)) : NULL;
@@ -582,7 +582,7 @@ static void gc_young_auto_allow( void ) {
 	gc_young_auto_resumed = hl_sys_time();
 }
 
-static void gc_young_auto_init( void ) {
+GC_COLD static void gc_young_auto_init( void ) {
 	gc_young_auto = gc_young_auto_on = gc_young_auto_want_on = gc_young_auto_want_off = gc_young_auto_kept = false;
 	gc_young_auto_costly = gc_young_auto_fulls = 0;
 	gc_young_auto_needed = 4;
@@ -742,7 +742,7 @@ HL_API void hl_gc_undeclared_natives( void ) {
 // The last young collection's stages: stop, prepare, cards, roots and stacks, drain, finalizers and empty pages.
 static double gc_young_stages[6];
 
-static void gc_young_log_line( bool full, double pause ) {
+GC_COLD static void gc_young_log_line( bool full, double pause ) {
 	if( !gc_young_log ) return;
 	if( !full )
 		fprintf(gc_young_log,"GC-YOUNG-STAGES,n=%d,stop_ms=%.4f,prepare_ms=%.4f,cards_ms=%.4f,roots_ms=%.4f,drain_ms=%.4f,sweep_ms=%.4f\n",

@@ -792,7 +792,7 @@ static void gc_cm_barrier( bool on ) {
 #endif
 }
 
-static void gc_cm_log_line( bool forced, double remark_ms, double concurrent_ms, int64 allocated ) {
+GC_COLD static void gc_cm_log_line( bool forced, double remark_ms, double concurrent_ms, int64 allocated ) {
 	if( !gc_cm_log ) return;
 	fprintf(gc_cm_log,"GC-CM,cycle=%d,initial_ms=%.3f,concurrent_ms=%.1f,remark_ms=%.3f,forced=%d,allocated_during=%lld,barrier_shades=%lld,heap=%lld\n",
 		gc_cm_cycles,gc_cm_initial_ms,concurrent_ms,remark_ms,forced ? 1 : 0,(long long)allocated,(long long)gc_cm_barrier_shades,(long long)gc_stats.pages_total_memory);
@@ -849,7 +849,7 @@ static void gc_cm_start( void ) {
 	scans them: a stale word can reach one, and its leftover words reach blocks the program no longer can. =2 makes a
 	miss fatal. The pages' allocation bits are the scratch mark's until the remark's swap replaces them.
 */
-static void gc_cm_verify_marks( void ) {
+GC_COLD static void gc_cm_verify_marks( void ) {
 	int pages = 0;
 	GC_EACH_PAGE(ph) pages++;
 	unsigned char **free_bits = (unsigned char**)calloc(pages ? pages : 1,sizeof(unsigned char*));
@@ -1074,7 +1074,7 @@ static const char *gc_cm_unavailable( void ) {
 
 // Gives every page its second mark bits and turns concurrent marking on: before the first allocation, or once a collection
 // with the world stopped has marked everything allocated before (gc_cm_set_enabled).
-static void gc_cm_turn_on( void ) {
+GC_COLD static void gc_cm_turn_on( void ) {
 	const char *log = getenv("HL_GC_CONCURRENT_LOG");
 	if( !gc_cm_log && log ) {
 		if( strcmp(log,"1") == 0 ) gc_cm_log = stderr;
@@ -1090,7 +1090,7 @@ static void gc_cm_turn_on( void ) {
 	gc_cm_enabled = true;
 }
 
-static void gc_cm_init( void ) {
+GC_COLD static void gc_cm_init( void ) {
 	gc_cm_satb_code = gc_cm_incompatible() == NULL;
 	const char *threads = getenv("HL_GC_CONCURRENT_THREADS");
 	if( threads ) {
@@ -1130,7 +1130,7 @@ static void gc_cm_start_workers( void ) {
 	(see the top of the file). Off: a mark under way is dropped, the second mark bits go; the idle workers stay. Returns
 	whether it is on, which this process's build or collector settings can keep off (gc_cm_unavailable).
 */
-static bool gc_cm_set_enabled( bool on ) {
+GC_COLD static bool gc_cm_set_enabled( bool on ) {
 	if( on == gc_cm_enabled ) return gc_cm_enabled;
 	if( on && gc_cm_unavailable() ) return false;
 	gc_global_lock(true);

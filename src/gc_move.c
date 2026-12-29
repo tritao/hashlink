@@ -521,7 +521,7 @@ static int gc_evac_collections = 0;
 
 static bool gc_evac_active = false;
 
-static void gc_move_init( void ) {
+GC_COLD static void gc_move_init( void ) {
 	const char *env = getenv("HL_GC_MOVE_STRESS");
 	gc_move_stress = env ? atoi(env) : 0;
 	if( gc_move_stress < 0 ) gc_move_stress = 0;

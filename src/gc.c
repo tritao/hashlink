@@ -22,6 +22,13 @@
 #include "hl.h"
 #include "hlprof.h"
 #include "gc_inline.h"
+// Diagnostics (census, dumps, measurement, verification, logs) and setup, which run seldom or only when asked for: built
+// for size, and kept out of the collector's hot code. An executable compiled ahead of time carries all of them.
+#if defined(HL_GCC) || defined(HL_CLANG)
+#	define GC_COLD __attribute__((cold))
+#else
+#	define GC_COLD
+#endif
 #include <limits.h>
 #if defined(__GLIBC__)
 #	include <malloc.h>
@@ -90,7 +97,7 @@ HL_API double hl_sys_time( void );
 // Linux gives addresses using the following patterns (X=any,Y=small value - can be 0):
 //		0x0000000YXXX0000
 //		0x0007FY0YXXX0000
-static int_val gc_hash( void *ptr ) {
+static HL_INLINE int_val gc_hash( void *ptr ) {
 	int_val v = (int_val)ptr;
 	return (v ^ ((v >> 33) << 28)) & 0x0000000FFFFFFFFF;
 }
@@ -943,7 +950,7 @@ static FILE *gc_timeline;
 
 static FILE *gc_cards_open( const char *path );
 static void gc_cards_print_process( FILE *out, const char *tag );
-static void gc_timeline_open() {
+GC_COLD static void gc_timeline_open() {
 	const char *path = getenv("HL_GC_TIMELINE");
 	if( !path || !*path ) return;
 	gc_timeline = gc_cards_open(path);
@@ -1284,7 +1291,7 @@ static unsigned int gc_census_hash( void *a, void **frames, int nframes ) {
 	return (unsigned int)(h >> 32);
 }
 
-static void gc_census_grow_types( void ) {
+GC_COLD static void gc_census_grow_types( void ) {
 	int cap = gc_census_type_cap ? gc_census_type_cap * 2 : 1024, i;
 	gc_census_type *next = (gc_census_type*)calloc(cap,sizeof(gc_census_type));
 	if( next == NULL ) return;
@@ -1316,7 +1323,7 @@ static void gc_census_count( hl_type *t, int bytes ) {
 	gc_census_types[k].bytes += bytes;
 }
 
-static void gc_census_grow_stacks( void ) {
+GC_COLD static void gc_census_grow_stacks( void ) {
 	int cap = gc_census_stack_cap ? gc_census_stack_cap * 2 : 1024, i;
 	gc_census_stack *next = (gc_census_stack*)calloc(cap,sizeof(gc_census_stack));
 	if( next == NULL ) return;
@@ -1333,7 +1340,7 @@ static void gc_census_grow_stacks( void ) {
 	gc_census_stack_cap = cap;
 }
 
-static void gc_census_sample( hl_type *t, void **frames, int nframes, int weight ) {
+GC_COLD static void gc_census_sample( hl_type *t, void **frames, int nframes, int weight ) {
 	unsigned int k;
 	if( gc_census_stack_count * 2 >= gc_census_stack_cap ) gc_census_grow_stacks();
 	if( gc_census_stack_cap == 0 ) return;
@@ -1354,7 +1361,7 @@ static void gc_census_sample( hl_type *t, void **frames, int nframes, int weight
 	e->bytes += (int64)weight * gc_census_every;
 }
 
-HL_PRIM void hl_gc_census_reset( void ) {
+GC_COLD HL_PRIM void hl_gc_census_reset( void ) {
 	gc_global_lock(true);
 	if( gc_census_types ) memset(gc_census_types,0,gc_census_type_cap*sizeof(gc_census_type));
 	if( gc_census_stacks ) memset(gc_census_stacks,0,gc_census_stack_cap*sizeof(gc_census_stack));
@@ -1365,14 +1372,14 @@ HL_PRIM void hl_gc_census_reset( void ) {
 }
 
 /** Starts counting every allocation by type; when `every` > 0 also samples call stacks once per `every` allocated bytes (jittered). */
-HL_PRIM void hl_gc_census_start( int every ) {
+GC_COLD HL_PRIM void hl_gc_census_start( int every ) {
 	gc_global_lock(true);
 	gc_census_every = every < 0 ? 0 : every;
 	gc_census_on = true;
 	gc_global_lock(false);
 }
 
-HL_PRIM void hl_gc_census_stop( void ) {
+GC_COLD HL_PRIM void hl_gc_census_stop( void ) {
 	gc_global_lock(true);
 	gc_census_on = false;
 	gc_global_lock(false);
@@ -1399,7 +1406,7 @@ static FILE *gc_fopen_utf8( const char *path, const char *mode ) {
 #	endif
 }
 
-static void gc_census_write_string( FILE *f, const uchar *s ) {
+GC_COLD static void gc_census_write_string( FILE *f, const uchar *s ) {
 	fputc('"',f);
 	while( s && *s ) {
 		uchar c = *s++;
@@ -1410,7 +1417,7 @@ static void gc_census_write_string( FILE *f, const uchar *s ) {
 	fputc('"',f);
 }
 
-static void gc_census_write_frame( FILE *f, void *addr ) {
+GC_COLD static void gc_census_write_frame( FILE *f, void *addr ) {
 	uchar out[512];
 	int size = 512;
 	uchar *name = hl_resolve_symbol(addr,out,&size);
@@ -1426,7 +1433,7 @@ static void gc_census_write_frame( FILE *f, void *addr ) {
 #endif
 
 /** Writes the census as JSON: exact per-type counts and sampled stacks (symbols resolved). Counting continues afterwards. */
-HL_PRIM void hl_gc_census_dump( const char *filename ) {
+GC_COLD HL_PRIM void hl_gc_census_dump( const char *filename ) {
 	gc_census_type *types;
 	gc_census_stack *stacks;
 	int ntypes = 0, nstacks = 0, i, every;
@@ -2160,7 +2167,7 @@ static bool gc_mark_serial = false;
 #define GC_SERIAL_MARK false
 #endif
 
-static bool atomic_bit_set( unsigned char *addr, unsigned char bitmask ) {
+static HL_INLINE bool atomic_bit_set( unsigned char *addr, unsigned char bitmask ) {
 	if( GC_MAX_MARK_THREADS <= 1 || GC_SERIAL_MARK ) {
 		unsigned char v = *addr;
 		bool b = (v & bitmask) == 0;
@@ -2789,7 +2796,7 @@ static void gc_freed_record( gc_freed_block freed ) {
 
 static void gc_cards_type_name( hl_type *t, char *out, int size );
 
-static void gc_free_verify_after_full_mark( void ) {
+GC_COLD static void gc_free_verify_after_full_mark( void ) {
 	if( !gc_freed_count ) return;
 	int64 reached = 0;
 	for(int i=0;i<gc_freed_count;i++) {
@@ -2831,12 +2838,13 @@ static void gc_mark() {
 			gc_marked_bytes = gc_count_marked_bytes(false);
 	}
 	gc_measure_stamps[4] = gc_measure_now();
-	gc_free_verify_after_full_mark();
-	gc_measure_after_mark();
+	// Guarded here: GCC sizes, rather than speeds up, whatever always goes on to call a GC_COLD function.
+	if( gc_freed_count ) gc_free_verify_after_full_mark();
+	if( gc_measure_level ) gc_measure_after_mark();
 #ifdef HL_GC_LIFETIME
 	lifetime_after_mark();
 #endif
-	gc_cards_after_mark();
+	if( gc_cards_enabled ) gc_cards_after_mark();
 	gc_young_after_full_mark();
 	gc_allocator_after_mark();
 	gc_move_after_full_mark();
@@ -3315,7 +3323,7 @@ static int64 gc_class_page_bytes( int oc ) {
 	return total;
 }
 
-static void gc_escape_census( int oc ) {
+GC_COLD static void gc_escape_census( int oc ) {
 	static int enabled = -1;
 	if( enabled < 0 ) enabled = getenv("HL_GC_OWNER_CENSUS") != NULL;
 	if( !enabled ) return;
@@ -3411,7 +3419,7 @@ static void *gc_block_type_key( gc_pheader *ph, void *block ) {
 	return t ? (void*)t : (void*)(int_val)1;
 }
 
-static void gc_type_key_name( void *key, char *out, int size ) {
+GC_COLD static void gc_type_key_name( void *key, char *out, int size ) {
 	static const char *kinds[] = {"(dynamic, untyped)","(raw)","(noptr)","(finalizer)"};
 	int_val k = (int_val)key;
 	if( k >= 1 && k <= 4 ) { snprintf(out,size,"%s",kinds[k-1]); return; }
@@ -3419,7 +3427,7 @@ static void gc_type_key_name( void *key, char *out, int size ) {
 	snprintf(out,size,"%s",hl_to_utf8(hl_type_str((hl_type*)key)));
 }
 
-static void gc_holder_census( int oc ) {
+GC_COLD static void gc_holder_census( int oc ) {
 	if( getenv("HL_GC_OWNER_HOLDERS") == NULL ) return;
 	int npages = 0, cap = 1024;
 	void **pages = (void**)malloc(cap * sizeof(void*));
@@ -3472,7 +3480,7 @@ static void gc_holder_census( int oc ) {
 }
 
 /* hl_gc_owner_release, returning the owner's live blocks found by the collection (0 when it had no class). */
-static int gc_owner_release_counting( void *owner ) {
+GC_COLD static int gc_owner_release_counting( void *owner ) {
 	// Most modules have no class (not patchable); do not stop the world to find that out.
 	if( owner == NULL || (gc_owner_class_lookup(owner) < 0 && gc_overflow_count == 0) ) return 0;
 	int live = 0;
@@ -3688,7 +3696,7 @@ static int gc_processors( void ) {
 }
 #endif
 
-static void hl_gc_init() {
+GC_COLD static void hl_gc_init() {
 	gc_timeline_open();
 	const char *latency_trace = getenv("HL_GC_LATENCY_TRACE");
 	gc_latency_trace = latency_trace && strcmp(latency_trace,"1") == 0;
@@ -4735,7 +4743,7 @@ HL_API void hl_set_thread_flags( int flags, int mask ) {
 	t->flags = (t->flags & ~mask) | flags;
 }
 
-HL_API void hl_gc_profile( bool b ) {
+GC_COLD HL_API void hl_gc_profile( bool b ) {
 	if( b )
 		gc_flags |= GC_PROFILE;
 	else
@@ -4743,13 +4751,13 @@ HL_API void hl_gc_profile( bool b ) {
 }
 
 static FILE *fdump;
-static void fdump_i( int i ) {
+GC_COLD static void fdump_i( int i ) {
 	fwrite(&i,1,4,fdump);
 }
-static void fdump_p( void *p ) {
+GC_COLD static void fdump_p( void *p ) {
 	fwrite(&p,1,sizeof(void*),fdump);
 }
-static void fdump_d( void *p, int size ) {
+GC_COLD static void fdump_d( void *p, int size ) {
 	fwrite(p,1,size,fdump);
 }
 
@@ -4758,18 +4766,18 @@ HL_API void hl_gc_set_dump_types( hl_types_dump tdump ) {
 	gc_types_dump = tdump;
 }
 
-static void gc_dump_block( void *block, int size ) {
+GC_COLD static void gc_dump_block( void *block, int size ) {
 	fdump_p(block);
 	fdump_i(size);
 }
 
-static void gc_dump_block_ptr( void *block, int size ) {
+GC_COLD static void gc_dump_block_ptr( void *block, int size ) {
 	fdump_p(block);
 	fdump_i(size);
 	if( size >= (int)sizeof(void*) ) fdump_p(*(void**)block);
 }
 
-static void gc_dump_page( gc_pheader *p, int private_data ) {
+GC_COLD static void gc_dump_page( gc_pheader *p, int private_data ) {
 	fdump_p(p->base);
 	fdump_i(p->page_kind);
 	fdump_i(p->page_size);
@@ -4784,7 +4792,7 @@ static void gc_dump_page( gc_pheader *p, int private_data ) {
 	}
 }
 
-HL_API void hl_gc_dump_memory( const char *filename ) {
+GC_COLD HL_API void hl_gc_dump_memory( const char *filename ) {
 	int i;
 	gc_global_lock(true);
 	gc_stop_world(true);
@@ -4880,7 +4888,7 @@ static void gc_count_live_page( gc_pheader *p, int private_data ) {
 		gc_iter_live_blocks(p, gc_count_live_block);
 }
 
-HL_API int hl_gc_get_live_objects( hl_type *t, varray *arr ) {
+GC_COLD HL_API int hl_gc_get_live_objects( hl_type *t, varray *arr ) {
 	if( !hl_is_dynamic(t) ) return -1;
 	gc_global_lock(true);
 	gc_stop_world(true);
@@ -4941,7 +4949,7 @@ static void gc_collect_live_instance_page( gc_pheader *p, int private_data ) {
  * whatever the caller's code overwrites; `hl_gc_live_instances_release` unpins and frees it. Returns the count, or -1
  * when out of memory.
  */
-HL_API int hl_gc_live_instances( hl_type **types, int ntypes, void ***out ) {
+GC_COLD HL_API int hl_gc_live_instances( hl_type **types, int ntypes, void ***out ) {
 	int min_size = 0;
 	gc_pinned_list *pinned;
 	*out = NULL;
@@ -5028,7 +5036,7 @@ static void gc_collect_live_closure_page( gc_pheader *p, int private_data ) {
  * the module lists them itself. A closure without a value is raw data; it counts when its type is in
  * [types_lo,types_hi), the module's types. Returns the count, or -1 when out of memory.
  */
-HL_API int hl_gc_live_closures( void **funs, int nfuns, void *types_lo, void *types_hi, void ***out ) {
+GC_COLD HL_API int hl_gc_live_closures( void **funs, int nfuns, void *types_lo, void *types_hi, void ***out ) {
 	gc_pinned_list *pinned = (gc_pinned_list*)malloc(sizeof(gc_pinned_list));
 	*out = NULL;
 	if( pinned == NULL ) return -1;
@@ -5091,7 +5099,7 @@ static void gc_find_referrer_page( gc_pheader *p, int private_data ) {
  * though a root (a global, a thread's stack, a native root) may. Meant for describing what keeps something alive; it scans
  * the whole heap.
  */
-HL_API void *hl_gc_find_referrer( void *target, void *skip, int *offset, bool *typed ) {
+GC_COLD HL_API void *hl_gc_find_referrer( void *target, void *skip, int *offset, bool *typed ) {
 	void *block;
 	gc_global_lock(true);
 	gc_stop_world(true);

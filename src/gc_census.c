@@ -50,7 +50,7 @@ static int *cs_prefix_hash; static int cs_prefix_hcap;
 static cs_kind cs_kinds[1<<16];
 static bool cs_inside = false;
 
-static cs_slot *cs_find( void *k, bool insert ) {
+GC_COLD static cs_slot *cs_find( void *k, bool insert ) {
 	uint64 h = ((uint64)(int_val)k * 0x9E3779B97F4A7C15ULL) >> 17;
 	int64 i = (int64)(h % (uint64)cs_cap);
 	while( cs_tab[i].k ) {
@@ -63,7 +63,7 @@ static cs_slot *cs_find( void *k, bool insert ) {
 }
 
 // Whether blocks of this type key are charged to whoever holds them.
-static bool cs_is_container( void *key ) {
+GC_COLD static bool cs_is_container( void *key ) {
 	int_val k = (int_val)key;
 	if( k >= 1 && k <= 4 ) return true;
 	if( k & 1 ) return true;
@@ -90,7 +90,7 @@ static bool cs_is_container( void *key ) {
 	return c;
 }
 
-static int cs_intern( int parent, int off, void *key, void *holder_key, int depth ) {
+GC_COLD static int cs_intern( int parent, int off, void *key, void *holder_key, int depth ) {
 	uint64 h = ((uint64)(int_val)key * 0x9E3779B97F4A7C15ULL) ^ ((uint64)(parent + 1) * 0xC2B2AE3D27D4EB4FULL) ^ ((uint64)(off + 7) * 0x165667B19E3779F9ULL);
 	int i = (int)(h % (uint64)cs_prefix_hcap);
 	while( cs_prefix_hash[i] >= 0 ) {
@@ -105,7 +105,7 @@ static int cs_intern( int parent, int off, void *key, void *holder_key, int dept
 	return cs_nprefix++;
 }
 
-static void cs_visit( void *p, cs_slot *from, int off, bool interior, int root ) {
+GC_COLD static void cs_visit( void *p, cs_slot *from, int off, bool interior, int root ) {
 	gc_pheader *page = GC_GET_PAGE(p);
 	if( !page || !INPAGE(p,page) ) return;
 	int bid = interior ? gc_allocator_get_block_interior(page,&p) : gc_allocator_get_block_id(page,p);
@@ -134,7 +134,7 @@ static void cs_visit( void *p, cs_slot *from, int off, bool interior, int root )
 	cs_queue[cs_qlen++] = p;
 }
 
-static void cs_field( void *key, int off, char *out, int size ) {
+GC_COLD static void cs_field( void *key, int off, char *out, int size ) {
 	int_val k = (int_val)key;
 	out[0] = 0;
 	if( key == NULL || off < 0 || (k >= 1 && k <= 4) || (k & 1) ) return;
@@ -156,7 +156,7 @@ static void cs_field( void *key, int off, char *out, int size ) {
 	snprintf(out,size,"+%d",off);
 }
 
-static void cs_prefix_name( int id, char *out, int size ) {
+GC_COLD static void cs_prefix_name( int id, char *out, int size ) {
 	int chain[CENSUS_MAX_DEPTH+2]; int n = 0;
 	while( id >= 0 && n < CENSUS_MAX_DEPTH+2 ) { chain[n++] = id; id = cs_prefixes[id].parent; }
 	int len = 0;
@@ -175,7 +175,7 @@ static int cs_entry_cmp( const void *a, const void *b ) {
 	return x < y ? 1 : x > y ? -1 : 0;
 }
 
-static void cs_add( cs_entry *entries, int cap, void *key, int64 bytes ) {
+GC_COLD static void cs_add( cs_entry *entries, int cap, void *key, int64 bytes ) {
 	int i = (int)((((uint64)(int_val)key * 0x9E3779B97F4A7C15ULL) >> 20) % (uint64)cap);
 	while( entries[i].key && entries[i].key != key ) if( ++i == cap ) i = 0;
 	entries[i].key = key;
@@ -183,7 +183,7 @@ static void cs_add( cs_entry *entries, int cap, void *key, int64 bytes ) {
 	entries[i].bytes += bytes;
 }
 
-static void cs_print( const char *label, const char *title, cs_entry *entries, int cap, int top ) {
+GC_COLD static void cs_print( const char *label, const char *title, cs_entry *entries, int cap, int top ) {
 	qsort(entries,cap,sizeof(cs_entry),cs_entry_cmp);
 	char name[200];
 	for(int i=0;i<cap && i<top && entries[i].key;i++) {
@@ -193,7 +193,7 @@ static void cs_print( const char *label, const char *title, cs_entry *entries, i
 	}
 }
 
-static int64 cs_resident( void *base, int64 size ) {
+GC_COLD static int64 cs_resident( void *base, int64 size ) {
 #	ifdef CENSUS_MINCORE
 	int64 pagesz = sysconf(_SC_PAGESIZE);
 	int64 n = (size + pagesz - 1) / pagesz;
@@ -209,7 +209,7 @@ static int64 cs_resident( void *base, int64 size ) {
 }
 
 // The process's resident and peak resident bytes, 0 where /proc is not there.
-static void cs_rss( int64 *rss, int64 *hwm ) {
+GC_COLD static void cs_rss( int64 *rss, int64 *hwm ) {
 	*rss = *hwm = 0;
 	FILE *f = fopen("/proc/self/status","r");
 	if( !f ) return;
@@ -222,7 +222,7 @@ static void cs_rss( int64 *rss, int64 *hwm ) {
 }
 
 // With the marks of the last collection in place and the global lock held.
-static void gc_census_walk( const char *label ) {
+GC_COLD static void gc_census_walk( const char *label ) {
 	const char *depthEnv = getenv("HL_GC_CENSUS_DEPTH");
 	cs_depth = depthEnv && *depthEnv ? atoi(depthEnv) : 4;
 	if( cs_depth < 1 ) cs_depth = 1;
@@ -418,7 +418,7 @@ static void gc_census_after_mark( int collection ) {
 }
 
 // Without collecting: per size class, bytes mapped and in use (live or garbage since the last collection).
-static void gc_census_pages( const char *label ) {
+GC_COLD static void gc_census_pages( const char *label ) {
 	int64 mapped[GC_PARTITIONS] = {0}, used[GC_PARTITIONS] = {0}, tm = 0, tu = 0, rss, hwm;
 	gc_global_lock(true);
 	GC_EACH_PAGE(ph) {
@@ -450,7 +450,7 @@ static GC_ALLOC_NOINLINE void cs_wipe_stack() {
 #endif
 }
 
-HL_API void hl_gc_census( vbyte *label ) {
+GC_COLD HL_API void hl_gc_census( vbyte *label ) {
 	const char *name = label ? (const char*)label : "census";
 	if( getenv("HL_GC_CENSUS_NOGC") ) {
 		gc_census_pages(name);

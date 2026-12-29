@@ -58,7 +58,7 @@ static int gc_cards_miss_count;
 static int64 gc_cards_miss_total, gc_cards_miss_dropped, gc_cards_checked_words, gc_cards_stale_words;
 static int64 gc_stress_every, gc_stress_left;
 
-static FILE *gc_cards_open( const char *path ) {
+GC_COLD static FILE *gc_cards_open( const char *path ) {
 	const char *pid = path ? strstr(path,"%p") : NULL;
 	if( pid && strlen(path) < 900 ) {
 		char name[1024];
@@ -74,7 +74,7 @@ static FILE *gc_cards_open( const char *path ) {
 }
 
 // The command line, so a miss in a run of many processes can be traced to its program.
-static void gc_cards_print_process( FILE *out, const char *tag ) {
+GC_COLD static void gc_cards_print_process( FILE *out, const char *tag ) {
 #	ifdef __linux__
 	FILE *f = fopen("/proc/self/cmdline","rb");
 	if( !f ) return;
@@ -88,7 +88,7 @@ static void gc_cards_print_process( FILE *out, const char *tag ) {
 #	endif
 }
 
-static void gc_cards_init( void ) {
+GC_COLD static void gc_cards_init( void ) {
 	const char *cards = getenv("HL_GC_CARDS");
 	const char *verify = getenv("HL_GC_CARDS_VERIFY");
 	const char *stress = getenv("HL_GC_STRESS");
@@ -141,7 +141,7 @@ static void gc_cards_record( void *address, size_t bytes ) {
 		if( !cards[card] ) cards[card] = 1;
 }
 
-static void gc_cards_miss_add( gc_pheader *ph, hl_type *type, int word, int size, gc_pheader *target, void *value ) {
+GC_COLD static void gc_cards_miss_add( gc_pheader *ph, hl_type *type, int word, int size, gc_pheader *target, void *value ) {
 	gc_cards_miss_total++;
 	if( word > 64 ) word = 64; // the elements of an array are one place
 	hl_type *target_type = target->page_kind == MEM_KIND_DYNAMIC ? *(hl_type**)value : NULL;
@@ -201,7 +201,7 @@ static uint64 gc_cards_hash_block( gc_pheader *ph, int bid ) {
 }
 
 // The words of an old block that survived, as gc_flush_mark reads them.
-static void gc_cards_check_block( gc_pheader *ph, int bid ) {
+GC_COLD static void gc_cards_check_block( gc_pheader *ph, int bid ) {
 	gc_cards_page *c = (gc_cards_page*)ph->cards;
 	void **block = (void**)(gc_allocator_block(ph,bid));
 	void **start = block;
@@ -262,7 +262,7 @@ static void gc_cards_check_block( gc_pheader *ph, int bid ) {
 	}
 }
 
-static void gc_cards_type_name( hl_type *t, char *out, int size ) {
+GC_COLD static void gc_cards_type_name( hl_type *t, char *out, int size ) {
 	const uchar *name = NULL;
 	if( t && (t->kind == HOBJ || t->kind == HSTRUCT) && t->obj ) name = t->obj->name;
 	else if( t && t->kind == HENUM && t->tenum ) name = t->tenum->name;
@@ -275,7 +275,7 @@ static void gc_cards_type_name( hl_type *t, char *out, int size ) {
 }
 
 /* With the world stopped, after the mark and before anything is finalized or freed. */
-static void gc_cards_after_mark( void ) {
+GC_COLD static void gc_cards_after_mark( void ) {
 	if( !gc_cards_enabled ) return;
 	if( gc_cards_verify ) {
 		gc_cards_miss_count = 0;

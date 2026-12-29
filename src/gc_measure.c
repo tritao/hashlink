@@ -74,7 +74,7 @@ static double gc_measure_now( void ) {
 	return gc_measure_level ? hl_sys_time() : 0;
 }
 
-static void gc_measure_init( void ) {
+GC_COLD static void gc_measure_init( void ) {
 	const char *level = getenv("HL_GC_MEASURE");
 	gc_measure_level = level ? atoi(level) : 0;
 	if( gc_measure_level <= 0 ) {
@@ -168,7 +168,7 @@ typedef struct {
 	int64 stack_bytes;
 } gc_measure_totals;
 
-static void gc_measure_reach( void *p, int source, bool interior ) {
+GC_COLD static void gc_measure_reach( void *p, int source, bool interior ) {
 	gc_pheader *page = GC_GET_PAGE(p);
 	if( !page || !INPAGE(p,page) ) return;
 	int bid;
@@ -184,14 +184,14 @@ static void gc_measure_reach( void *p, int source, bool interior ) {
 }
 
 ASAN_DISABLE
-static void gc_measure_reach_range( void *start, void *end, int source, gc_measure_totals *t ) {
+GC_COLD static void gc_measure_reach_range( void *start, void *end, int source, gc_measure_totals *t ) {
 	void **cur = (void**)start;
 	while( (char*)cur + sizeof(void*) <= (char*)end )
 		gc_measure_reach(*cur++,source,true);
 	if( (char*)end > (char*)start ) t->stack_bytes += (char*)end - (char*)start;
 }
 
-static void gc_measure_prepare_page( gc_pheader *ph ) {
+GC_COLD static void gc_measure_prepare_page( gc_pheader *ph ) {
 	gc_measure_page *m = (gc_measure_page*)ph->measure;
 	int blocks = ph->block_count;
 	if( !m ) {
@@ -209,7 +209,7 @@ static void gc_measure_prepare_page( gc_pheader *ph ) {
 }
 
 // How the mark scans a live block: -1 by a layout, -2 not at all, or the index of the source its words count as.
-static int gc_measure_scan_kind( gc_pheader *ph, void *block, int *dyn_kind ) {
+GC_COLD static int gc_measure_scan_kind( gc_pheader *ph, void *block, int *dyn_kind ) {
 	*dyn_kind = -1;
 	if( !MEM_HAS_PTR(ph->page_kind) ) return -2;
 	if( ph->page_kind != MEM_KIND_DYNAMIC ) return 3;
@@ -236,7 +236,7 @@ static int gc_measure_scan_kind( gc_pheader *ph, void *block, int *dyn_kind ) {
 	return 6;
 }
 
-static void gc_measure_page_reach( gc_pheader *ph, gc_measure_totals *t ) {
+GC_COLD static void gc_measure_page_reach( gc_pheader *ph, gc_measure_totals *t ) {
 	for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
 		if( (ph->bmp[bid>>3] & (1<<(bid&7))) == 0 ) continue;
 		if( !gc_allocator_block_bytes(ph,bid) ) continue;
@@ -265,7 +265,7 @@ static void gc_measure_page_reach( gc_pheader *ph, gc_measure_totals *t ) {
 	}
 }
 
-static void gc_measure_page_tally( gc_pheader *ph, gc_measure_totals *t ) {
+GC_COLD static void gc_measure_page_tally( gc_pheader *ph, gc_measure_totals *t ) {
 	gc_measure_page *m = (gc_measure_page*)ph->measure;
 	int64 live = 0, old_bytes = 0;
 	for(int bid=gc_allocator_first_block(ph);bid<ph->block_count;bid++) {
@@ -337,7 +337,7 @@ static void gc_measure_page_tally( gc_pheader *ph, gc_measure_totals *t ) {
 }
 
 // Keeps this collection's marks as the old blocks of the next, and clears what the barrier recorded.
-static void gc_measure_page_keep( gc_pheader *ph ) {
+GC_COLD static void gc_measure_page_keep( gc_pheader *ph ) {
 	gc_measure_page *m = (gc_measure_page*)ph->measure;
 	int blocks = ph->block_count, bytes = (blocks + 7) >> 3;
 	if( m->prev_blocks != blocks ) {
@@ -366,14 +366,14 @@ static void gc_measure_page_keep( gc_pheader *ph ) {
 static gc_measure_totals gc_measure_last;
 static double gc_measure_walk;
 
-static void gc_measure_list( FILE *f, const char *key, int64 *values, int count ) {
+GC_COLD static void gc_measure_list( FILE *f, const char *key, int64 *values, int count ) {
 	fprintf(f,",%s=",key);
 	for(int i=0;i<count;i++)
 		fprintf(f,i ? ":%lld" : "%lld",(long long)values[i]);
 }
 
 /* With the world stopped, after the mark and before anything is finalized or freed. */
-static void gc_measure_after_mark( void ) {
+GC_COLD static void gc_measure_after_mark( void ) {
 	if( !gc_measure_level ) return;
 	double started = hl_sys_time();
 	gc_measure_totals *t = &gc_measure_last;
@@ -404,7 +404,7 @@ static void gc_measure_after_mark( void ) {
 }
 
 /* After the world restarts, still under the collector's lock. */
-static void gc_measure_report( void ) {
+GC_COLD static void gc_measure_report( void ) {
 	if( !gc_measure_level ) return;
 	FILE *f = gc_measure_out;
 	gc_measure_totals *t = &gc_measure_last;
