@@ -35,24 +35,22 @@ HL_PRIM bool hl_is_string_type( hl_type *t ) {
 	if( t == hl_string_type ) return t != NULL;
 	if( t == NULL || t->kind != HOBJ ) return false;
 	hl_type_obj *o = t->obj;
+	// Two fields are a stock String, in UTF-16; three, the last two unnamed, a UTF-8 one (byte length, cached hash).
 	bool valid_fields = o->nfields == 2
-		|| (o->nfields == 3 && o->fields[2].t->kind == HI32 && *o->fields[2].name == 0)
-		|| (o->nfields == 4 && o->fields[2].t->kind == HI32 && *o->fields[2].name == 0
-			&& o->fields[3].t->kind == HI32 && *o->fields[3].name == 0);
+		|| (o->nfields == 3 && *o->fields[1].name == 0 && o->fields[2].t->kind == HI32 && *o->fields[2].name == 0);
 	return o->super == NULL && valid_fields && ucmp(o->name,USTR("String")) == 0
 		&& o->fields[0].t->kind == HBYTES && o->fields[1].t->kind == HI32;
 }
 
-// Whether Strings carry the cached hash (vstring.hash): the registered String type has at least the third, unnamed field.
-// A field without a name has storage but no lookup entry, so reflection and dynamic access never see it.
+// Whether Strings carry the cached hash (vstring.hash). A field without a name has storage but no lookup entry, so
+// reflection and dynamic access never see it.
 HL_PRIM bool hl_string_hashes( void ) {
-	return hl_string_type != NULL && hl_string_type->obj->nfields >= 3;
+	return hl_string_is_utf8();
 }
 
-// Whether Strings store UTF-8 bytes with a cached byte length (vstring.byte_length): the registered String type has the
-// fourth, unnamed field.
+// Whether Strings store UTF-8 bytes, `length` counting them: the registered String type has three fields.
 HL_PRIM bool hl_string_is_utf8( void ) {
-	return hl_string_type != NULL && hl_string_type->obj->nfields == 4;
+	return hl_string_type != NULL && hl_string_type->obj->nfields == 3;
 }
 
 HL_PRIM void hl_register_string_type( hl_type *t ) {
@@ -60,19 +58,18 @@ HL_PRIM void hl_register_string_type( hl_type *t ) {
 }
 
 HL_PRIM vstring *hl_alloc_string( uchar *bytes, int length ) {
-	if( hl_string_type == NULL ) return NULL;
+	if( hl_string_type == NULL || hl_string_is_utf8() ) return NULL;
 	vstring *s = (vstring*)hl_alloc_obj(hl_string_type);
 	s->bytes = bytes;
 	s->length = length;
 	return s;
 }
 
-HL_PRIM vstring *hl_alloc_string_utf8( vbyte *bytes, int byte_length, int utf16_length ) {
+HL_PRIM vstring *hl_alloc_string_utf8( vbyte *bytes, int byte_length ) {
 	if( !hl_string_is_utf8() ) return NULL;
 	vstring *s = (vstring*)hl_alloc_obj(hl_string_type);
 	s->bytes = (uchar*)bytes;
-	s->length = utf16_length;
-	s->byte_length = byte_length;
+	s->length = byte_length;
 	return s;
 }
 static unsigned int hl_dynobj_mark_bits[1] = {

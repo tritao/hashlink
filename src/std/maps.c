@@ -308,19 +308,17 @@ static unsigned hl_hbhash_n( const uchar *key, int len ) {
 */
 static inline unsigned hl_hshash( vstring *s ) {
 	if( s == NULL ) return 0u;
-	if( s->t == hl_string_type && hl_string_type->obj->nfields >= 3 ) {
+	if( s->t == hl_string_type && hl_string_is_utf8() ) {
 		unsigned h = (unsigned)s->hash;
 		if( h == 0u ) {
-			h = hl_string_type->obj->nfields == 4
-				? hl_hbhash_bytes(s->bytes,s->byte_length)
-				: hl_hbhash_n(s->bytes,s->length);
+			h = hl_hbhash_bytes(s->bytes,s->length);
 			if( h == 0u ) h = 1u;
 			s->hash = (int)h;
 		}
 		return h;
 	}
-	if( s->t != NULL && s->t->kind == HOBJ && s->t->obj->nfields == 4 )
-		return hl_hbhash_bytes(s->bytes,s->byte_length);
+	if( s->t != NULL && s->t->kind == HOBJ && s->t->obj->nfields == 3 )
+		return hl_hbhash_bytes(s->bytes,s->length);
 	return hl_hbhash_n(s->bytes,s->length);
 }
 
@@ -328,7 +326,7 @@ static inline unsigned hl_hshash( vstring *s ) {
 static inline bool hl_hs_same_text( vstring *a, vstring *b ) {
 	if( a == NULL || b == NULL ) return false;
 	if( hl_string_is_utf8() )
-		return a->byte_length == b->byte_length && hl_bytes_eq((const unsigned char*)a->bytes,(const unsigned char*)b->bytes,(size_t)a->byte_length);
+		return a->length == b->length && hl_bytes_eq((const unsigned char*)a->bytes,(const unsigned char*)b->bytes,(size_t)a->length);
 	return a->length == b->length && hl_ustr_eq(a->bytes,b->bytes,a->length);
 }
 

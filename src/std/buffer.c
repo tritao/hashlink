@@ -152,7 +152,7 @@ static void hl_buffer_rec( hl_buffer *b, vdynamic *v, vlist *stack );
 
 static void hl_buffer_vstring( hl_buffer *b, vstring *s ) {
 	if( s == NULL || s->bytes == NULL ) return;
-	if( s->t != NULL && s->t->kind == HOBJ && s->t->obj->nfields == 4 ) {
+	if( s->t != NULL && s->t->kind == HOBJ && s->t->obj->nfields == 3 ) {
 		hl_buffer_cstr(b, (const char*)s->bytes);
 		return;
 	}
