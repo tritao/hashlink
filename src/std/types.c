@@ -35,38 +35,20 @@ HL_PRIM bool hl_is_string_type( hl_type *t ) {
 	if( t == hl_string_type ) return t != NULL;
 	if( t == NULL || t->kind != HOBJ ) return false;
 	hl_type_obj *o = t->obj;
-	// Two fields are a stock String, in UTF-16; three, the last two unnamed, a UTF-8 one (byte length, cached hash).
-	bool valid_fields = o->nfields == 2
-		|| (o->nfields == 3 && *o->fields[1].name == 0 && o->fields[2].t->kind == HI32 && *o->fields[2].name == 0);
-	return o->super == NULL && valid_fields && ucmp(o->name,USTR("String")) == 0
-		&& o->fields[0].t->kind == HBYTES && o->fields[1].t->kind == HI32;
-}
-
-// Whether Strings carry the cached hash (vstring.hash). A field without a name has storage but no lookup entry, so
-// reflection and dynamic access never see it.
-HL_PRIM bool hl_string_hashes( void ) {
-	return hl_string_is_utf8();
-}
-
-// Whether Strings store UTF-8 bytes, `length` counting them: the registered String type has three fields.
-HL_PRIM bool hl_string_is_utf8( void ) {
-	return hl_string_type != NULL && hl_string_type->obj->nfields == 3;
+	// UTF-8 bytes, their count and the cached hash. The last two are unnamed: they have storage but no lookup entry, so
+	// reflection and dynamic access never see them.
+	return o->super == NULL && o->nfields == 3 && ucmp(o->name,USTR("String")) == 0
+		&& o->fields[0].t->kind == HBYTES
+		&& *o->fields[1].name == 0 && o->fields[1].t->kind == HI32
+		&& *o->fields[2].name == 0 && o->fields[2].t->kind == HI32;
 }
 
 HL_PRIM void hl_register_string_type( hl_type *t ) {
 	if( hl_string_type == NULL && hl_is_string_type(t) ) hl_string_type = t;
 }
 
-HL_PRIM vstring *hl_alloc_string( uchar *bytes, int length ) {
-	if( hl_string_type == NULL || hl_string_is_utf8() ) return NULL;
-	vstring *s = (vstring*)hl_alloc_obj(hl_string_type);
-	s->bytes = bytes;
-	s->length = length;
-	return s;
-}
-
 HL_PRIM vstring *hl_alloc_string_utf8( vbyte *bytes, int byte_length ) {
-	if( !hl_string_is_utf8() ) return NULL;
+	if( hl_string_type == NULL ) return NULL;
 	vstring *s = (vstring*)hl_alloc_obj(hl_string_type);
 	s->bytes = (uchar*)bytes;
 	s->length = byte_length;

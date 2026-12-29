@@ -1185,22 +1185,6 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			if( d != out ) emit_mov(ctx,out,d,M_PTR);
 		}
 		return;
-	case OJitStringLength:
-		{
-			// Matches haxeon_runtime@__string_length: returns 0 if value == NULL, else value->length.
-			ereg str = a;
-			if( !IS_REG(str) ) { emit_mov(ctx,RTMP,str,M_PTR); str = RTMP; }
-			ereg d = IS_REG(out) ? out : get_tmp(M_I32);
-			EMIT(_TEST,str,str,M_PTR);
-			int jnull = jump_near(ctx,JEq);
-			emit_mov(ctx,d,MK_ADDR(REG_REG(str),(int)offsetof(vstring,length)),M_I32);
-			int jdone = jump_near(ctx,JAlways);
-			patch_jump_near(ctx,jnull);
-			emit_mov(ctx,d,MK_CONST(0),M_I32);
-			patch_jump_near(ctx,jdone);
-			if( d != out ) emit_mov(ctx,out,d,M_I32);
-		}
-		return;
 	case OJitAbs:
 		{
 			// Packed SSE masks need 16-byte alignment, including when AVX is disabled.

@@ -304,11 +304,11 @@ static unsigned hl_hbhash_n( const uchar *key, int len ) {
 /*
 	Maps keyed by String objects. The map keeps the String it was given, so listing the keys returns those Strings, and a
 	key that is the stored String itself matches without reading its code units. Its hash is computed once and kept in
-	the String when its type has room (hl_string_hashes). Strings are immutable, so a stored key never changes.
+	the String. Strings are immutable, so a stored key never changes.
 */
 static inline unsigned hl_hshash( vstring *s ) {
 	if( s == NULL ) return 0u;
-	if( s->t == hl_string_type && hl_string_is_utf8() ) {
+	if( s->t == hl_string_type ) {
 		unsigned h = (unsigned)s->hash;
 		if( h == 0u ) {
 			h = hl_hbhash_bytes(s->bytes,s->length);
@@ -317,17 +317,13 @@ static inline unsigned hl_hshash( vstring *s ) {
 		}
 		return h;
 	}
-	if( s->t != NULL && s->t->kind == HOBJ && s->t->obj->nfields == 3 )
-		return hl_hbhash_bytes(s->bytes,s->length);
-	return hl_hbhash_n(s->bytes,s->length);
+	return hl_hbhash_bytes(s->bytes,s->length);
 }
 
 // Another String with the same text; a null key only matches itself.
 static inline bool hl_hs_same_text( vstring *a, vstring *b ) {
 	if( a == NULL || b == NULL ) return false;
-	if( hl_string_is_utf8() )
-		return a->length == b->length && hl_bytes_eq((const unsigned char*)a->bytes,(const unsigned char*)b->bytes,(size_t)a->length);
-	return a->length == b->length && hl_ustr_eq(a->bytes,b->bytes,a->length);
+	return a->length == b->length && hl_bytes_eq((const unsigned char*)a->bytes,(const unsigned char*)b->bytes,(size_t)a->length);
 }
 
 typedef struct {

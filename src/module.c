@@ -939,7 +939,7 @@ static void append_type( char **p, hl_type *t ) {
 		append_type(p,t->tparam);
 		break;
 	case HOBJ:
-		// A String is `_STRING` whether or not it is a UTF-8 one, whose type has a third field (vstring.hash).
+		// A String is `_STRING`.
 		if( hl_is_string_type(t) ) {
 			append_type(p,&hlt_bytes);
 			append_type(p,&hlt_i32);
@@ -1374,7 +1374,7 @@ vdynamic *hl_module_build_constant( hl_module *m, hl_code *code, hl_constant *c 
 		memset(v,0,rt->size);
 		v->t = t;
 		{
-			bool utf8_string = hl_is_string_type(t) && t->obj->nfields == 3;
+			bool is_string = hl_is_string_type(t);
 			for(int i=0;i<c->nfields;i++) {
 				int idx = c->fields[i];
 				hl_type *ft = t->obj->fields[i].t;
@@ -1390,7 +1390,7 @@ vdynamic *hl_module_build_constant( hl_module *m, hl_code *code, hl_constant *c 
 					*(double*)addr = code->floats[idx];
 					break;
 				case HBYTES:
-					*(const void**)addr = (utf8_string && i == 0) ? (const void*)code->strings[idx] : (const void*)hl_get_ustring(code, idx);
+					*(const void**)addr = (is_string && i == 0) ? (const void*)code->strings[idx] : (const void*)hl_get_ustring(code, idx);
 					break;
 				case HTYPE:
 					*(hl_type**)addr = code->types + idx;

@@ -16,8 +16,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 typedef enum {
 	INTR_SQRT, INTR_ABS, INTR_FLOOR, INTR_CEIL,
-	INTR_SPAN_GET, INTR_SPAN_GET_U8, INTR_SPAN_GET_I8, INTR_SPAN_GET_U16, INTR_SPAN_GET_I16,
-	INTR_STRING_LENGTH
+	INTR_SPAN_GET, INTR_SPAN_GET_U8, INTR_SPAN_GET_I8, INTR_SPAN_GET_U16, INTR_SPAN_GET_I16
 } jit_intrinsic;
 typedef struct {
 	const char *library;
@@ -34,7 +33,6 @@ static const jit_intrinsic_entry jit_intrinsics[] = {
 	{ "haxeon_runtime", "__math_abs", INTR_ABS, 1, { M_F64 }, M_F64, false },
 	{ "haxeon_runtime", "__math_floor", INTR_FLOOR, 1, { M_F64 }, M_I32, true },
 	{ "haxeon_runtime", "__math_ceil", INTR_CEIL, 1, { M_F64 }, M_I32, true },
-	{ "haxeon_runtime", "__string_length", INTR_STRING_LENGTH, 1, { M_PTR }, M_I32, false },
 	{ "std", "span_get_u8", INTR_SPAN_GET_U8, 2, { M_PTR, M_I32 }, M_I32, false },
 	{ "std", "span_get_i8", INTR_SPAN_GET_I8, 2, { M_PTR, M_I32 }, M_I32, false },
 	{ "std", "span_get_u16", INTR_SPAN_GET_U16, 2, { M_PTR, M_I32 }, M_I32, false },
