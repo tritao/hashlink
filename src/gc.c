@@ -239,7 +239,7 @@ static void gc_young_before_full_mark( void );
 static void gc_young_after_full_mark( void );
 static void gc_young_init( void );
 // gc_young.c: turning young collections on and off at run time, where they pay (gc_young_auto).
-static bool gc_young_auto, gc_young_auto_on, gc_young_auto_want_off;
+static bool gc_young_auto, gc_young_auto_on, gc_young_auto_want_off, gc_young_auto_kept;
 static void gc_young_auto_init( void );
 static void gc_young_auto_before_full( void );
 static void gc_young_auto_note_full( double started, double ended );
@@ -5241,6 +5241,7 @@ DEFINE_PRIM(_VOID, gc_set_evacuation_sparsity, _F64);
 DEFINE_PRIM(_F64, gc_get_evacuation_sparsity, _NO_ARG);
 DEFINE_PRIM(_BOOL, gc_set_concurrent_mark, _BOOL);
 DEFINE_PRIM(_BOOL, gc_get_concurrent_mark, _NO_ARG);
+DEFINE_PRIM(_BOOL, gc_keep_young, _NO_ARG);
 DEFINE_PRIM(_VOID, gc_detailed_stats, _REF(_F64) _REF(_F64) _REF(_F64) _REF(_F64));
 DEFINE_PRIM(_VOID, gc_dump_memory, _BYTES);
 DEFINE_PRIM(_VOID, gc_census_start, _I32);

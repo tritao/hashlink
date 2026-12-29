@@ -583,7 +583,7 @@ static void gc_young_auto_allow( void ) {
 }
 
 static void gc_young_auto_init( void ) {
-	gc_young_auto = gc_young_auto_on = gc_young_auto_want_on = gc_young_auto_want_off = false;
+	gc_young_auto = gc_young_auto_on = gc_young_auto_want_on = gc_young_auto_want_off = gc_young_auto_kept = false;
 	gc_young_auto_costly = gc_young_auto_fulls = 0;
 	gc_young_auto_needed = 4;
 	gc_young_auto_jit = gc_young_jit_decided = false;
@@ -665,7 +665,7 @@ static void gc_young_auto_before_full( void ) {
 		if( gc_young_auto_on && (gc_young_auto_fulls & 3) == 0 ) gc_young_auto_want_off = true;
 	}
 	if( gc_young_auto_on ) {
-		bool unprofitable = !gc_young_auto_test && gc_young_auto_unprofitable();
+		bool unprofitable = !gc_young_auto_test && !gc_young_auto_kept && gc_young_auto_unprofitable();
 		if( unprofitable && gc_young_auto_needed < 64 ) gc_young_auto_needed *= 2;
 		if( unprofitable || gc_young_auto_want_off || gc_young_auto_barred ) {
 			gc_young_auto_switch(false);
@@ -706,6 +706,24 @@ static bool gc_young_auto_full_due( void ) {
 	if( !gc_young_auto_test && gc_young_auto_collections >= 2 && gc_young_auto_unprofitable() ) return true;
 	return gc_young_auto_barred || gc_young_auto_want_off || gc_young_auto_collections >= GC_YOUNG_AUTO_CYCLE
 		|| gc_young_old_growth > trigger / GC_YOUNG_AUTO_GROWTH;
+}
+
+/* A process that knows its collections are worth taking young, whatever the automatic collections cost, such as a
+ * compile server, which keeps its session alive and collects between requests: young collections are turned on at a full
+ * collection made now, and stay on. A full one then comes as with HL_GC_YOUNG=1, once what was promoted passes the trigger.
+ * Whether they are on: not where the program's code or settings cannot take them (gc_young_auto), and not with concurrent
+ * marking on, which the caller turns off first. */
+HL_PRIM bool hl_gc_keep_young( void ) {
+	gc_global_lock(true);
+	if( gc_young_auto && !gc_young_auto_barred && !gc_cm_enabled ) {
+		gc_young_auto_kept = true;
+		gc_young_auto_want_on = true;
+		gc_young_auto_want_off = false;
+		gc_major();
+	}
+	bool on = gc_young_enabled;
+	gc_global_lock(false);
+	return on;
 }
 
 HL_API void hl_gc_undeclared_natives( void ) {
@@ -828,8 +846,8 @@ HL_API void hl_gc_native_library( const char *name, bool barrier_stores ) {
 
 // Whether the old blocks kept since the last full collection call for one now.
 static bool gc_young_full_due( void ) {
-	if( gc_young_auto_on ) return gc_young_auto_full_due();
-	if( gc_young_off_by ) return true;
+	if( gc_young_auto_on && !gc_young_auto_kept ) return gc_young_auto_full_due();
+	if( gc_young_off_by || (gc_young_auto_on && gc_young_auto_barred) ) return true;
 	double ratio = gc_live_ratio > 0 ? gc_live_ratio : 0.5;
 	int64 limit = (int64)(gc_young_live_after_full * ratio);
 	if( limit < gc_min_trigger_bytes ) limit = gc_min_trigger_bytes;
