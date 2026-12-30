@@ -214,6 +214,11 @@ struct _gc_pheader {
 #define GC_STRESS		HL_GC_FLAG_STRESS
 
 static int gc_flags = 0;
+hl_alloc_block_state hl_alloc_blocked = {{0}};
+// Call after every change of gc_flags.
+static void gc_flags_changed( void ) {
+	hl_alloc_blocked.why[HL_ALLOC_BLOCKED_FLAGS] = (gc_flags & (HL_GC_FLAG_PROFILE|HL_GC_FLAG_FORCE_MAJOR|HL_GC_FLAG_STRESS)) != 0;
+}
 static gc_pheader *gc_level1_null[1<<GC_LEVEL1_BITS] = {NULL};
 static gc_pheader **hl_gc_page_map[1<<GC_LEVEL0_BITS] = {NULL};
 static gc_pheader *gc_free_pheaders = NULL;
@@ -1027,6 +1032,7 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 		// the collecting thread publishes its own context here: gc_global_lock does not on the uncontended path
 		if( current_thread ) gc_save_context(current_thread,GC_CALLER_FRAME(&b));
 		gc_threads.stopping_world = true;
+		hl_alloc_blocked.why[HL_ALLOC_BLOCKED_WORLD] = 1;
 		// The flag is stored before a thread's count is read, as hl_blocking stores the count before it reads the flag:
 		// then one of the two sees the other's store, and no thread leaves a blocking section unseen.
 		gc_full_fence();
@@ -1068,7 +1074,10 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 		// releasing global lock will release all threads; a collection inside an exclusive section leaves them stopped. A
 		// thread leaving a blocking section reads the flag without the lock: what the pause wrote is published first.
 		gc_release_fence();
-		if( gc_exclusive_depth == 0 ) gc_threads.stopping_world = false;
+		if( gc_exclusive_depth == 0 ) {
+			gc_threads.stopping_world = false;
+			hl_alloc_blocked.why[HL_ALLOC_BLOCKED_WORLD] = 0;
+		}
 		// The caller releases the lock right after; only GC_PROFILE output, a debug build's, can wait in between.
 		hl_prof_no_wait(false);
 	}
@@ -1376,12 +1385,14 @@ GC_COLD HL_PRIM void hl_gc_census_start( int every ) {
 	gc_global_lock(true);
 	gc_census_every = every < 0 ? 0 : every;
 	gc_census_on = true;
+	hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CENSUS] = 1;
 	gc_global_lock(false);
 }
 
 GC_COLD HL_PRIM void hl_gc_census_stop( void ) {
 	gc_global_lock(true);
 	gc_census_on = false;
+	hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CENSUS] = 0;
 	gc_global_lock(false);
 }
 
@@ -1482,6 +1493,7 @@ GC_COLD HL_PRIM void hl_gc_census_dump( const char *filename ) {
 
 HL_API void hl_gc_set_profile_allocation_callback( void (*callback)(hl_type*,int,int,void*) ) {
 	gc_profile_allocation_callback = callback;
+	hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CALLBACK] = callback != NULL;
 }
 
 // Bytes and blocks each owner class allocated since the last collection. Kept with allocation buffers or without.
@@ -1494,7 +1506,6 @@ HL_API bool hl_jit_alloc_supported( void ) { return false; }
 HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) { (void)type; (void)data; return false; }
 #endif
 #ifdef GC_TLAB
-#define GC_TLAB_ALLOWED(value, mask, bytes) && (((uint64)(value) & (mask)) == 0)
 // Shared policy for the ordinary allocator and its thin, ready-slot entry.
 static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 #ifdef HL_GC_LINES
@@ -1506,8 +1517,10 @@ static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 		// While a collection stops the world, a thread that allocates blocks on the slow path's lock, as compiled code's
 		// inline allocation does on the same flag, rather than at its next buffer refill. The collecting thread holds the
 		// lock and keeps its buffers.
-		if( th && th->gc_tlab HL_TLAB_POLICY(GC_TLAB_ALLOWED)
-			&& (!gc_threads.stopping_world || th->gc_blocking)
+		if( th && th->gc_tlab && (!hl_alloc_blocked.any
+			// A blocking thread is not waited for, so a stopping world alone does not hold it.
+			|| (th->gc_blocking && !(hl_alloc_blocked.why[HL_ALLOC_BLOCKED_FLAGS] | hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CENSUS]
+				| hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CALLBACK] | hl_alloc_blocked.why[HL_ALLOC_BLOCKED_TRACK])))
 		) return th;
 	}
 	return NULL;
@@ -3724,6 +3737,7 @@ GC_COLD static void hl_gc_init() {
 		gc_flags |= GC_PROFILE_MEM;
 	if( getenv("HL_DUMP_MEMORY") )
 		gc_flags |= GC_DUMP_MEM;
+	gc_flags_changed();
 	const char *free_verify = getenv("HL_GC_FREE_VERIFY");
 	if( free_verify ) gc_free_verify = atoi(free_verify);
 	// HL_GC_MIN_TRIGGER=<bytes>: the least allocation between two major collections (default 64 MB, or less: gc_small_triggers).
@@ -4736,6 +4750,7 @@ HL_API int hl_gc_get_flags() {
 
 HL_API void hl_gc_set_flags( int f ) {
 	gc_flags = f | (gc_flags & GC_STRESS);
+	gc_flags_changed();
 }
 
 HL_API void hl_set_thread_flags( int flags, int mask ) {
@@ -4748,6 +4763,7 @@ GC_COLD HL_API void hl_gc_profile( bool b ) {
 		gc_flags |= GC_PROFILE;
 	else
 		gc_flags &= GC_PROFILE;
+	gc_flags_changed();
 }
 
 static FILE *fdump;
@@ -5273,7 +5289,7 @@ DEFINE_PRIM(_VOID, set_thread_flags, _I32 _I32);
 #define GC_JIT_COLD
 #endif
 
-// They share HL_TLAB_POLICY so runtime policy and generated guards stay in sync.
+// Their guard is the word the ordinary allocator tests, so runtime policy and generated code stay in sync.
 HL_API GC_JIT_COLD bool hl_jit_box_prepare(hl_type *type, hl_jit_alloc_data *data) {
 #ifdef GC_JIT_INLINE_ALLOC
 	if(type->kind != HI32 || type->gc_owner != NULL || sizeof(vdynamic) != 16) return false;

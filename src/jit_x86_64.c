@@ -1524,8 +1524,8 @@ static void emit_small_alloc(code_ctx *ctx, ereg out, hl_jit_alloc_data *data, i
 	EMIT(_CMP,RTMP,MK_CONST(0),M_PTR); refs[nrefs++] = alloc_branch(ctx,JEq);
 	emit_mov(ctx,RTMP,MK_ADDR(R11,(int)offsetof(hl_thread_info,gc_tlab)),M_PTR);
 	EMIT(_CMP,RTMP,MK_CONST(0),M_PTR); refs[nrefs++] = alloc_branch(ctx,JEq);
+	// An empty slot has cur == end == NULL, so the limit check below also rejects it.
 	emit_mov(ctx,dst,MK_ADDR(R11,data->slot_offset),M_PTR);
-	EMIT(_CMP,dst,MK_CONST(0),M_PTR); refs[nrefs++] = alloc_branch(ctx,JEq);
 	EMIT(ADD,dst,MK_CONST(data->block),M_PTR);
 	EMIT(_CMP,dst,MK_ADDR(R11,data->slot_offset+HL_WSIZE),M_PTR);
 	refs[nrefs++] = alloc_branch(ctx,JUGt);

@@ -3,24 +3,14 @@
 #include "hl.h"
 #include <string.h>
 
-// Shared flag values let generated C test immediate masks after descriptor validation.
+// gc_flags values that keep allocations on the full path.
 #define HL_GC_FLAG_PROFILE 1
 #define HL_GC_FLAG_FORCE_MAJOR 8
 #define HL_GC_FLAG_STRESS 32
 
-/* The collector, JIT descriptors and generated C share the same ordered guard list.
-   Only gc.c expands the private variable names. Compiled code also polls for a safepoint. */
-#ifdef HL_TRACK_ENABLE
-#define HL_TLAB_TRACK(X) X(hl_track.flags, HL_TRACK_ALLOC, unsigned int)
-#else
-#define HL_TLAB_TRACK(X)
-#endif
-#define HL_TLAB_POLICY(X) \
-	X(gc_flags, HL_GC_FLAG_PROFILE|HL_GC_FLAG_FORCE_MAJOR|HL_GC_FLAG_STRESS, unsigned int) \
-	X(gc_census_on, 1, unsigned char) \
-	X(gc_profile_allocation_callback, ~(uint64)0, uintptr_t) \
-	HL_TLAB_TRACK(X)
-#define HL_TLAB_COMPILED(X) HL_TLAB_POLICY(X) X(gc_threads.stopping_world, 1, unsigned char)
+/* The guards of a JIT descriptor. The policy flags, allocation tracking and a stopping world (compiled code's
+   safepoint poll) are all gathered into `hl_alloc_blocked`, so the fast path tests one word. */
+#define HL_TLAB_COMPILED(X) X(hl_alloc_blocked.any, ~(uint64)0, uint64)
 
 #define COUNT_GUARD(value,bits,T) + 1
 enum { HL_TLAB_GUARD_COUNT = 0 HL_TLAB_COMPILED(COUNT_GUARD) };
@@ -64,10 +54,7 @@ static HL_INLINE void *hl_inline_alloc_prefix( const hl_jit_alloc_data *d, hl_ty
 	hl_type *type = d->type;
 	if( TLAB_UNLIKELY(!type || block != (size_t)d->block || block < HL_WSIZE || initialized > block - HL_WSIZE) )
 		return hl_alloc_obj(t);
-	const hl_jit_alloc_guard *g = d->guards;
-#define CHECK_GUARD(value,bits,T) if( TLAB_UNLIKELY(*(volatile T*)g->address & (bits)) ) return hl_jit_alloc_slow(t); g++;
-	HL_TLAB_COMPILED(CHECK_GUARD)
-#undef CHECK_GUARD
+	if( TLAB_UNLIKELY(hl_alloc_blocked.any) ) return hl_jit_alloc_slow(t);
 	if( TLAB_UNLIKELY(!d->runtime->allocation_ready) ) return hl_jit_alloc_slow(t);
 	hl_thread_info *th = *(hl_thread_info**)((unsigned char*)__builtin_thread_pointer() + d->tls_offset);
 	if( TLAB_UNLIKELY(!th || !th->gc_tlab) ) return hl_jit_alloc_slow(t);

@@ -97,6 +97,7 @@ GC_COLD static void gc_cards_init( void ) {
 	if( stress && atoll(stress) > 0 ) {
 		gc_stress_every = gc_stress_left = atoll(stress);
 		gc_flags |= GC_STRESS;
+		gc_flags_changed();
 	}
 	if( !gc_cards_enabled ) return;
 	gc_cards_test_drop = getenv("HL_GC_CARDS_TEST_DROP");

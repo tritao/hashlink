@@ -752,6 +752,15 @@ HL_API vdynamic *hl_alloc_dynamic( hl_type *t );
 
 HL_API vdynamic *hl_alloc_dynbool( bool b );
 HL_API vdynamic *hl_alloc_obj( hl_type *t );
+// Non-zero while small allocations must leave the thread's buffers: compiled code and the collector's fast
+// path test `any` alone. Each reason has its own byte, so the code setting one needs no lock against another.
+enum { HL_ALLOC_BLOCKED_FLAGS, HL_ALLOC_BLOCKED_CENSUS, HL_ALLOC_BLOCKED_CALLBACK, HL_ALLOC_BLOCKED_TRACK, HL_ALLOC_BLOCKED_WORLD };
+typedef union {
+	volatile unsigned char why[8];
+	volatile uint64 any;
+} hl_alloc_block_state;
+HL_API hl_alloc_block_state hl_alloc_blocked;
+
 // Private JIT/runtime contract. The descriptor belongs to one compiled function.
 typedef struct {
 	void *address;

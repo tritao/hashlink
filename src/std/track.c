@@ -198,6 +198,7 @@ HL_PRIM void hl_track_init() {
 	char *env = getenv("HL_TRACK");
 	if( env )
 		hl_track.flags = atoi(env);
+	hl_alloc_blocked.why[HL_ALLOC_BLOCKED_TRACK] = (hl_track.flags & HL_TRACK_ALLOC) != 0;
 	hl_track.on_alloc = on_alloc;
 	hl_track.on_cast = on_cast;
 	hl_track.on_dynfield = on_dynfield;
@@ -277,6 +278,7 @@ HL_PRIM void hl_track_set_bits( int flags, bool thread ) {
 		if( t ) t->flags = (t->flags & ~(HL_TRACK_MASK<<HL_TREAD_TRACK_SHIFT)) | ((flags & HL_TRACK_MASK) << HL_TREAD_TRACK_SHIFT);
 	} else {
 		hl_track.flags = (hl_track.flags & ~HL_TRACK_MASK) | (flags & HL_TRACK_MASK);
+		hl_alloc_blocked.why[HL_ALLOC_BLOCKED_TRACK] = (hl_track.flags & HL_TRACK_ALLOC) != 0;
 	}
 #	endif
 }
