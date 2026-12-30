@@ -58,6 +58,11 @@
 // ============================================================================
 
 void hl_jit_init_regs( regs_config *cfg ) {
+	const char *option = getenv("HL_JIT_REGOPT");
+	const int supported = JIT_REGOPT_CALL_SAVE | JIT_REGOPT_LOOP_PHI |
+		JIT_REGOPT_NORET | JIT_REGOPT_LOOP_CONST;
+	cfg->regopt = option ? (int)strtol(option,NULL,0) & supported : supported;
+
 	// Integer registers.
 	// X15/X16/X17 reserved as backend-private temporaries. X16/X17 are the
 	// linker IP0/IP1 (the Apple dynamic linker may clobber them at indirect
@@ -460,33 +465,52 @@ static void emit_mov( code_ctx *ctx, ereg dst, ereg src, emit_mode mode ) {
 
 // ----------------------------------------------------------------------------
 // LOAD_CONST: integer immediate or floating constant.
-// Float constants need the literal pool (Phase 4). For Phase 2 only ints.
+// Uses single-instruction FMOV Dd/Sd, XZR/WZR for exact +0.0 and FMOV #imm8
+// for ARMv8-A 8-bit FP immediates before falling back to the literal pool.
 // ----------------------------------------------------------------------------
+static void emit_load_fp_const( code_ctx *ctx, Arm64FpReg fp_dst, uint64_t value, emit_mode mode ) {
+	bool is_f32 = (mode == M_F32);
+	uint64_t bits = is_f32 ? (uint64_t)(uint32_t)value : value;
+	if( bits == 0 ) {
+		// Exact +0.0 only (-0.0 has sign bit set and falls through to literal pool).
+		// FMOV Sd, WZR (sf=0, type=0, rmode=0, opc=7) / FMOV Dd, XZR (sf=1, type=1, rmode=0, opc=7).
+		encode_int_fcvt(ctx, is_f32 ? 0 : 1, 0, is_f32 ? 0 : 1, 0, 7, XZR, fp_dst);
+		return;
+	}
+	int imm8;
+	if( is_f32 ? encode_fp_imm8_f32((uint32_t)bits, &imm8) : encode_fp_imm8_f64(bits, &imm8) ) {
+		encode_fp_mov_imm(ctx, is_f32 ? 0 : 1, imm8, fp_dst);
+		return;
+	}
+	// Float constants not representable as FMOV immediates live in the literal pool:
+	// ADRP+LDR into the FP reg. jit_emit.c packs F32 constants into the low 32 bits
+	// of `value` with the upper 32 bits zeroed, so we use size=2 for F32 and size=3 for F64.
+	int adrp_pos = byte_count(ctx->code);
+	int size = is_f32 ? 2 : 3;
+	encode_adrp(ctx, 0, 0, ARM_TMP1);                              // ADRP X16, page
+	// LDR Sd|Dd, [X16, #lo12]   V=1, opc=01, imm12=placeholder
+	encode_ldr_str_imm(ctx, size, 1, 1, 0, ARM_TMP1, (Arm64Reg)fp_dst);
+	alloc_const(ctx, value, adrp_pos);
+}
+
 static void emit_load_const( code_ctx *ctx, ereg out, uint64_t value, emit_mode mode ) {
 	if( REG_KIND(out) != R_REG ) {
-		// emit-into-memory: load the bit pattern into ARM_TMP1 and store as the
-		// requested width.  For floats we treat the FP constant's bit pattern as
-		// an integer — the resulting STR writes the same bytes a FP STR would.
+		// emit-into-memory: store XZR/WZR directly for zero, else load the bit
+		// pattern into ARM_TMP1 and store as the requested width.
 		emit_mode store_mode = is_fp_mode(mode) ? (mode == M_F32 ? M_I32 : M_PTR) : mode;
-		load_immediate(ctx, (int64_t)value, ARM_TMP1, sf_for(store_mode) == 1);
 		Arm64Reg base = gpr_id(out);
 		int offs = REG_VALUE(out);
+		uint64_t mask = sf_for(store_mode) ? value : (uint64_t)(uint32_t)value;
+		if( mask == 0 ) {
+			emit_ld_st(ctx, /*is_load=*/false, store_mode, XZR, base, offs);
+			return;
+		}
+		load_immediate(ctx, (int64_t)value, ARM_TMP1, sf_for(store_mode) == 1);
 		emit_ld_st(ctx, /*is_load=*/false, store_mode, ARM_TMP1, base, offs);
 		return;
 	}
 	if( is_fp_mode(mode) ) {
-		// Float constants live in the literal pool: ADRP+LDR into the FP reg.
-		// jit_emit.c packs F32 constants into the low 32 bits of `value` with
-		// the upper 32 bits zeroed, so we must use the matching width-encoding
-		// (size=2 → LDR Sd, ...). Loading 8 bytes would pull the zero high
-		// half into D and yield a subnormal double when read as F64.
-		Arm64FpReg fp_dst = fpr_id(out);
-		int adrp_pos = byte_count(ctx->code);
-		int size = (mode == M_F32) ? 2 : 3;
-		encode_adrp(ctx, 0, 0, ARM_TMP1);                              // ADRP X16, page
-		// LDR Sd|Dd, [X16, #lo12]   V=1, opc=01, imm12=placeholder
-		encode_ldr_str_imm(ctx, size, 1, 1, 0, ARM_TMP1, (Arm64Reg)fp_dst);
-		alloc_const(ctx, value, adrp_pos);
+		emit_load_fp_const(ctx, fpr_id(out), value, mode);
 		return;
 	}
 	load_immediate(ctx, (int64_t)value, gpr_id(out), sf_for(mode) == 1);
@@ -724,11 +748,7 @@ static Arm64FpReg materialize_fpr( code_ctx *ctx, ereg src, emit_mode mode, Arm6
 		return tmp;
 	}
 	if( REG_KIND(src) == R_CONST ) {
-		// FP constants always live in the literal pool.
-		int adrp_pos = byte_count(ctx->code);
-		encode_adrp(ctx, 0, 0, ARM_TMP1);
-		encode_ldr_str_imm(ctx, 3, 1, 1, 0, ARM_TMP1, (Arm64Reg)tmp);
-		alloc_const(ctx, (uint64_t)REG_VALUE(src), adrp_pos);
+		emit_load_fp_const(ctx, tmp, (uint64_t)REG_VALUE(src), mode);
 		return tmp;
 	}
 	jit_error("aarch64 materialize_fpr: unsupported operand kind");
@@ -1059,14 +1079,14 @@ static void emit_array_or_span_op( code_ctx *ctx, int op, ereg out_e, ereg array
 	}
 	int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_refs, branch_pos);
 	int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_refs, ctx->cur_bc_op);
-	emit_ld_st_ex(ctx, /*is_load=*/true, M_PTR, ARM_TMP1, array, data_offset, index);
 	if( op == OJitArrayCheck ) {
-		if( REG_KIND(out_e) == R_REG )
-			emit_mov_gpr(ctx, gpr_id(out_e), ARM_TMP1, 1);
-		else
+		Arm64Reg dst = (REG_KIND(out_e) == R_REG) ? gpr_id(out_e) : ARM_TMP1;
+		emit_ld_st_ex(ctx, /*is_load=*/true, M_PTR, dst, array, data_offset, index);
+		if( REG_KIND(out_e) != R_REG )
 			emit_mov(ctx, out_e, R(ARM_TMP1), M_PTR);
 		return;
 	}
+	emit_ld_st_ex(ctx, /*is_load=*/true, M_PTR, ARM_TMP1, array, data_offset, index);
 	if( !span )
 		encode_add_sub_imm(ctx, 1, 0, 0, 0, HL_WSIZE, ARM_TMP1, ARM_TMP1); // varray header word
 	int size, V = 0, opc = 1, S;
@@ -1236,6 +1256,10 @@ static void emit_store( code_ctx *ctx, einstr *e ) {
 			Arm64Reg tmp = (base == ARM_TMP1) ? ARM_TMP2 : ARM_TMP1;
 			emit_mode int_mode = (e->mode == M_F32) ? M_I32 : M_PTR;
 			if( REG_KIND(e->b) == R_CONST ) {
+				if( REG_VALUE(e->b) == 0 ) {
+					emit_ld_st_ex(ctx, false, int_mode, XZR, base, offs, (Arm64Reg)-1);
+					return;
+				}
 				load_immediate(ctx, (int64_t)REG_VALUE(e->b), tmp, sf_for(int_mode) == 1);
 			} else if( REG_KIND(e->b) == R_REG_PTR ) {
 				// Spilled FP vreg: load via emit_ld_st_ex so the offset-temp picker
@@ -1251,6 +1275,8 @@ static void emit_store( code_ctx *ctx, einstr *e ) {
 	int reg_t;
 	if( REG_KIND(e->b) == R_REG && REG_VALUE(e->b) == 0 ) {
 		reg_t = gpr_id(e->b);
+	} else if( REG_KIND(e->b) == R_CONST && REG_VALUE(e->b) == 0 ) {
+		reg_t = XZR;
 	} else {
 		Arm64Reg tmp = (base == ARM_TMP1) ? ARM_TMP2 : ARM_TMP1;
 		if( REG_KIND(e->b) == R_REG ) {
