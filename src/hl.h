@@ -780,6 +780,8 @@ HL_API void *hl_gc_owner_of( void *block );
 
 HL_API bool hl_jit_alloc_supported( void );
 HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data);
+HL_API bool hl_c_alloc_supported( void );
+HL_API bool hl_c_alloc_prepare(hl_type *type, hl_jit_alloc_data *data);
 HL_API bool hl_jit_box_prepare(hl_type *type, hl_jit_alloc_data *data);
 HL_API vdynamic *hl_jit_box_slow(hl_type *type);
 HL_API vdynamic *hl_jit_alloc_slow(hl_type *type);
@@ -918,8 +920,10 @@ typedef struct _hl_tls hl_tls;
 
 HL_API hl_thread *hl_thread_start( void *callback, void *param, bool withGC );
 HL_API hl_thread *hl_thread_current( void );
+#ifndef HLC_H
 /* Names a thread for debuggers, crash dumps and profiler captures. */
 HL_API void hl_thread_set_name( hl_thread *t, const char *name );
+#endif
 HL_API void hl_thread_yield(void);
 HL_API void hl_register_thread( void *stack_top );
 HL_API void hl_unregister_thread( void );
@@ -951,8 +955,10 @@ HL_API void hl_tls_set( hl_tls *l, void *value );
 HL_API void *hl_tls_get( hl_tls *l );
 HL_API void hl_tls_free( hl_tls *l );
 
+#ifndef HLC_H
 HL_API void *hl_atomic_load_ptr( void **address );
 HL_API void *hl_atomic_store_ptr( void **address, void *value );
+#endif
 
 // ----------------------- ALLOC --------------------------------------------------
 

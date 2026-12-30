@@ -287,8 +287,9 @@ static bool gc_plausible_type( hl_type *t );
 
 static gc_pheader *gc_alloc_page( int size, int kind, int block_count );
 static void gc_free_page( gc_pheader *page );
-// Signalled after a collection for the sweeper thread to sweep the empty pages (gc_sweeper_main); NULL: the pause sweeps.
-static hl_semaphore *gc_sweeper_ready = NULL;
+// Enabled by default (HL_GC_SWEEPER=0 sweeps in the pause); spawned lazily on first gc_wake_sweeper().
+static bool gc_sweeper_enabled = false;
+static void gc_wake_sweeper( void );
 // Set by hl_gc_major: a collection asked for explicitly gives the empty pages back before it returns.
 static bool gc_sweep_in_pause = false;
 // Set under the GC lock for automatic collections eligible for lazy page release.
@@ -364,10 +365,8 @@ static HL_INLINE int gc_load_acquire( volatile int *flag ) {
 #endif
 // The largest object compiled code allocates inline (five words on 64 bits).
 #	define GC_JIT_INLINE_MAX	(5 * (int)sizeof(void*))
-#if defined(__x86_64__) || defined(_M_X64)
 # define GC_ALLOC_FAST_SUPPORTED
 static bool gc_alloc_fast = true;
-#endif
 /*
 	Free blocks are found in runs, and after a few collections most runs are short: one run per refill made a thread take
 	the global lock for every few allocations. A refill that gets a short run also reserves further runs of pages that
@@ -578,12 +577,15 @@ static int gc_owner_class_register( void *owner ) {
 
 static hl_threads_info gc_threads;
 
-#if defined(__linux__) && !defined(__ANDROID__) && defined(__GNUC__)
+#if defined(HL_THREADS) && defined(__linux__) && !defined(__ANDROID__) && defined(__GNUC__)
 // The VM is linked in at startup, so the cheap initial-exec TLS model applies and each allocation skips __tls_get_addr.
-HL_THREAD_STATIC_VAR hl_thread_info *current_thread __attribute__((tls_model("initial-exec")));
+__attribute__((visibility("default"), tls_model("initial-exec"))) HL_THREAD_VAR hl_thread_info *hl_gc_current_thread;
+#elif !defined(HL_WIN) && (defined(HL_GCC) || defined(HL_CLANG))
+__attribute__((visibility("default"))) HL_THREAD_VAR hl_thread_info *hl_gc_current_thread;
 #else
-HL_THREAD_STATIC_VAR hl_thread_info *current_thread;
+HL_THREAD_VAR hl_thread_info *hl_gc_current_thread;
 #endif
+#define current_thread hl_gc_current_thread
 
 #ifdef GC_TLAB
 // Takes the calling thread's batch of freed blocks in; the caller holds the global lock.
@@ -1504,6 +1506,8 @@ static int64 gc_class_allocations[GC_PAGE_CLASSES];
 // Without allocation buffers (GC_DEBUG, GC_MEMCHK, no threads) compiled code always allocates through the collector.
 HL_API bool hl_jit_alloc_supported( void ) { return false; }
 HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) { (void)type; (void)data; return false; }
+HL_API bool hl_c_alloc_supported( void ) { return false; }
+HL_API bool hl_c_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) { (void)type; (void)data; return false; }
 #endif
 #ifdef GC_TLAB
 // Shared policy for the ordinary allocator and its thin, ready-slot entry.
@@ -1534,7 +1538,6 @@ static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 #	define GC_JIT_INLINE_ALLOC
 #endif
 
-#ifdef GC_JIT_INLINE_ALLOC
 static void gc_tlab_describe_guards( hl_jit_alloc_data *data ) {
 #define ADD_GUARD(value,bits,T) { \
 	hl_jit_alloc_guard *g = &data->guards[data->nguards++]; \
@@ -1542,19 +1545,8 @@ static void gc_tlab_describe_guards( hl_jit_alloc_data *data ) {
 	HL_TLAB_COMPILED(ADD_GUARD)
 #undef ADD_GUARD
 }
-#endif
 
-/** Whether compiled code can allocate inline on this target (see GC_JIT_INLINE_ALLOC). */
-HL_API bool hl_jit_alloc_supported( void ) {
-#ifdef GC_JIT_INLINE_ALLOC
-	return true;
-#else
-	return false;
-#endif
-}
-
-HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
-#ifdef GC_JIT_INLINE_ALLOC
+static bool gc_tlab_alloc_prepare( hl_type *type, hl_jit_alloc_data *data, bool require_static_tls ) {
 	if(type->kind != HOBJ) return false;
 	hl_runtime_obj *rt = hl_get_obj_rt(type); // Layout only: methods remain lazy.
 	// Compiled code zeroes the block word by word, so only the original classes (up to five words) are allocated inline.
@@ -1569,9 +1561,15 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
 	int part = GC_FIXED_PART(rounded);
 	data->block = GC_SIZES[part];
 #endif
-	intptr_t tls = (intptr_t)((uintptr_t)&current_thread - (uintptr_t)__builtin_thread_pointer());
-	if(tls < (-2147483647-1) || tls > 2147483647) return false;
-	data->tls_offset = (int)tls;
+#ifdef HL_TLAB_STATIC_TLS
+	{
+		intptr_t tls = (intptr_t)((uintptr_t)&current_thread - (uintptr_t)__builtin_thread_pointer());
+		if(tls < (-2147483647-1) || tls > 2147483647) return false;
+		data->tls_offset = (int)tls;
+	}
+#else
+	if( require_static_tls ) return false;
+#endif
 	// An owner's objects live in the owner's pages, so they use that owner's slots. The class is fixed when the module
 	// registers, before it is compiled. Without a class of its own the type allocates through the helper.
 	int oc = 0;
@@ -1586,10 +1584,33 @@ HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
 #endif
 	gc_tlab_describe_guards(data);
 	return true;
+}
+
+/** Whether JIT-compiled code can allocate inline on this target (see GC_JIT_INLINE_ALLOC). */
+HL_API bool hl_jit_alloc_supported( void ) {
+#ifdef GC_JIT_INLINE_ALLOC
+	return true;
+#else
+	return false;
+#endif
+}
+
+HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
+#ifdef GC_JIT_INLINE_ALLOC
+	return gc_tlab_alloc_prepare(type, data, true);
 #else
 	(void)type; (void)data;
 	return false;
 #endif
+}
+
+/** Whether C/AOT code can allocate inline from thread-local buffers (see gc_inline.h). */
+HL_API bool hl_c_alloc_supported( void ) {
+	return true;
+}
+
+HL_API bool hl_c_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
+	return gc_tlab_alloc_prepare(type, data, false);
 }
 
 static HL_INLINE void gc_tlab_clear( unsigned char *ptr, int size, int flags, int block ) {
@@ -2062,7 +2083,7 @@ typedef struct {
 
 typedef struct {
 	gc_mstack stack;
-	hl_semaphore *ready;
+	bool has_work;
 	int mark_count;
 	hl_thread *tid;
 } gc_mthread;
@@ -2108,25 +2129,82 @@ static gc_mthread mark_threads[GC_MAX_MARK_THREADS] = {0};
 static unsigned char mark_threads_active = 0;
 typedef char gc_mark_threads_fit_the_mask[GC_MAX_MARK_THREADS <= 8 ? 1 : -1];
 static int mark_threads_pending = 0;
-/* Protect the active mask and pending predicate, and wake the collector when no workers remain. */
-static hl_condition *mark_completion;
-/* Wakes the mark threads that sleep for want of work (gc_mark_pool). */
-static hl_condition *mark_work;
+static bool mark_threads_started = false;
+#ifdef HL_THREADS
+static void mark_thread_main( void *param );
+#ifdef HL_WIN
+static CRITICAL_SECTION mark_sync_cs, mark_work_cs;
+static CONDITION_VARIABLE mark_start_cv, mark_done_cv, mark_work_cv;
+static void gc_mark_sync_init( void ) {
+	InitializeCriticalSection(&mark_sync_cs);
+	InitializeConditionVariable(&mark_start_cv);
+	InitializeConditionVariable(&mark_done_cv);
+	InitializeCriticalSection(&mark_work_cs);
+	InitializeConditionVariable(&mark_work_cv);
+}
+static void mark_sync_lock( void ) { EnterCriticalSection(&mark_sync_cs); }
+static void mark_sync_unlock( void ) { LeaveCriticalSection(&mark_sync_cs); }
+static void mark_start_wait( void ) { SleepConditionVariableCS(&mark_start_cv, &mark_sync_cs, INFINITE); }
+static void mark_start_broadcast( void ) { WakeAllConditionVariable(&mark_start_cv); }
+static void mark_done_wait( void ) { SleepConditionVariableCS(&mark_done_cv, &mark_sync_cs, INFINITE); }
+static void mark_done_signal( void ) { WakeConditionVariable(&mark_done_cv); }
+static void mark_work_lock( void ) { EnterCriticalSection(&mark_work_cs); }
+static void mark_work_unlock( void ) { LeaveCriticalSection(&mark_work_cs); }
+static void mark_work_wait( void ) { SleepConditionVariableCS(&mark_work_cv, &mark_work_cs, INFINITE); }
+static void mark_work_signal( void ) { WakeConditionVariable(&mark_work_cv); }
+static void mark_work_broadcast( void ) { WakeAllConditionVariable(&mark_work_cv); }
+#else
+static pthread_mutex_t mark_sync_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mark_start_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t mark_done_cv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t mark_work_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mark_work_cv = PTHREAD_COND_INITIALIZER;
+static void gc_mark_sync_init( void ) {}
+static void mark_sync_lock( void ) { pthread_mutex_lock(&mark_sync_mutex); }
+static void mark_sync_unlock( void ) { pthread_mutex_unlock(&mark_sync_mutex); }
+static void mark_start_wait( void ) { pthread_cond_wait(&mark_start_cv, &mark_sync_mutex); }
+static void mark_start_broadcast( void ) { pthread_cond_broadcast(&mark_start_cv); }
+static void mark_done_wait( void ) { pthread_cond_wait(&mark_done_cv, &mark_sync_mutex); }
+static void mark_done_signal( void ) { pthread_cond_signal(&mark_done_cv); }
+static void mark_work_lock( void ) { pthread_mutex_lock(&mark_work_mutex); }
+static void mark_work_unlock( void ) { pthread_mutex_unlock(&mark_work_mutex); }
+static void mark_work_wait( void ) { pthread_cond_wait(&mark_work_cv, &mark_work_mutex); }
+static void mark_work_signal( void ) { pthread_cond_signal(&mark_work_cv); }
+static void mark_work_broadcast( void ) { pthread_cond_broadcast(&mark_work_cv); }
+#endif
+static void gc_ensure_mark_threads( void ) {
+	if( gc_mark_threads <= 1 ) return;
+	mark_sync_lock();
+	if( !mark_threads_started ) {
+		mark_threads_started = true;
+		mark_threads_active = 0;
+		mark_threads_pending = 0;
+		for(int i = 0; i < gc_mark_threads; i++) {
+			gc_mthread *t = &mark_threads[i];
+			t->has_work = false;
+			t->tid = hl_thread_start(mark_thread_main, (void*)(int_val)i, false);
+		}
+	}
+	mark_sync_unlock();
+}
+#endif
 static void (* volatile gc_parallel_fn)( int tid, void *ctx ) = NULL;
 static void * volatile gc_parallel_ctx = NULL;
 static void gc_run_parallel( void (*fn)(int tid, void *ctx), void *ctx ) {
 #ifdef HL_THREADS
-	if( gc_mark_threads > 1 && mark_completion ) {
+	if( gc_mark_threads > 1 ) {
+		gc_ensure_mark_threads();
 		gc_parallel_fn = fn;
 		gc_parallel_ctx = ctx;
-		hl_condition_acquire(mark_completion);
+		mark_sync_lock();
 		mark_threads_active = (unsigned char)((1 << gc_mark_threads) - 1);
 		mark_threads_pending = gc_mark_threads;
 		for(int i = 0; i < gc_mark_threads; i++)
-			hl_semaphore_release(mark_threads[i].ready);
+			mark_threads[i].has_work = true;
+		mark_start_broadcast();
 		while( mark_threads_pending > 0 )
-			hl_condition_wait(mark_completion);
-		hl_condition_release(mark_completion);
+			mark_done_wait();
+		mark_sync_unlock();
 		gc_parallel_fn = NULL;
 		gc_parallel_ctx = NULL;
 		return;
@@ -2172,13 +2250,8 @@ HL_PRIM void **hl_gc_mark_grow( gc_mstack *stack ) {
 }
 
 // Stop-the-world marking with one worker has no competing bitmap writers.
-// Keep other configurations on their existing atomic path until validated there.
-#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
 static bool gc_mark_serial = false;
 #define GC_SERIAL_MARK (gc_mark_serial && gc_mark_threads == 1)
-#else
-#define GC_SERIAL_MARK false
-#endif
 
 static HL_INLINE bool atomic_bit_set( unsigned char *addr, unsigned char bitmask ) {
 	if( GC_MAX_MARK_THREADS <= 1 || GC_SERIAL_MARK ) {
@@ -2275,12 +2348,12 @@ static void gc_mark_pool_unlock( void ) {
 static void gc_mark_pool_wake( bool all ) {
 	gc_full_fence();
 	if( !gc_mark_load(&gc_mark_pool.asleep) ) return;
-	hl_condition_acquire(mark_work);
+	mark_work_lock();
 	if( all )
-		hl_condition_broadcast(mark_work);
+		mark_work_broadcast();
 	else
-		hl_condition_signal(mark_work);
-	hl_condition_release(mark_work);
+		mark_work_signal();
+	mark_work_unlock();
 }
 
 static HL_INLINE bool gc_mark_pool_idle( void ) {
@@ -2347,12 +2420,12 @@ static bool gc_mark_pool_take( gc_mstack *st ) {
 		}
 		for(int i=0;i<GC_MARK_IDLE_SPINS && gc_mark_pool_idle();i++) gc_cpu_pause();
 		if( gc_mark_pool_idle() ) {
-			hl_condition_acquire(mark_work);
+			mark_work_lock();
 			gc_mark_store(&gc_mark_pool.asleep,gc_mark_pool.asleep + 1);
 			gc_full_fence();
-			while( gc_mark_pool_idle() ) hl_condition_wait(mark_work);
+			while( gc_mark_pool_idle() ) mark_work_wait();
 			gc_mark_store(&gc_mark_pool.asleep,gc_mark_pool.asleep - 1);
-			hl_condition_release(mark_work);
+			mark_work_unlock();
 		}
 		gc_mark_pool_lock();
 	}
@@ -2365,8 +2438,10 @@ static bool gc_mark_pool_take( gc_mstack *st ) {
 
 // Deals the blocks pushed so far out to the mark threads this heap is worth, which are all idle, and starts them.
 static void gc_dispatch_mark( gc_mstack *st ) {
+#ifdef HL_THREADS
 	if( GC_STACK_COUNT(st) <= 0 ) return; // -1 before the first block was ever pushed
-	hl_condition_acquire(mark_completion);
+	gc_ensure_mark_threads();
+	mark_sync_lock();
 	if( mark_threads_active != 0 ) hl_fatal("assert");
 	int threads = gc_mark_threads;
 	if( threads > gc_small_mark_threads && gc_stats.pages_total_memory < GC_SMALL_MARK_HEAP ) threads = gc_small_mark_threads;
@@ -2377,6 +2452,7 @@ static void gc_dispatch_mark( gc_mstack *st ) {
 		gc_mthread *t = &mark_threads[i];
 		mark_threads_active |= 1 << i;
 		mark_threads_pending++;
+		t->has_work = true;
 		int push = GC_STACK_COUNT(st);
 		if( push > count ) push = count;
 		while( t->stack.size <= push )
@@ -2387,17 +2463,21 @@ static void gc_dispatch_mark( gc_mstack *st ) {
 		memcpy(t->stack.cur, st->cur, push * sizeof(void*));
 		t->stack.cur += push;
 	}
-	for(int i=0;i<threads;i++)
-		hl_semaphore_release(mark_threads[i].ready);
-	hl_condition_release(mark_completion);
+	mark_start_broadcast();
+	mark_sync_unlock();
+#else
+	(void)st;
+#endif
 }
 
 static void gc_wait_mark_threads( void ) {
-	hl_condition_acquire(mark_completion);
+#ifdef HL_THREADS
+	mark_sync_lock();
 	while( mark_threads_pending > 0 )
-		hl_condition_wait(mark_completion);
+		mark_done_wait();
 	if( mark_threads_active != 0 ) hl_fatal("assert");
-	hl_condition_release(mark_completion);
+	mark_sync_unlock();
+#endif
 }
 
 #define GC_MARK_AHEAD 8
@@ -3200,7 +3280,7 @@ HL_API void hl_gc_major() {
 	gc_sweep_in_pause = false;
 	gc_global_lock(false);
 	// the pause gave the empty pages back already; malloc's free memory goes back off this thread when there is one
-	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
+	if( gc_sweeper_enabled ) gc_wake_sweeper(); else gc_return_malloc_memory();
 }
 
 // hl_gc_major, then moves what the sparsest pages hold together, copying at most `limit` bytes, and gives those pages back
@@ -3220,7 +3300,7 @@ HL_API bool hl_gc_compact( double limit, double least_freed, double least_fracti
 	if( moves ) gc_major();
 	gc_sweep_in_pause = false;
 	gc_global_lock(false);
-	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
+	if( gc_sweeper_enabled ) gc_wake_sweeper(); else gc_return_malloc_memory();
 	return moves;
 }
 
@@ -3235,7 +3315,7 @@ HL_API void hl_gc_trim() {
 	bool flush = gc_allocator_trim_empty_pages();
 	gc_global_lock(false);
 	// what the collection left to flush still is, off this thread
-	if( flush && gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready);
+	if( flush && gc_sweeper_enabled ) gc_wake_sweeper();
 	gc_return_malloc_memory();
 }
 
@@ -3607,6 +3687,7 @@ static void gc_return_malloc_memory( void ) {
 #endif
 }
 
+#ifdef HL_THREADS
 // One walk of the sweeper over the pages, in slices (gc_sweeper_main).
 static void gc_sweeper_walk( void ) {
 	bool done = false;
@@ -3622,6 +3703,67 @@ static void gc_sweeper_walk( void ) {
 		while( !done && gc_lock_waiters ) gc_stop_yield();
 	}
 }
+static bool gc_sweeper_started = false;
+static int gc_sweeper_pending = 0;
+#ifdef HL_WIN
+static CRITICAL_SECTION gc_sweeper_cs;
+static CONDITION_VARIABLE gc_sweeper_cv;
+static void gc_sweeper_sync_init( void ) {
+	InitializeCriticalSection(&gc_sweeper_cs);
+	InitializeConditionVariable(&gc_sweeper_cv);
+}
+static void gc_sweeper_lock( void ) { EnterCriticalSection(&gc_sweeper_cs); }
+static void gc_sweeper_unlock( void ) { LeaveCriticalSection(&gc_sweeper_cs); }
+static void gc_sweeper_signal( void ) { WakeConditionVariable(&gc_sweeper_cv); }
+static bool gc_sweeper_wait( double timeout_sec ) {
+	gc_sweeper_lock();
+	if( timeout_sec < 0 ) {
+		while( gc_sweeper_pending == 0 )
+			SleepConditionVariableCS(&gc_sweeper_cv, &gc_sweeper_cs, INFINITE);
+	} else if( gc_sweeper_pending == 0 ) {
+		ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_sec * 1000.0);
+		while( gc_sweeper_pending == 0 ) {
+			ULONGLONG now = GetTickCount64();
+			if( now >= deadline ) break;
+			SleepConditionVariableCS(&gc_sweeper_cv, &gc_sweeper_cs, (DWORD)(deadline - now));
+		}
+	}
+	bool woken = gc_sweeper_pending > 0;
+	if( woken ) gc_sweeper_pending = 0;
+	gc_sweeper_unlock();
+	return woken;
+}
+#else
+static pthread_mutex_t gc_sweeper_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gc_sweeper_cv = PTHREAD_COND_INITIALIZER;
+static void gc_sweeper_sync_init( void ) {}
+static void gc_sweeper_lock( void ) { pthread_mutex_lock(&gc_sweeper_mutex); }
+static void gc_sweeper_unlock( void ) { pthread_mutex_unlock(&gc_sweeper_mutex); }
+static void gc_sweeper_signal( void ) { pthread_cond_signal(&gc_sweeper_cv); }
+static bool gc_sweeper_wait( double timeout_sec ) {
+	gc_sweeper_lock();
+	if( timeout_sec < 0 ) {
+		while( gc_sweeper_pending == 0 )
+			pthread_cond_wait(&gc_sweeper_cv, &gc_sweeper_mutex);
+	} else if( gc_sweeper_pending == 0 ) {
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		time_t secs = (time_t)timeout_sec;
+		long nsecs = (long)((timeout_sec - (double)secs) * 1e9);
+		ts.tv_sec += secs;
+		ts.tv_nsec += nsecs;
+		if( ts.tv_nsec >= 1000000000L ) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+		while( gc_sweeper_pending == 0 ) {
+			if( pthread_cond_timedwait(&gc_sweeper_cv, &gc_sweeper_mutex, &ts) == ETIMEDOUT )
+				break;
+		}
+	}
+	bool woken = gc_sweeper_pending > 0;
+	if( woken ) gc_sweeper_pending = 0;
+	gc_sweeper_unlock();
+	return woken;
+}
+#endif
 
 /* Gives the empty pages' memory back after the pause, a slice at a time under the global lock: freeing memory costs the
  * system time in proportion to it, which the pause would otherwise pay. Allocation flushes a page before using it, and
@@ -3630,12 +3772,10 @@ static void gc_sweeper_walk( void ) {
  * It then waits for the next collection, and when none comes for gc_idle_seconds gives back what the sweep kept. */
 static void gc_sweeper_main( void *param ) {
 	(void)param;
-	vdynamic idle;
-	idle.t = &hlt_f64;
-	idle.v.d = gc_idle_seconds;
+	hl_thread_set_name(hl_thread_current(), "hl.gc.sweeper");
 	bool woken = false;
 	while( true ) {
-		if( !woken ) hl_semaphore_acquire(gc_sweeper_ready);
+		if( !woken ) gc_sweeper_wait(-1.0);
 		woken = false;
 		gc_sweeper_walk();
 		gc_return_malloc_memory();
@@ -3644,13 +3784,25 @@ static void gc_sweeper_main( void *param ) {
 		bool kept = gc_empty_lazy_pages > 0;
 		hl_mutex_release(gc_threads.global_lock);
 		if( !kept ) continue;
-		woken = hl_semaphore_try_acquire(gc_sweeper_ready,&idle);
+		woken = gc_sweeper_wait(gc_idle_seconds);
 		if( woken ) continue;
 		hl_mutex_acquire(gc_threads.global_lock);
 		bool idles = gc_allocator_idle_begin();
 		hl_mutex_release(gc_threads.global_lock);
 		if( idles ) gc_sweeper_walk();
 	}
+}
+
+static void gc_wake_sweeper( void ) {
+	if( !gc_sweeper_enabled ) return;
+	gc_sweeper_lock();
+	if( !gc_sweeper_started ) {
+		gc_sweeper_started = true;
+		hl_thread_start(gc_sweeper_main, NULL, false);
+	}
+	gc_sweeper_pending++;
+	gc_sweeper_signal();
+	gc_sweeper_unlock();
 }
 
 static void mark_thread_main( void *param ) {
@@ -3663,26 +3815,36 @@ static void mark_thread_main( void *param ) {
 	// Marking runs while a collection holds the GC lock, which the profiler's consumer can be waiting for.
 	hl_prof_no_wait(true);
 	while( true ) {
-		hl_semaphore_acquire(inf->ready);
+		mark_sync_lock();
+		while( !inf->has_work )
+			mark_start_wait();
+		inf->has_work = false;
+		mark_sync_unlock();
 		if( gc_parallel_fn )
 			gc_parallel_fn(index, gc_parallel_ctx);
 		else do {
 			inf->mark_count += gc_evac_active ? gc_flush_mark_evac(&inf->stack,index) : gc_flush_mark(&inf->stack);
 		} while( gc_mark_pool_take(&inf->stack) );
-		hl_condition_acquire(mark_completion);
+		mark_sync_lock();
 		unsigned char bit = 1 << index;
 		if( !(mark_threads_active & bit) || mark_threads_pending <= 0 ) hl_fatal("assert");
 		mark_threads_active &= ~bit;
-		if( --mark_threads_pending == 0 ) hl_condition_signal(mark_completion);
-		hl_condition_release(mark_completion);
+		if( --mark_threads_pending == 0 ) mark_done_signal();
+		mark_sync_unlock();
 	}
 }
+#else
+static void gc_wake_sweeper( void ) {}
+#endif
 
 HL_API int hl_gc_get_mark_threads( hl_thread **tids ) {
 	if( gc_mark_threads <= 1 )
 		return 0;
 	if( tids == NULL )
 		return gc_mark_threads;
+#ifdef HL_THREADS
+	gc_ensure_mark_threads();
+#endif
 	for( int i = 0; i < gc_mark_threads; i++ ) {
 		tids[i] = mark_threads[i].tid;
 	}
@@ -3717,10 +3879,8 @@ GC_COLD static void hl_gc_init() {
 	gc_cards_init();
 	gc_young_init();
 	gc_move_init();
-#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
 	const char *mark_serial = getenv("HL_GC_MARK_SERIAL");
 	gc_mark_serial = mark_serial && strcmp(mark_serial,"1") == 0;
-#endif
 
 #ifdef GC_ALLOC_FAST_SUPPORTED
 	const char *alloc_fast = getenv("HL_GC_ALLOC_FAST");
@@ -3766,10 +3926,10 @@ GC_COLD static void hl_gc_init() {
 	gc_stats.mark_bytes = 4; // prevent reading out of bmp
 	memset(&gc_threads,0,sizeof(gc_threads));
 #	ifdef HL_THREADS
+	gc_mark_sync_init();
+	gc_sweeper_sync_init();
 	hl_add_root(&gc_threads.global_lock);
 	hl_add_root(&gc_threads.exclusive_lock);
-	hl_add_root(&mark_completion);
-	hl_add_root(&mark_work);
 #	endif
 	gc_threads.global_lock = hl_mutex_alloc(false);
 	gc_threads.exclusive_lock = hl_mutex_alloc(false);
@@ -3777,47 +3937,30 @@ GC_COLD static void hl_gc_init() {
 	char *nthreads = getenv("HL_GC_THREADS");
 	// Half the processors, from four mark threads to GC_MAX_MARK_THREADS: a mark runs while the program's threads are stopped.
 	if( !nthreads ) {
-		int half = gc_processors() / 2;
-		if( half > GC_MAX_MARK_THREADS ) half = GC_MAX_MARK_THREADS;
-		if( half > gc_mark_threads ) gc_mark_threads = half;
-	}
-#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && defined(CPU_COUNT) && !defined(HL_ANDROID)
-	// Mark workers inherit this thread's affinity. On one CPU they can only time-slice the same work.
-	// Keep explicit worker and bitmap settings independent, and retain the defaults if affinity is unknown.
-	if( !nthreads ) {
-		if( gc_processors() == 1 ) {
+		int cpus = gc_processors();
+		if( cpus == 1 ) {
+			// On one CPU, mark workers can only time-slice the same work.
 			gc_mark_threads = 1;
 			if( !mark_serial ) gc_mark_serial = true;
+		} else {
+			int half = cpus / 2;
+			if( half > GC_MAX_MARK_THREADS ) half = GC_MAX_MARK_THREADS;
+			if( half > gc_mark_threads ) gc_mark_threads = half;
 		}
 	}
-#endif
 	if( nthreads ) {
 		gc_mark_threads = atoi(nthreads);
 		if( gc_mark_threads < 1 ) gc_mark_threads = 1;
 		if( gc_mark_threads > GC_MAX_MARK_THREADS ) gc_mark_threads = GC_MAX_MARK_THREADS;
 		gc_small_mark_threads = gc_mark_threads;
 	}
-	if( gc_mark_threads > 1 ) {
-		mark_completion = hl_condition_alloc();
-		mark_work = hl_condition_alloc();
-		mark_threads_active = 0;
-		mark_threads_pending = 0;
-		for(int i=0;i<gc_mark_threads;i++) {
-			gc_mthread *t = &mark_threads[i];
-			hl_add_root(&t->ready);
-			t->ready = hl_semaphore_alloc(0);
-			t->tid = hl_thread_start(mark_thread_main, (void*)(int_val)i, false);
-		}
-	}
+	// Mark workers and the sweeper start lazily on first use (gc_ensure_mark_threads / gc_wake_sweeper)
+	// so short-lived programs pay no thread-creation cost at startup.
 	const char *idle = getenv("HL_GC_IDLE_SECONDS");
 	if( idle && atof(idle) >= 0 && atof(idle) <= 3600 ) gc_idle_seconds = atof(idle);
 	// HL_GC_SWEEPER=0 sweeps the empty pages in the pause instead.
 	const char *sweeper = getenv("HL_GC_SWEEPER");
-	if( !(sweeper && strcmp(sweeper,"0") == 0) ) {
-		hl_add_root(&gc_sweeper_ready);
-		gc_sweeper_ready = hl_semaphore_alloc(0);
-		hl_thread_start(gc_sweeper_main, NULL, false);
-	}
+	gc_sweeper_enabled = !(sweeper && strcmp(sweeper,"0") == 0);
 #	endif
 	gc_cm_start_workers();
 	// Pre-allocate and root an immortal "Stack overflow" exception so low-stack throws never allocate or take GC locks.
@@ -4495,7 +4638,7 @@ static void gc_release_page_memory( gc_pheader *ph, bool lazy ) {
 	// Debug builds check that free blocks keep their 0xDD fill.
 	(void)ph;
 #else
-	if( lazy && gc_sweeper_ready && gc_idle_seconds > 0 ) {
+	if( lazy && gc_sweeper_enabled && gc_idle_seconds > 0 ) {
 		ph->released = GC_PAGE_LAZY_FREE;
 		return;
 	}
@@ -4504,7 +4647,7 @@ static void gc_release_page_memory( gc_pheader *ph, bool lazy ) {
 #elif defined(HL_CONSOLE) || defined(HL_EMSCRIPTEN)
 	(void)ph;
 #elif defined(__linux__)
-#if defined(__x86_64__) && defined(MADV_FREE)
+#if defined(MADV_FREE)
 	// Let Linux reclaim hot pages under pressure without forcing a fault on every reuse.
 	// An explicit collection or another sweep without reuse drops them immediately.
 	if( lazy && madvise(ph->base,ph->page_size,MADV_FREE) == 0 ) {

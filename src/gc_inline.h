@@ -32,6 +32,23 @@ static HL_INLINE bool gc_tlab_fixed_available( const gc_tlab_slot *slot ) {
 #define HL_TLAB_STATIC_TLS
 #endif
 
+#if defined(HL_TLAB_STATIC_TLS)
+static HL_INLINE hl_thread_info *hl_inline_current_thread( const hl_jit_alloc_data *d ) {
+	return *(hl_thread_info**)((unsigned char*)__builtin_thread_pointer() + d->tls_offset);
+}
+#elif defined(HL_THREADS) && (defined(LIBHL_STATIC) || defined(HL_LIBHL_IN_VM) || !defined(HL_WIN))
+extern HL_THREAD_VAR hl_thread_info *hl_gc_current_thread;
+static HL_INLINE hl_thread_info *hl_inline_current_thread( const hl_jit_alloc_data *d ) {
+	(void)d;
+	return hl_gc_current_thread;
+}
+#else
+static HL_INLINE hl_thread_info *hl_inline_current_thread( const hl_jit_alloc_data *d ) {
+	(void)d;
+	return hl_get_thread();
+}
+#endif
+
 /* Validate once at module startup. The C path does not update line-page bitmaps. */
 static HL_INLINE bool hl_inline_alloc_layout( const hl_jit_alloc_data *d ) {
 	int i = 0;
@@ -47,8 +64,12 @@ static HL_INLINE bool hl_inline_alloc_layout( const hl_jit_alloc_data *d ) {
 /* initialized is the contiguous payload prefix overwritten before any observation.
    The ordinary allocator and all slow exits still initialize the entire object. */
 static HL_INLINE void *hl_inline_alloc_prefix( const hl_jit_alloc_data *d, hl_type *t, size_t block, size_t initialized ) {
-#ifdef HL_TLAB_STATIC_TLS
+#ifdef HL_THREADS
+#if defined(__GNUC__)
 #define TLAB_UNLIKELY(x) __builtin_expect(!!(x),0)
+#else
+#define TLAB_UNLIKELY(x) (x)
+#endif
 	// Save the validated type before clearing the payload, which can alias
 	// descriptor memory from the C compiler's perspective.
 	hl_type *type = d->type;
@@ -56,7 +77,7 @@ static HL_INLINE void *hl_inline_alloc_prefix( const hl_jit_alloc_data *d, hl_ty
 		return hl_alloc_obj(t);
 	if( TLAB_UNLIKELY(hl_alloc_blocked.any) ) return hl_jit_alloc_slow(t);
 	if( TLAB_UNLIKELY(!d->runtime->allocation_ready) ) return hl_jit_alloc_slow(t);
-	hl_thread_info *th = *(hl_thread_info**)((unsigned char*)__builtin_thread_pointer() + d->tls_offset);
+	hl_thread_info *th = hl_inline_current_thread(d);
 	if( TLAB_UNLIKELY(!th || !th->gc_tlab) ) return hl_jit_alloc_slow(t);
 	gc_tlab_slot *slot = (gc_tlab_slot*)((unsigned char*)th->gc_tlab + d->slot_offset);
 	if( TLAB_UNLIKELY(!gc_tlab_fixed_available(slot)) ) return hl_jit_alloc_slow(t);
