@@ -1045,7 +1045,7 @@ static void emit_call_fun( emit_ctx *ctx, vreg *dst, int findex, int count, int 
 			STORE(dst, LOAD_MEM(type, (int)offsetof(hl_type,class_id), &hlt_i32));
 			return;
 		}
-#		if defined(__x86_64__) || defined(_M_X64)
+#		if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 		const jit_intrinsic_entry *intrinsic = jit_intrinsic_lookup(m->code->natives + fid - m->code->nfunctions);
 		if( intrinsic && count == intrinsic->nargs && hl_type_mode(dst->t) == intrinsic->result ) {
 			ereg value;
@@ -1485,7 +1485,7 @@ void hl_emit_remap_jumps( emit_ctx *ctx, void *_jumps, einstr *instrs, int *pos_
 	int_arr_reset((int_arr*)_jumps);
 }
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 // A 32-bit operation whose right operand is a small non-negative constant takes it as an immediate, which saves the
 // register and the load; a division or remainder by one becomes a multiply (see emit_div_const in the backend). Done once
 // the function is complete so that a value whose address is taken can be left alone: it lives in memory, and a callee may
@@ -1526,7 +1526,7 @@ void hl_emit_flush( jit_ctx *jit ) {
 	ctx->flushed = true;
 	ctx->pos_map[ctx->fun->nops] = ctx->emit_pos;
 	ctx->current_block->end_pos = ctx->emit_pos;
-#	if defined(__x86_64__) || defined(_M_X64)
+#	if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 	fold_immediates(ctx);
 #	endif
 	hl_emit_remap_jumps(ctx,&ctx->jump_regs, ctx->instrs, ctx->pos_map);
@@ -2934,7 +2934,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 				STORE(dst, val);
 			} else {
 				ereg check_args[2] = { LOAD(ra), LOAD(rb) };
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 				if( dst->t->kind == HI32 || dst->t->kind == HF64 || hl_is_ptr(dst->t) ) {
 					STORE(dst,emit_gen_ext(ctx,BINOP,check_args[0],check_args[1],hl_type_mode(dst->t),OJitArrayGet));
 					break;
@@ -2964,7 +2964,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 				emit_managed_copy(ctx,pos,0,LOAD(rb),0,osize,rb->t,!isPtr,"OSetArray");
 			} else  {
 				ereg check_args[2] = { LOAD(dst), LOAD(ra) };
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 				ereg data = emit_gen_ext(ctx,BINOP,check_args[0],check_args[1],M_PTR,OJitArrayCheck);
 #else
 				emit_native_call(ctx, hl_array_check, check_args, 2, &hlt_void);

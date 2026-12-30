@@ -62,6 +62,7 @@ struct _code_ctx {
 	bool far_branches;
 	int *pos_map;
 	int cur_op;
+	int cur_bc_op;
 	bool flushed;
 	// Phase 4: cross-function call relocations (BL imm26 or ADRP+ADD).
 	// Triples (code_byte_pos, fid, kind) where kind=0:BL, kind=1:ADRP+ADD pair.
@@ -82,6 +83,8 @@ struct _code_ctx {
 	int null_access_pos;
 	int null_field_pos;
 	int array_bounds_pos;
+	int_arr array_fail_refs;
+	int_arr array_fail_stubs;
 	// PUSH_ADDR is the ARM equivalent of the x86 null-access return-address
 	// push: the target is installed in LR and the following CALL_PTR branches
 	// to a stub without linking.

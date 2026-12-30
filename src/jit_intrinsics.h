@@ -13,7 +13,7 @@
 #ifndef JIT_INTRINSICS_H
 #define JIT_INTRINSICS_H
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 typedef enum {
 	INTR_SQRT, INTR_ABS, INTR_FLOOR, INTR_CEIL,
 	INTR_SPAN_GET, INTR_SPAN_GET_U8, INTR_SPAN_GET_I8, INTR_SPAN_GET_U16, INTR_SPAN_GET_I16
@@ -43,7 +43,9 @@ static const jit_intrinsic_entry jit_intrinsics[] = {
 	{ "std", "span_get_f64", INTR_SPAN_GET, 2, { M_PTR, M_I32 }, M_F64, false },
 };
 
+#if defined(__x86_64__) || defined(_M_X64)
 bool hl_jit_has_sse41(void);
+#endif
 
 static const jit_intrinsic_entry *jit_intrinsic_lookup(hl_native *native) {
 	if( native->lib == NULL ) return NULL;
@@ -54,7 +56,12 @@ static const jit_intrinsic_entry *jit_intrinsic_lookup(hl_native *native) {
 		if( signature->nargs != entry->nargs || hl_type_mode(signature->ret) != entry->result ) return NULL;
 		for(int a = 0; a < entry->nargs; a++)
 			if( hl_type_mode(signature->args[a]) != entry->arguments[a] ) return NULL;
+#		if defined(__x86_64__) || defined(_M_X64)
 		return entry->sse41 && !hl_jit_has_sse41() ? NULL : entry;
+#		else
+		/* AArch64 baseline ARMv8-A always has FRINTM/FRINTP for floor/ceil. */
+		return entry;
+#		endif
 	}
 	return NULL;
 }

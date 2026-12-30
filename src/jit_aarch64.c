@@ -786,16 +786,58 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 	Arm64Reg out = (REG_KIND(out_e) == R_REG) ? gpr_id(out_e) : ARM_TMP1;
 	Arm64Reg a = materialize_gpr(ctx, a_e, mode, ARM_TMP1);
 
-	// Constant-imm fast paths (ADD/SUB/AND/OR/XOR with small immediates).
+	// Constant-imm fast paths (ADD/SUB, 32-bit shifts, and positive constant div/mod).
 	if( REG_KIND(b_e) == R_CONST ) {
 		int64_t v = (int64_t)REG_VALUE(b_e);
 		if( (op == OAdd || op == OSub) && v >= 0 && v <= 0xFFF ) {
 			encode_add_sub_imm(ctx, sf, op == OSub ? 1 : 0, 0, 0, (int)v, a, out);
-			goto store_out;
+			goto mask_subword;
 		}
 		if( (op == OAdd || op == OSub) && v < 0 && -v <= 0xFFF ) {
 			encode_add_sub_imm(ctx, sf, op == OSub ? 0 : 1, 0, 0, (int)-v, a, out);
-			goto store_out;
+			goto mask_subword;
+		}
+		if( sf == 0 && (op == OShl || op == OUShr || op == OSShr) ) {
+			int k = (int)(v & 31);
+			if( k == 0 )
+				emit_mov_gpr(ctx, out, a, 0);
+			else if( op == OShl )
+				emit_bitfield(ctx, 0, 2, 32 - k, 31 - k, a, out);
+			else if( op == OUShr )
+				emit_bitfield(ctx, 0, 2, k, 31, a, out);
+			else
+				emit_bitfield(ctx, 0, 0, k, 31, a, out);
+			goto mask_subword;
+		}
+		if( sf == 0 && op == OSDiv && v >= 1 ) {
+			if( v == 1 ) {
+				emit_mov_gpr(ctx, out, a, 0);
+			} else if( (v & (v - 1)) == 0 && v <= (1LL << 30) ) {
+				int k = 0;
+				while( (1LL << k) < v ) k++;
+				if( k == 1 ) {
+					encode_add_sub_reg(ctx, 0, 0, 0, SHIFT_LSR, a, 31, a, ARM_TMP2);
+					emit_bitfield(ctx, 0, 0, 1, 31, ARM_TMP2, out);
+				} else {
+					emit_bitfield(ctx, 0, 0, 31, 31, a, ARM_TMP2);
+					encode_add_sub_reg(ctx, 0, 0, 0, SHIFT_LSR, ARM_TMP2, 32 - k, a, ARM_TMP2);
+					emit_bitfield(ctx, 0, 0, k, 31, ARM_TMP2, out);
+				}
+			} else {
+				load_immediate(ctx, v, ARM_TMP2, false);
+				encode_div(ctx, 0, 1, ARM_TMP2, a, out);
+			}
+			goto mask_subword;
+		}
+		if( sf == 0 && op == OSMod && v >= 1 ) {
+			if( v == 1 ) {
+				load_immediate(ctx, 0, out, false);
+			} else {
+				load_immediate(ctx, v, ARM_TMP2, false);
+				encode_div(ctx, 0, 1, ARM_TMP2, a, ARM_TMP3);
+				encode_madd_msub(ctx, 0, 1, ARM_TMP2, a, ARM_TMP3, out);
+			}
+			goto mask_subword;
 		}
 	}
 
@@ -823,13 +865,13 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 
 	// Sub-word result truncation.  Loads/stores already truncate, but ALU on
 	// 32-bit reg leaves upper W zero already; we only need a mask for 8/16-bit.
+mask_subword:
 	if( mode == M_UI8 ) {
 		encode_logical_imm(ctx, 0, 0x00, 0, 0, 7, out, out);   // AND Wd, Wd, #0xFF
 	} else if( mode == M_UI16 ) {
 		encode_logical_imm(ctx, 0, 0x00, 0, 0, 15, out, out);  // AND Wd, Wd, #0xFFFF
 	}
 
-store_out:
 	if( REG_KIND(out_e) != R_REG ) {
 		emit_mov(ctx, out_e, R(ARM_TMP1), mode);
 	}
@@ -942,14 +984,18 @@ static void emit_binop_fp( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg b
 	}
 }
 
-static void emit_unop( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, emit_mode mode ) {
+static void emit_unop( code_ctx *ctx, int op, ereg out_e, ereg a_e, emit_mode mode ) {
 	if( is_fp_mode(mode) ) {
 		bool out_to_mem = (REG_KIND(out_e) != R_REG);
 		Arm64FpReg out = out_to_mem ? (Arm64FpReg)31 : fpr_id(out_e);
 		Arm64FpReg a = materialize_fpr(ctx, a_e, mode, (Arm64FpReg)29);
 		int type = (mode == M_F64) ? 1 : 0;
 		switch( op ) {
-		case ONeg: encode_fp_1src(ctx, 0, 0, type, /*FNEG*/2, a, out); break;
+		case ONeg:      encode_fp_1src(ctx, 0, 0, type, /*FNEG=*/2, a, out); break;
+		case OJitAbs:   encode_fp_1src(ctx, 0, 0, type, /*FABS=*/1, a, out); break;
+		case OJitSqrt:  encode_fp_1src(ctx, 0, 0, type, /*FSQRT=*/3, a, out); break;
+		case OJitCeil:  encode_fp_1src(ctx, 0, 0, type, /*FRINTP=*/9, a, out); break;
+		case OJitFloor: encode_fp_1src(ctx, 0, 0, type, /*FRINTM=*/10, a, out); break;
 		default: jit_error("aarch64 emit_unop float: unsupported op");
 		}
 		if( out_to_mem ) {
@@ -986,6 +1032,76 @@ static void emit_unop( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, emit_mode 
 		encode_logical_imm(ctx, 0, 0x00, 0, 0, 15, out, out);
 	}
 	if( REG_KIND(out_e) != R_REG ) emit_mov(ctx, out_e, R(ARM_TMP1), mode);
+}
+
+// ----------------------------------------------------------------------------
+// Inline array and span bounds checks + indexed loads (OJitArrayGet/Check, OJitSpanGet*).
+// Unsigned CMP W_idx, W_len rejects negative indices too; cold per-(file,line) OOB stubs
+// set LR to the PC right after the branch and tail-branch to array_bounds_pos so stack
+// traces resolve to the failing access.
+// ----------------------------------------------------------------------------
+static void emit_array_or_span_op( code_ctx *ctx, int op, ereg out_e, ereg array_e, ereg index_e, emit_mode mode ) {
+	bool span = (op != OJitArrayGet && op != OJitArrayCheck);
+	int size_offset = span ? (int)offsetof(vspan, length) : (int)offsetof(varray, size);
+	int data_offset = span ? (int)offsetof(vspan, base) : (int)offsetof(varray, data);
+	Arm64Reg array = materialize_gpr(ctx, array_e, M_PTR, ARM_TMP1);
+	Arm64Reg index = materialize_gpr_ex(ctx, index_e, M_I32, ARM_TMP2, array);
+	emit_ld_st_ex(ctx, /*is_load=*/true, M_I32, ARM_TMP3, array, size_offset, index);
+	encode_add_sub_reg(ctx, /*sf=*/0, /*SUB*/1, /*S=*/1, 0, ARM_TMP3, 0, index, XZR); // CMP W_index, W_len
+	int branch_pos;
+	if( !ctx->far_branches ) {
+		branch_pos = byte_count(ctx->code);
+		encode_branch_cond(ctx, 0, COND_HS);
+	} else {
+		encode_branch_cond(ctx, 2, COND_LO);
+		branch_pos = byte_count(ctx->code);
+		encode_branch_uncond(ctx, 0);
+	}
+	int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_refs, branch_pos);
+	int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_refs, ctx->cur_bc_op);
+	emit_ld_st_ex(ctx, /*is_load=*/true, M_PTR, ARM_TMP1, array, data_offset, index);
+	if( op == OJitArrayCheck ) {
+		if( REG_KIND(out_e) == R_REG )
+			emit_mov_gpr(ctx, gpr_id(out_e), ARM_TMP1, 1);
+		else
+			emit_mov(ctx, out_e, R(ARM_TMP1), M_PTR);
+		return;
+	}
+	if( !span )
+		encode_add_sub_imm(ctx, 1, 0, 0, 0, HL_WSIZE, ARM_TMP1, ARM_TMP1); // varray header word
+	int size, V = 0, opc = 1, S;
+	if( op == OJitSpanGetU8 ) {
+		size = 0; opc = 1; S = 0; // LDRB Wt
+	} else if( op == OJitSpanGetI8 ) {
+		size = 0; opc = 3; S = 0; // LDRSB Wt
+	} else if( op == OJitSpanGetU16 ) {
+		size = 1; opc = 1; S = 1; // LDRH Wt, [base, idx, UXTW #1]
+	} else if( op == OJitSpanGetI16 ) {
+		size = 1; opc = 3; S = 1; // LDRSH Wt, [base, idx, UXTW #1]
+	} else if( mode == M_I32 ) {
+		size = 2; V = 0; opc = 1; S = 1; // LDR Wt, [base, idx, UXTW #2]
+	} else if( mode == M_PTR ) {
+		size = 3; V = 0; opc = 1; S = 1; // LDR Xt, [base, idx, UXTW #3]
+	} else if( mode == M_F32 ) {
+		size = 2; V = 1; opc = 1; S = 1; // LDR St, [base, idx, UXTW #2]
+	} else if( mode == M_F64 ) {
+		size = 3; V = 1; opc = 1; S = 1; // LDR Dt, [base, idx, UXTW #3]
+	} else {
+		jit_error("aarch64 emit_array_or_span_op: unsupported mode");
+		return;
+	}
+	bool out_to_mem = (REG_KIND(out_e) != R_REG);
+	if( V ) {
+		Arm64FpReg dst = out_to_mem ? (Arm64FpReg)31 : fpr_id(out_e);
+		encode_ldr_str_reg(ctx, size, 1, opc, index, EXTEND_UXTW, S, ARM_TMP1, (Arm64Reg)dst);
+		if( out_to_mem )
+			emit_ld_st(ctx, false, mode, dst, gpr_id(out_e), REG_VALUE(out_e));
+	} else {
+		Arm64Reg dst = out_to_mem ? ARM_TMP3 : gpr_id(out_e);
+		encode_ldr_str_reg(ctx, size, 0, opc, index, EXTEND_UXTW, S, ARM_TMP1, dst);
+		if( out_to_mem )
+			emit_mov(ctx, out_e, R(ARM_TMP3), mode);
+	}
 }
 
 // ----------------------------------------------------------------------------
@@ -1667,6 +1783,8 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 	ctx->flushed = false;
 	byte_free(&ctx->code);
 	int_arr_free(&ctx->branch_fixups);
+	int_arr_reset(&ctx->array_fail_refs);
+	int_arr_reset(&ctx->array_fail_stubs);
 	free(ctx->pos_map);
 	ctx->pos_map = (int*)malloc((jit->reg_instr_count + 1) * sizeof(int));
 	ctx->pos_map[0] = 0;
@@ -1682,6 +1800,7 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 		ctx->pos_map[0] = byte_count(ctx->code);
 	}
 
+	int dbg_op = 0;
 	for( int cur_pos = 0; cur_pos < jit->reg_instr_count; cur_pos++ ) {
 		einstr *e = jit->reg_instrs + cur_pos;
 		ereg out = jit->reg_writes[cur_pos];
@@ -1690,6 +1809,11 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 		ctx->code.cur -= reserve;
 		ctx->cur_op = cur_pos;
 		if( cur_pos > 0 ) ctx->pos_map[cur_pos] = ctx->code.cur;
+		if( jit->fun && jit->emit_pos_map && jit->reg_pos_map ) {
+			while( dbg_op + 1 < jit->fun->nops && jit->reg_pos_map[jit->emit_pos_map[dbg_op + 1]] <= cur_pos )
+				dbg_op++;
+		}
+		ctx->cur_bc_op = dbg_op;
 
 		switch( e->op ) {
 		case LOAD_ARG:
@@ -1736,7 +1860,9 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 			EMIT32(ctx, 0xD4200000);
 			break;
 		case BINOP:
-			if( is_fp_mode(e->mode) )
+			if( e->size_offs >= OJitArrayGet && e->size_offs <= OJitArrayCheck )
+				emit_array_or_span_op(ctx, e->size_offs, out, e->a, e->b, e->mode);
+			else if( is_fp_mode(e->mode) )
 				emit_binop_fp(ctx, (hl_op)e->size_offs, out, e->a, e->b, e->mode);
 			else
 				emit_binop_int(ctx, (hl_op)e->size_offs, out, e->a, e->b, e->mode);
@@ -1838,8 +1964,71 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 		if( ctx->code.cur > ctx->code.max ) jit_error("aarch64 code buffer overrun");
 	}
 
-	// Functions are 4-byte aligned naturally on ARM; no padding needed for now.
-	hl_codegen_flush(jit);
+	// Record end-of-body position before emitting cold OOB stubs so branches targeting
+	// the end of the function land before the stubs.
+	if( ctx->pos_map ) ctx->pos_map[ctx->cur_op + 1] = ctx->code.cur;
+
+	// Convert any jump-table / PUSH_ADDR target_op_index entries into absolute byte offsets
+	// in the output buffer before cold OOB stubs can add direct byte-offset entries.
+	for( int i = const_addr_prev; i < int_arr_count(ctx->const_addr); i += 2 ) {
+		int target_op = int_arr_get(ctx->const_addr, i + 1);
+		int offs = jit->out_pos + ctx->pos_map[target_op];
+		ctx->const_addr.values[i + 1] = offs;
+	}
+
+	// Emit cold per-(file,line) OOB stubs for inline array/span bounds checks.
+	if( int_arr_count(ctx->array_fail_refs) ) {
+		hl_function *f = jit->fun;
+		hl_code *code = jit->mod ? jit->mod->code : NULL;
+		bool has_debug = code != NULL && code->hasdebug && f != NULL && f->debug != NULL;
+		int count = int_arr_count(ctx->array_fail_refs);
+		for( int i = 0; i < count; i += 2 ) {
+			int pos = int_arr_get(ctx->array_fail_refs, i);
+			int bc_op = int_arr_get(ctx->array_fail_refs, i + 1);
+			int file = -1, line = -1;
+			int stub = -1;
+			if( has_debug && bc_op >= 0 && bc_op < f->nops && hl_function_position(code, f, bc_op, &file, &line) ) {
+				for( int k = 0; k < int_arr_count(ctx->array_fail_stubs); k += 3 ) {
+					if( int_arr_get(ctx->array_fail_stubs, k) == file && int_arr_get(ctx->array_fail_stubs, k + 1) == line ) {
+						stub = int_arr_get(ctx->array_fail_stubs, k + 2);
+						break;
+					}
+				}
+			}
+			if( stub < 0 ) {
+				byte_reserve(ctx->code, 32);
+				ctx->code.cur -= 32;
+				stub = byte_count(ctx->code);
+				int after_branch = pos + 4;
+				int rel = after_branch - stub;
+				if( rel >= -(1 << 20) && rel < (1 << 20) ) {
+					encode_adr(ctx, (unsigned)rel & 3, ((unsigned)rel >> 2) & 0x7FFFF, LR);
+				} else {
+					int const_off = reserve_const_segment(ctx, 8, 8);
+					*(uint64_t*)byte_addr(ctx->const_table, const_off) = 0;
+					int adrp_pos = byte_count(ctx->code);
+					encode_adrp(ctx, 0, 0, LR);
+					encode_ldr_str_imm(ctx, 3, 0, 1, 0, LR, LR);
+					int_arr_add_impl(&ctx->jit->galloc, &ctx->const_refs, jit->out_pos + adrp_pos);
+					int_arr_add_impl(&ctx->jit->galloc, &ctx->const_refs, const_off);
+					int_arr_add_impl(&ctx->jit->galloc, &ctx->const_addr, const_off);
+					int_arr_add_impl(&ctx->jit->galloc, &ctx->const_addr, jit->out_pos + after_branch);
+				}
+				int b_pos = jit->out_pos + byte_count(ctx->code);
+				intptr_t b_delta = (intptr_t)ctx->array_bounds_pos - (intptr_t)b_pos;
+				if( jit->relocatable ) int_arr_add_impl(&ctx->jit->galloc, &ctx->near_refs, b_pos);
+				encode_branch_uncond(ctx, (int)(b_delta >> 2));
+				if( file >= 0 ) {
+					int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_stubs, file);
+					int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_stubs, line);
+					int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_stubs, stub);
+				}
+			}
+			if( !branch_reaches(pos, stub, !ctx->far_branches) )
+				return false;
+			patch_branch(ctx, pos, stub, !ctx->far_branches);
+		}
+	}
 
 	// Patch all in-function branches, once every one is known to reach.
 	for( int i = 0; i < int_arr_count(ctx->branch_fixups); i += 3 ) {
@@ -1856,13 +2045,11 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 		patch_branch(ctx, pos, target_byte_pos, is_cond);
 	}
 
-	// Convert any jump-table target_op_index entries recorded by emit_jump_table
-	// into absolute byte offsets in the output buffer.
-	for( int i = const_addr_prev; i < int_arr_count(ctx->const_addr); i += 2 ) {
-		int target_op = int_arr_get(ctx->const_addr, i + 1);
-		int offs = jit->out_pos + ctx->pos_map[target_op];
-		ctx->const_addr.values[i + 1] = offs;
-	}
+	// Functions are 4-byte aligned naturally on ARM; flush final buffer including cold OOB stubs.
+	ctx->flushed = true;
+	jit->code_size = ctx->code.cur;
+	jit->code_instrs = ctx->code.values;
+	jit->code_pos_map = ctx->pos_map;
 	return true;
 }
 
@@ -1918,6 +2105,15 @@ static void emit_null_access_stub( code_ctx *ctx, void *target ) {
 	// This helper is copied into the process-wide support image.  Do not use
 	// the per-module constant pool here: its ADRP/LDR would still point into
 	// the staging image after the helper is copied.
+	load_immediate(ctx, (int64_t)(uintptr_t)target, ARM_TMP1, true);
+	encode_branch_reg(ctx, /*BLR*/1, ARM_TMP1);
+	EMIT32(ctx, 0xD4200000); // BRK #0
+}
+
+static void emit_array_bounds_stub( code_ctx *ctx, void *target ) {
+	emit_helper_prologue(ctx);
+	load_immediate(ctx, 0, X0, true);
+	load_immediate(ctx, 0, X1, false);
 	load_immediate(ctx, (int64_t)(uintptr_t)target, ARM_TMP1, true);
 	encode_branch_reg(ctx, /*BLR*/1, ARM_TMP1);
 	EMIT32(ctx, 0xD4200000); // BRK #0
@@ -2122,6 +2318,11 @@ void hl_codegen_init( jit_ctx *jit ) {
 	ctx->null_field_pos = jit->out_pos + byte_count(ctx->code);
 	emit_null_field_stub(ctx, (void*)hl_jit_null_field_access);
 	flush_helper(ctx, ctx->null_field_pos);
+
+	// hl_array_out_of_bounds stub (reached from per-site cold OOB stubs).
+	ctx->array_bounds_pos = jit->out_pos + byte_count(ctx->code);
+	emit_array_bounds_stub(ctx, (void*)hl_array_out_of_bounds);
+	flush_helper(ctx, ctx->array_bounds_pos);
 
 	// c2hl + hl2c trampolines.
 	jit->code_funs.c2hl = jit->out_pos + byte_count(ctx->code);
