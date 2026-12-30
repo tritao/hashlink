@@ -58,7 +58,7 @@ static bool gc_young_forbidden;
 // the card table while turned on and off at run time; kept mapped, as compiled code may hold its address
 static unsigned char *gc_young_auto_cards;
 
-// The systems whose JIT code may turn young collections on (gc_young_jit_default).
+// The systems whose compiled code (JIT or AOT C) may turn young collections on by default.
 #if (defined(__linux__) || defined(__APPLE__)) && defined(HL_64) && defined(HL_THREADS) && !defined(__ANDROID__) && !defined(HL_GC_LINES) && !defined(HL_GC_LIFETIME)
 #	define GC_YOUNG_BUILD 1
 #else
@@ -612,7 +612,7 @@ GC_COLD static void gc_young_auto_init( void ) {
 
 // A program compiled to C starts (hl_module_init_aot).
 HL_API void hl_gc_young_compiled_code( void ) {
-#	if defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__) && !defined(HL_GC_LINES) && !defined(HL_GC_LIFETIME)
+#	if GC_YOUNG_BUILD
 	const char *young = getenv("HL_GC_YOUNG");
 	if( gc_young_auto || gc_young_enabled || !hl_gc_satb_enabled() || gc_evac_mode || (young && *young) ) return;
 	gc_young_auto_allow();

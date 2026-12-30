@@ -468,7 +468,7 @@ GC_COLD HL_API void hl_gc_census( vbyte *label ) {
 	gc_census_walk(name);
 	gc_stop_world(false);
 	gc_global_lock(false);
-	if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready); else gc_return_malloc_memory();
+	if( gc_sweeper_enabled ) gc_wake_sweeper(); else gc_return_malloc_memory();
 }
 
 DEFINE_PRIM(_VOID, gc_census, _BYTES);

@@ -234,7 +234,7 @@ static void gc_cm_clear_listed( void ) {
 	whether the workers are to be woken for it, which the caller does once the world runs again (as gc_cm_start does).
 */
 static bool gc_cm_clear_later( void ) {
-	if( !gc_sweeper_ready ) {
+	if( !gc_sweeper_enabled ) {
 		gc_cm_clear_bits();
 		return false;
 	}
@@ -538,7 +538,7 @@ static void gc_cm_worker_main( void *param ) {
 				gc_cm_store_release(&gc_cm_clear_state,GC_CM_CLEAR_NONE);
 				gc_cm_notify();
 				// the empty-page sweep waited for the bits (gc_allocator_sweep_slice)
-				if( gc_sweeper_ready ) hl_semaphore_release(gc_sweeper_ready);
+				if( gc_sweeper_enabled ) gc_wake_sweeper();
 				continue;
 			}
 			if( gc_cm_run && (c = gc_cm_take_locked()) != NULL ) break;

@@ -96,7 +96,11 @@ static HL_INLINE void hl_gc_record_write(void *address, size_t bytes) {
  */
 static HL_INLINE void hl_gc_store_ref(void *slot, void *value, hl_type *type) {
 	(void)type;
+#if defined(__GNUC__)
+	if( __builtin_expect(hl_gc_satb_on(),0) ) {
+#else
 	if( hl_gc_satb_on() ) {
+#endif
 		void *old;
 #if defined(__GNUC__)
 		if( ((uintptr_t)slot & (sizeof(void*) - 1)) == 0 )
@@ -107,18 +111,30 @@ static HL_INLINE void hl_gc_store_ref(void *slot, void *value, hl_type *type) {
 		memcpy(&old,slot,sizeof(old));
 #endif
 		if( old ) hl_gc_satb_shade(old);
-	}
-	/* Atomic release store prevents pointer tearing against concurrent mark workers and ensures any prior
-	 * object initialization (and SATB pre-barrier) is ordered before publishing `value` on weak-memory CPUs
-	 * like ARM64; compiles to a plain store on x86-64. */
+		/* Atomic release store prevents pointer tearing against concurrent mark workers and ensures any prior
+		 * object initialization (and SATB pre-barrier) is ordered before publishing `value` on weak-memory CPUs
+		 * like ARM64. */
 #if defined(__GNUC__)
-	if( ((uintptr_t)slot & (sizeof(void*) - 1)) == 0 )
-		__atomic_store_n((void**)slot,value,__ATOMIC_RELEASE);
-	else
-		memcpy(slot,&value,sizeof(value));
+		if( ((uintptr_t)slot & (sizeof(void*) - 1)) == 0 )
+			__atomic_store_n((void**)slot,value,__ATOMIC_RELEASE);
+		else
+			memcpy(slot,&value,sizeof(value));
 #else
-	memcpy(slot,&value,sizeof(value));
+		memcpy(slot,&value,sizeof(value));
 #endif
+	} else {
+		/* Stop-the-world collections cannot start without a safepoint between the check above and here, so a
+		 * plain non-tearing store avoids an ARM64 release fence (STLR) on every pointer write when no concurrent
+		 * mark is running. */
+#if defined(__GNUC__)
+		if( ((uintptr_t)slot & (sizeof(void*) - 1)) == 0 )
+			__atomic_store_n((void**)slot,value,__ATOMIC_RELAXED);
+		else
+			memcpy(slot,&value,sizeof(value));
+#else
+		memcpy(slot,&value,sizeof(value));
+#endif
+	}
 	hl_gc_record_write(slot,sizeof(value));
 }
 static HL_INLINE void hl_gc_copy_values(void *dst, const void *src, size_t bytes, hl_type *type) {

@@ -912,7 +912,7 @@ static void gc_empty_sweep_begin(void) {
 	static int64 cap;
 	if( keep < 0 ) {
 		const char *option = getenv("HL_GC_KEEP_EMPTY");
-#if defined(__linux__) && defined(__x86_64__)
+#if !defined(GC_DEBUG) && !defined(HL_CONSOLE) && !defined(HL_EMSCRIPTEN)
 		keep = option == NULL || strcmp(option,"0") != 0;
 #else
 		keep = option != NULL && strcmp(option,"0") != 0;
@@ -1032,8 +1032,8 @@ static bool gc_allocator_trim_empty_pages( void ) {
 }
 static void gc_flush_empty_pages(void) {
 	gc_empty_sweep_begin();
-	if( gc_sweeper_ready && !gc_sweep_in_pause ) {
-		hl_semaphore_release(gc_sweeper_ready);
+	if( gc_sweeper_enabled && !gc_sweep_in_pause ) {
+		gc_wake_sweeper();
 		return;
 	}
 	gc_allocator_sweep_slice(0,false);
