@@ -806,14 +806,12 @@ static void emit_uxt_to_w( code_ctx *ctx, emit_mode in_mode, Arm64Reg Rn, Arm64R
 // ----------------------------------------------------------------------------
 static void emit_div_mod( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, Arm64Reg b, int sf );
 
-// Signed 32-bit division or remainder of `a` by a constant d >= 3 that is not a power of two, without SDIV. The same
-// magic number as emit_div_const in jit_x86_64.c, which explains it: with L = ceil(log2 d), k = 31 + L and
-// M = floor(2^k / d) + 1, trunc(a / d) is ((int64)a * M >> k) - (a >> 31) for every int32 a. `a` must not be TMP2/TMP3.
+// Signed 32-bit division or remainder of `a` by a constant d >= 3 that is not a power of two, without SDIV
+// (jit_div_const_magic in jit.h). `a` must not be TMP2/TMP3.
 static void emit_div_const( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, int d ) {
-	int L = 0;
-	while( ((int64_t)1 << L) < d ) L++;
-	int k = 31 + L;
-	uint64 magic = (((uint64)1 << k) / (uint64)d) + 1;
+	int k;
+	uint64 magic;
+	jit_div_const_magic(d, &k, &magic);
 	emit_bitfield(ctx, 1, 0, 0, 31, a, ARM_TMP3);                                   // SXTW
 	load_immediate(ctx, (int64_t)magic, ARM_TMP2, true);
 	encode_madd_msub(ctx, 1, 0, ARM_TMP2, XZR, ARM_TMP3, ARM_TMP3);                 // MUL
