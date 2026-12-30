@@ -133,6 +133,8 @@ static HL_INLINE int_val gc_hash( void *ptr ) {
 #	define GC_MEMCHK
 #endif
 
+#include "gc_platform.h"
+
 #define GC_INTERIOR_POINTERS
 #define GC_PRECISE
 
@@ -343,8 +345,7 @@ static HL_INLINE int gc_load_acquire( volatile int *flag ) {
 #define gc_free_pages		gc_free_pages_is_private_to_allocator_c
 #define gc_allocator_page_data	gc_allocator_page_data_is_private_to_allocator_c
 
-#if defined(HL_THREADS) && !defined(GC_DEBUG) && !defined(GC_MEMCHK) && !defined(HL_GC_LIFETIME)
-#	define GC_TLAB
+#ifdef GC_TLAB
 // Allocation buffers. Each thread reserves a run of consecutive free blocks of one size class and then hands them
 // out without taking the global lock or touching shared counters. A slot is only written by its own thread while it
 // runs, and by the collector once the thread is blocked, so no atomic is needed.
@@ -366,7 +367,6 @@ static HL_INLINE int gc_load_acquire( volatile int *flag ) {
 #endif
 // The largest object compiled code allocates inline (five words on 64 bits).
 #	define GC_JIT_INLINE_MAX	(5 * (int)sizeof(void*))
-# define GC_ALLOC_FAST_SUPPORTED
 static bool gc_alloc_fast = true;
 /*
 	Free blocks are found in runs, and after a few collections most runs are short: one run per refill made a thread take
@@ -1531,13 +1531,7 @@ static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 	return NULL;
 }
 
-// Compiled code allocates small objects and integer boxes from the thread's TLAB on these targets: the prepare functions
-// below describe the fast path, and the JIT backend emits it. Both sides must support a target before it is listed.
-// Not Android: there the VM is a library the app loads later, so current_thread is dynamic TLS and its offset from the
-// thread pointer differs per thread; code that read it at the offset measured on one thread faulted on the others.
-#if defined(GC_TLAB) && defined(HL_TLAB_STATIC_TLS)
-#	define GC_JIT_INLINE_ALLOC
-#endif
+// GC_JIT_INLINE_ALLOC is centralized in gc_platform.h.
 
 static void gc_tlab_describe_guards( hl_jit_alloc_data *data ) {
 #define ADD_GUARD(value,bits,T) { \

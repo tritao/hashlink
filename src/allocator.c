@@ -912,7 +912,7 @@ static void gc_empty_sweep_begin(void) {
 	static int64 cap;
 	if( keep < 0 ) {
 		const char *option = getenv("HL_GC_KEEP_EMPTY");
-#if !defined(GC_DEBUG) && !defined(HL_CONSOLE) && !defined(HL_EMSCRIPTEN)
+#if GC_KEEP_EMPTY_DEFAULT
 		keep = option == NULL || strcmp(option,"0") != 0;
 #else
 		keep = option != NULL && strcmp(option,"0") != 0;
