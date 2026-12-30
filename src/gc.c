@@ -49,6 +49,7 @@ HL_API double hl_sys_time( void );
 #	include <sched.h>
 #	include <unistd.h>
 #endif
+#include "gc_sync.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
 #	include <pthread.h>
@@ -2132,46 +2133,29 @@ static int mark_threads_pending = 0;
 static bool mark_threads_started = false;
 #ifdef HL_THREADS
 static void mark_thread_main( void *param );
-#ifdef HL_WIN
-static CRITICAL_SECTION mark_sync_cs, mark_work_cs;
-static CONDITION_VARIABLE mark_start_cv, mark_done_cv, mark_work_cv;
+static gc_mutex_t mark_sync_mutex = GC_MUTEX_INIT;
+static gc_mutex_t mark_work_mutex = GC_MUTEX_INIT;
+static gc_cond_t mark_start_cv = GC_COND_INIT;
+static gc_cond_t mark_done_cv = GC_COND_INIT;
+static gc_cond_t mark_work_cv = GC_COND_INIT;
 static void gc_mark_sync_init( void ) {
-	InitializeCriticalSection(&mark_sync_cs);
-	InitializeConditionVariable(&mark_start_cv);
-	InitializeConditionVariable(&mark_done_cv);
-	InitializeCriticalSection(&mark_work_cs);
-	InitializeConditionVariable(&mark_work_cv);
+	gc_mutex_init(&mark_sync_mutex);
+	gc_cond_init(&mark_start_cv);
+	gc_cond_init(&mark_done_cv);
+	gc_mutex_init(&mark_work_mutex);
+	gc_cond_init(&mark_work_cv);
 }
-static void mark_sync_lock( void ) { EnterCriticalSection(&mark_sync_cs); }
-static void mark_sync_unlock( void ) { LeaveCriticalSection(&mark_sync_cs); }
-static void mark_start_wait( void ) { SleepConditionVariableCS(&mark_start_cv, &mark_sync_cs, INFINITE); }
-static void mark_start_broadcast( void ) { WakeAllConditionVariable(&mark_start_cv); }
-static void mark_done_wait( void ) { SleepConditionVariableCS(&mark_done_cv, &mark_sync_cs, INFINITE); }
-static void mark_done_signal( void ) { WakeConditionVariable(&mark_done_cv); }
-static void mark_work_lock( void ) { EnterCriticalSection(&mark_work_cs); }
-static void mark_work_unlock( void ) { LeaveCriticalSection(&mark_work_cs); }
-static void mark_work_wait( void ) { SleepConditionVariableCS(&mark_work_cv, &mark_work_cs, INFINITE); }
-static void mark_work_signal( void ) { WakeConditionVariable(&mark_work_cv); }
-static void mark_work_broadcast( void ) { WakeAllConditionVariable(&mark_work_cv); }
-#else
-static pthread_mutex_t mark_sync_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t mark_start_cv = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t mark_done_cv = PTHREAD_COND_INITIALIZER;
-static pthread_mutex_t mark_work_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t mark_work_cv = PTHREAD_COND_INITIALIZER;
-static void gc_mark_sync_init( void ) {}
-static void mark_sync_lock( void ) { pthread_mutex_lock(&mark_sync_mutex); }
-static void mark_sync_unlock( void ) { pthread_mutex_unlock(&mark_sync_mutex); }
-static void mark_start_wait( void ) { pthread_cond_wait(&mark_start_cv, &mark_sync_mutex); }
-static void mark_start_broadcast( void ) { pthread_cond_broadcast(&mark_start_cv); }
-static void mark_done_wait( void ) { pthread_cond_wait(&mark_done_cv, &mark_sync_mutex); }
-static void mark_done_signal( void ) { pthread_cond_signal(&mark_done_cv); }
-static void mark_work_lock( void ) { pthread_mutex_lock(&mark_work_mutex); }
-static void mark_work_unlock( void ) { pthread_mutex_unlock(&mark_work_mutex); }
-static void mark_work_wait( void ) { pthread_cond_wait(&mark_work_cv, &mark_work_mutex); }
-static void mark_work_signal( void ) { pthread_cond_signal(&mark_work_cv); }
-static void mark_work_broadcast( void ) { pthread_cond_broadcast(&mark_work_cv); }
-#endif
+static void mark_sync_lock( void ) { gc_mutex_lock(&mark_sync_mutex); }
+static void mark_sync_unlock( void ) { gc_mutex_unlock(&mark_sync_mutex); }
+static void mark_start_wait( void ) { gc_cond_wait(&mark_start_cv, &mark_sync_mutex); }
+static void mark_start_broadcast( void ) { gc_cond_broadcast(&mark_start_cv); }
+static void mark_done_wait( void ) { gc_cond_wait(&mark_done_cv, &mark_sync_mutex); }
+static void mark_done_signal( void ) { gc_cond_signal(&mark_done_cv); }
+static void mark_work_lock( void ) { gc_mutex_lock(&mark_work_mutex); }
+static void mark_work_unlock( void ) { gc_mutex_unlock(&mark_work_mutex); }
+static void mark_work_wait( void ) { gc_cond_wait(&mark_work_cv, &mark_work_mutex); }
+static void mark_work_signal( void ) { gc_cond_signal(&mark_work_cv); }
+static void mark_work_broadcast( void ) { gc_cond_broadcast(&mark_work_cv); }
 static void gc_ensure_mark_threads( void ) {
 	if( gc_mark_threads <= 1 ) return;
 	mark_sync_lock();
@@ -3705,56 +3689,24 @@ static void gc_sweeper_walk( void ) {
 }
 static bool gc_sweeper_started = false;
 static int gc_sweeper_pending = 0;
-#ifdef HL_WIN
-static CRITICAL_SECTION gc_sweeper_cs;
-static CONDITION_VARIABLE gc_sweeper_cv;
+static gc_mutex_t gc_sweeper_mutex = GC_MUTEX_INIT;
+static gc_cond_t gc_sweeper_cv = GC_COND_INIT;
 static void gc_sweeper_sync_init( void ) {
-	InitializeCriticalSection(&gc_sweeper_cs);
-	InitializeConditionVariable(&gc_sweeper_cv);
+	gc_mutex_init(&gc_sweeper_mutex);
+	gc_cond_init(&gc_sweeper_cv);
 }
-static void gc_sweeper_lock( void ) { EnterCriticalSection(&gc_sweeper_cs); }
-static void gc_sweeper_unlock( void ) { LeaveCriticalSection(&gc_sweeper_cs); }
-static void gc_sweeper_signal( void ) { WakeConditionVariable(&gc_sweeper_cv); }
+static void gc_sweeper_lock( void ) { gc_mutex_lock(&gc_sweeper_mutex); }
+static void gc_sweeper_unlock( void ) { gc_mutex_unlock(&gc_sweeper_mutex); }
+static void gc_sweeper_signal( void ) { gc_cond_signal(&gc_sweeper_cv); }
 static bool gc_sweeper_wait( double timeout_sec ) {
 	gc_sweeper_lock();
 	if( timeout_sec < 0 ) {
 		while( gc_sweeper_pending == 0 )
-			SleepConditionVariableCS(&gc_sweeper_cv, &gc_sweeper_cs, INFINITE);
+			gc_cond_wait(&gc_sweeper_cv, &gc_sweeper_mutex);
 	} else if( gc_sweeper_pending == 0 ) {
-		ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_sec * 1000.0);
+		gc_deadline_t deadline = gc_deadline_after_sec(timeout_sec);
 		while( gc_sweeper_pending == 0 ) {
-			ULONGLONG now = GetTickCount64();
-			if( now >= deadline ) break;
-			SleepConditionVariableCS(&gc_sweeper_cv, &gc_sweeper_cs, (DWORD)(deadline - now));
-		}
-	}
-	bool woken = gc_sweeper_pending > 0;
-	if( woken ) gc_sweeper_pending = 0;
-	gc_sweeper_unlock();
-	return woken;
-}
-#else
-static pthread_mutex_t gc_sweeper_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gc_sweeper_cv = PTHREAD_COND_INITIALIZER;
-static void gc_sweeper_sync_init( void ) {}
-static void gc_sweeper_lock( void ) { pthread_mutex_lock(&gc_sweeper_mutex); }
-static void gc_sweeper_unlock( void ) { pthread_mutex_unlock(&gc_sweeper_mutex); }
-static void gc_sweeper_signal( void ) { pthread_cond_signal(&gc_sweeper_cv); }
-static bool gc_sweeper_wait( double timeout_sec ) {
-	gc_sweeper_lock();
-	if( timeout_sec < 0 ) {
-		while( gc_sweeper_pending == 0 )
-			pthread_cond_wait(&gc_sweeper_cv, &gc_sweeper_mutex);
-	} else if( gc_sweeper_pending == 0 ) {
-		struct timespec ts;
-		clock_gettime(CLOCK_REALTIME, &ts);
-		time_t secs = (time_t)timeout_sec;
-		long nsecs = (long)((timeout_sec - (double)secs) * 1e9);
-		ts.tv_sec += secs;
-		ts.tv_nsec += nsecs;
-		if( ts.tv_nsec >= 1000000000L ) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-		while( gc_sweeper_pending == 0 ) {
-			if( pthread_cond_timedwait(&gc_sweeper_cv, &gc_sweeper_mutex, &ts) == ETIMEDOUT )
+			if( gc_cond_timedwait_until(&gc_sweeper_cv, &gc_sweeper_mutex, deadline) )
 				break;
 		}
 	}
@@ -3763,7 +3715,6 @@ static bool gc_sweeper_wait( double timeout_sec ) {
 	gc_sweeper_unlock();
 	return woken;
 }
-#endif
 
 /* Gives the empty pages' memory back after the pause, a slice at a time under the global lock: freeing memory costs the
  * system time in proportion to it, which the pause would otherwise pay. Allocation flushes a page before using it, and
@@ -3772,9 +3723,7 @@ static bool gc_sweeper_wait( double timeout_sec ) {
  * It then waits for the next collection, and when none comes for gc_idle_seconds gives back what the sweep kept. */
 static void gc_sweeper_main( void *param ) {
 	(void)param;
-	// Sweeper takes the GC lock and may spawn lazily while the profiler pool is full; never wait for the consumer.
-	hl_prof_no_wait(true);
-	hl_thread_set_name(hl_thread_current(), "hl.gc.sweeper");
+	hl_gc_worker_thread_init("hl.gc.sweeper");
 	bool woken = false;
 	while( true ) {
 		if( !woken ) gc_sweeper_wait(-1.0);
@@ -3808,14 +3757,11 @@ static void gc_wake_sweeper( void ) {
 }
 
 static void mark_thread_main( void *param ) {
-	// Marking runs while a collection holds the GC lock, which the profiler's consumer can be waiting for.
-	// Set no-wait before hl_thread_set_name, which emits a profiler event and may spawn lazily mid-collection.
-	hl_prof_no_wait(true);
 	int index = (int)(int_val)param;
 	gc_mthread *inf = &mark_threads[index];
 	char name[32];
 	snprintf(name,sizeof(name),"hl.gc.mark.%d",index);
-	hl_thread_set_name(hl_thread_current(),name);
+	hl_gc_worker_thread_init(name);
 	gc_worker_freelists_own(index);
 	while( true ) {
 		mark_sync_lock();

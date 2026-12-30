@@ -74,52 +74,22 @@ static int gc_cm_nworkers = 2;
  * The workers wait on one condition, for work, a mark starting or bits to clear; the collector and a caller of
  * hl_gc_major wait on the other, for the workers going idle, the bits cleared or a collection ending. With one, the
  * last worker to go idle woke the others, which went idle again and woke it: they never slept. */
-#if !defined(HL_THREADS)
-static void gc_cm_lock( void ) {}
-static void gc_cm_unlock( void ) {}
-static void gc_cm_wait( void ) {}
-static void gc_cm_notify( void ) {}
-static void gc_cm_worker_wait( void ) {}
-static void gc_cm_worker_wait_briefly( void ) {}
-static void gc_cm_wake_workers( void ) {}
-static void gc_cm_wake_worker( void ) {}
-static void gc_cm_sync_init( void ) {}
-#elif defined(HL_WIN)
-static CRITICAL_SECTION gc_cm_lock_cs;
-static CONDITION_VARIABLE gc_cm_done_cv, gc_cm_work_cv;
-static void gc_cm_lock( void ) { EnterCriticalSection(&gc_cm_lock_cs); }
-static void gc_cm_unlock( void ) { LeaveCriticalSection(&gc_cm_lock_cs); }
-static void gc_cm_wait( void ) { SleepConditionVariableCS(&gc_cm_done_cv,&gc_cm_lock_cs,INFINITE); }
-static void gc_cm_notify( void ) { WakeAllConditionVariable(&gc_cm_done_cv); }
-static void gc_cm_worker_wait( void ) { SleepConditionVariableCS(&gc_cm_work_cv,&gc_cm_lock_cs,INFINITE); }
-static void gc_cm_worker_wait_briefly( void ) { SleepConditionVariableCS(&gc_cm_work_cv,&gc_cm_lock_cs,2); }
-static void gc_cm_wake_workers( void ) { WakeAllConditionVariable(&gc_cm_work_cv); }
-static void gc_cm_wake_worker( void ) { WakeConditionVariable(&gc_cm_work_cv); }
+static gc_mutex_t gc_cm_mutex = GC_MUTEX_INIT;
+static gc_cond_t gc_cm_done_cv = GC_COND_INIT;
+static gc_cond_t gc_cm_work_cv = GC_COND_INIT;
 static void gc_cm_sync_init( void ) {
-	InitializeCriticalSection(&gc_cm_lock_cs);
-	InitializeConditionVariable(&gc_cm_done_cv);
-	InitializeConditionVariable(&gc_cm_work_cv);
+	gc_mutex_init(&gc_cm_mutex);
+	gc_cond_init(&gc_cm_done_cv);
+	gc_cond_init(&gc_cm_work_cv);
 }
-#else
-static pthread_mutex_t gc_cm_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gc_cm_done_cv = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t gc_cm_work_cv = PTHREAD_COND_INITIALIZER;
-static void gc_cm_lock( void ) { pthread_mutex_lock(&gc_cm_mutex); }
-static void gc_cm_unlock( void ) { pthread_mutex_unlock(&gc_cm_mutex); }
-static void gc_cm_wait( void ) { pthread_cond_wait(&gc_cm_done_cv,&gc_cm_mutex); }
-static void gc_cm_notify( void ) { pthread_cond_broadcast(&gc_cm_done_cv); }
-static void gc_cm_worker_wait( void ) { pthread_cond_wait(&gc_cm_work_cv,&gc_cm_mutex); }
-static void gc_cm_worker_wait_briefly( void ) {
-	struct timespec t;
-	clock_gettime(CLOCK_REALTIME,&t);
-	t.tv_nsec += 2000000;
-	if( t.tv_nsec >= 1000000000 ) { t.tv_sec++; t.tv_nsec -= 1000000000; }
-	pthread_cond_timedwait(&gc_cm_work_cv,&gc_cm_mutex,&t);
-}
-static void gc_cm_wake_workers( void ) { pthread_cond_broadcast(&gc_cm_work_cv); }
-static void gc_cm_wake_worker( void ) { pthread_cond_signal(&gc_cm_work_cv); }
-static void gc_cm_sync_init( void ) {}
-#endif
+static void gc_cm_lock( void ) { gc_mutex_lock(&gc_cm_mutex); }
+static void gc_cm_unlock( void ) { gc_mutex_unlock(&gc_cm_mutex); }
+static void gc_cm_wait( void ) { gc_cond_wait(&gc_cm_done_cv,&gc_cm_mutex); }
+static void gc_cm_notify( void ) { gc_cond_broadcast(&gc_cm_done_cv); }
+static void gc_cm_worker_wait( void ) { gc_cond_wait(&gc_cm_work_cv,&gc_cm_mutex); }
+static void gc_cm_worker_wait_briefly( void ) { (void)gc_cond_timedwait_ms(&gc_cm_work_cv,&gc_cm_mutex,2); }
+static void gc_cm_wake_workers( void ) { gc_cond_broadcast(&gc_cm_work_cv); }
+static void gc_cm_wake_worker( void ) { gc_cond_signal(&gc_cm_work_cv); }
 static gc_cm_chunk *gc_cm_work = NULL;
 static gc_cm_chunk *gc_cm_barrier_chunk = NULL;
 static gc_cm_chunk *gc_cm_spare = NULL;
@@ -520,11 +490,9 @@ static void gc_cm_process( gc_cm_local *l ) {
 }
 
 static void gc_cm_worker_main( void *param ) {
-	// Never stall on the profiler pool if spawned while another thread holds GC/profiler locks.
-	hl_prof_no_wait(true);
 	char name[32];
 	snprintf(name,sizeof(name),"hl.gc.cmark.%d",(int)(int_val)param);
-	hl_thread_set_name(hl_thread_current(),name);
+	hl_gc_worker_thread_init(name);
 	gc_cm_local local = {0};
 	gc_cm_lock();
 	while( true ) {
