@@ -76,6 +76,7 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ImportGroup Label="ExtensionSettings">
+    <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.props" />
   </ImportGroup>
   <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
@@ -135,7 +136,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib</AdditionalDependencies>
       <RandomizedBaseAddress>false</RandomizedBaseAddress>
       <DataExecutionPrevention>false</DataExecutionPrevention>
       <LargeAddressAware>true</LargeAddressAware>
@@ -158,7 +159,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
       <RandomizedBaseAddress>false</RandomizedBaseAddress>
       <DataExecutionPrevention>false</DataExecutionPrevention>
       <StackReserveSize>4194304</StackReserveSize>
@@ -191,7 +192,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib</AdditionalDependencies>
       <LargeAddressAware>true</LargeAddressAware>
     </Link>
     <Manifest>
@@ -222,7 +223,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib</AdditionalDependencies>
       <LargeAddressAware>true</LargeAddressAware>
     </Link>
     <Manifest>
@@ -252,7 +253,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
@@ -281,15 +282,23 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
     </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="include\lz4\lz4.c" />
     <ClCompile Include="src\code.c" />
     <ClCompile Include="src\debugger.c" />
+    <ClCompile Include="src\diagnostics.c" />
+    <ClCompile Include="src\diagnostics_transport.c" />
+    <ClCompile Include="src\hlpatch.c" />
+    <ClCompile Include="src\hlruntime.c" />
+    <ClCompile Include="src\jit_gdb.c" />
+    <ClCompile Include="src\link.c" />
+    <ClCompile Include="src\prof_boundary.c" />
     <ClCompile Include="src\jit.c" />
     <ClCompile Include="src\jit_dump.c" />
     <ClCompile Include="src\jit_emit.c" />
@@ -298,6 +307,9 @@
     <ClCompile Include="src\main.c" />
     <ClCompile Include="src\module.c" />
     <ClCompile Include="src\profile.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <MASM Include="src\prof_boundary_x64.asm" Condition="'$(Platform)'=='x64'" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\data_struct.h" />
@@ -309,5 +321,6 @@
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
+    <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.targets" />
   </ImportGroup>
 </Project>
