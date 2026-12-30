@@ -575,6 +575,29 @@ static int gc_owner_class_register( void *owner ) {
 
 static hl_threads_info gc_threads;
 
+/*
+	`hl_gc_sole_tlab` is a one-way latch, written with the global lock held. No second thread runs program code before
+	`hl_register_thread` returns, and it clears the pointer before that. A first thread still holding the old value holds
+	its own buffers. It is never set again, so no reader can get another thread's.
+*/
+void *hl_gc_sole_tlab = NULL;
+#ifdef GC_TLAB
+static bool gc_sole_tlab_disabled = false;
+
+static void gc_sole_tlab_store( void *tlab ) {
+#	ifdef HL_VCC
+	InterlockedExchangePointer((PVOID volatile*)&hl_gc_sole_tlab,tlab);
+#	else
+	__atomic_store_n(&hl_gc_sole_tlab,tlab,__ATOMIC_RELEASE);
+#	endif
+}
+
+static void gc_sole_tlab_disable( void ) {
+	gc_sole_tlab_disabled = true;
+	gc_sole_tlab_store(NULL);
+}
+#endif
+
 #if defined(HL_THREADS) && defined(__linux__) && !defined(__ANDROID__) && defined(__GNUC__)
 // The VM is linked in at startup, so the cheap initial-exec TLS model applies and each allocation skips __tls_get_addr.
 __attribute__((visibility("default"), tls_model("initial-exec"))) HL_THREAD_VAR hl_thread_info *hl_gc_current_thread;
@@ -879,6 +902,12 @@ HL_API void hl_register_thread( void *stack_top ) {
 	t->stack_top = stack_top;
 	t->flags = HL_TRACK_MASK << HL_TREAD_TRACK_SHIFT;
 	current_thread = t;
+#	ifdef GC_TLAB
+	// Another thread is registered: stop sharing its buffers before this thread can run anything that allocates.
+	gc_global_lock(true);
+	if( gc_threads.count > 0 ) gc_sole_tlab_disable();
+	gc_global_lock(false);
+#	endif
 	if( hl_setup.thread_registered ) hl_setup.thread_registered();
 	hl_add_root(&t->exc_value);
 	hl_add_root(&t->exc_handler);
@@ -888,6 +917,13 @@ HL_API void hl_register_thread( void *stack_top ) {
 	memcpy(all,gc_threads.threads,sizeof(void*)*gc_threads.count);
 	gc_threads.threads = all;
 	all[gc_threads.count++] = t;
+#	ifdef GC_TLAB
+	// Checked again under the lock that appends: two first threads may have registered at once.
+	if( gc_threads.count == 1 && !gc_sole_tlab_disabled )
+		gc_sole_tlab_store(t->gc_tlab);
+	else
+		gc_sole_tlab_disable();
+#	endif
 	gc_global_lock(false);
 }
 
@@ -909,6 +945,7 @@ HL_API void hl_unregister_thread() {
 		}
 #	ifdef GC_TLAB
 	if( t->gc_tlab ) {
+		if( hl_gc_sole_tlab == t->gc_tlab ) gc_sole_tlab_disable();
 		gc_free_batch_flush(t);
 		gc_tlab_return_unused(t);
 		gc_young_note_unused(t);
@@ -1578,7 +1615,13 @@ static bool gc_tlab_alloc_prepare( hl_type *type, hl_jit_alloc_data *data, bool 
 	return true;
 }
 
-/** Whether JIT-compiled code can allocate inline on this target (see GC_JIT_INLINE_ALLOC). */
+/* macOS ARM64 has no static TLS offset, so its JIT reads `hl_gc_sole_tlab` instead: objects are allocated inline while
+   the program has one thread. */
+#if defined(GC_TLAB) && !defined(HL_TLAB_STATIC_TLS) && defined(__APPLE__) && defined(__aarch64__)
+#	define GC_JIT_SOLE_ALLOC
+#endif
+
+/** Whether JIT-compiled code can allocate objects and integer boxes inline on any thread (see GC_JIT_INLINE_ALLOC). */
 HL_API bool hl_jit_alloc_supported( void ) {
 #ifdef GC_JIT_INLINE_ALLOC
 	return true;
@@ -1588,8 +1631,10 @@ HL_API bool hl_jit_alloc_supported( void ) {
 }
 
 HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
-#ifdef GC_JIT_INLINE_ALLOC
+#if defined(GC_JIT_INLINE_ALLOC)
 	return gc_tlab_alloc_prepare(type, data, true);
+#elif defined(GC_JIT_SOLE_ALLOC)
+	return gc_tlab_alloc_prepare(type, data, false);
 #else
 	(void)type; (void)data;
 	return false;

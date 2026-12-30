@@ -761,6 +761,11 @@ typedef union {
 } hl_alloc_block_state;
 HL_API hl_alloc_block_state hl_alloc_blocked;
 
+/* The allocation buffers (`gc_tlab`) of the program's only registered thread, for compiled code where reading the thread's
+   own takes a call (gc_inline.h). Set by the first registration, cleared for good when a second thread registers or that
+   thread unregisters, and NULL from then on. */
+HL_API void *hl_gc_sole_tlab;
+
 // Private JIT/runtime contract. The descriptor belongs to one compiled function.
 typedef struct {
 	void *address;

@@ -35,6 +35,7 @@
 #include <hlmodule.h>
 #include <jit.h>
 #include "jit_aarch64_emit.h"
+#include "gc_platform.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -1459,12 +1460,19 @@ static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, 
 		emit_ld_st(ctx, true, M_UI8, ARM_TMP1, ARM_TMP1, 0);
 		slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
 	}
+#ifdef HL_TLAB_STATIC_TLS
 	// The thread's hl_thread_info, at the offset from the thread pointer that prepare measured, then its TLAB.
 	EMIT32(ctx, 0xD53BD040 | ARM_TMP1); // MRS X16, TPIDR_EL0
 	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, data->tls_offset);
 	slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
 	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, (int)offsetof(hl_thread_info,gc_tlab));
 	slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
+#else
+	// The only thread's TLAB; NULL once a second thread has registered, and then every allocation takes the slow path.
+	load_immediate(ctx, (int64_t)(uintptr_t)&hl_gc_sole_tlab, ARM_TMP1, true);
+	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, 0);
+	slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
+#endif
 	// Bump the slot's cursor when the block fits below its limit.
 	emit_ld_st(ctx, true, M_PTR, dst, ARM_TMP1, data->slot_offset);
 	slow[nslow++] = alloc_cbz(ctx, dst, false);
