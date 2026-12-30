@@ -259,7 +259,8 @@ typedef struct {
 	bool alloc_box; // Independent opt-in integer boxing expansion.
 	bool inline_arrays; // Backend handles OJitArrayGet / OJitArrayCheck / OJitArrayGetUnchecked.
 	bool fp_intrinsics; // Backend handles OJitSqrt / OJitAbs / OJitFloor / OJitCeil / OJitSpanGet*.
-	bool imm_folding; // Backend handles folded non-negative M_I32 BINOP immediates.
+	bool imm_folding; // Backend handles folded non-negative integer BINOP and CMP immediates.
+	bool phi_loop_pressure; // Judge a register phi by its own loop's pressure (regs_relax_loop_phis).
 	int regopt; // Backend-supported HL_JIT_REGOPT bits; zero retains baseline.
 	ereg req_bit_shifts;
 	ereg req_div_a;
@@ -395,6 +396,21 @@ bool hl_jit_patch_entry_jump( void *entry, void *stub );
 int hl_jit_entry_pad( hl_module *m );
 /** Where a jump table entry to register-pass instruction `target` lands: past the edge blocks that hold only a jump. */
 int hl_jit_jump_destination( jit_ctx *jit, int target );
+
+// The multiplier and shift that divide an int32 n by a constant d without a divide instruction. With L = ceil(log2 d),
+// k = 31 + L and M = floor(2^k / d) + 1, trunc(n / d) is ((int64)n * M >> k) - (n >> 31) for every int32 n: M overshoots
+// 2^k / d by a little (never zero, never more than 1), which keeps floor(n * M / 2^k) within 1 / d of n / d for
+// |n| <= 2^31 without crossing an integer; the subtraction then turns the floor for a negative n into the truncation.
+// M < 2^32 + 1, so the product fits in 64 bits. Checked against hardware division for every n at several divisors,
+// including 139968, and for edge and random n at every divisor below 70000 and around every power of two.
+// Precondition: d >= 2 (the formula does not hold for d = 1, and d <= 0 has no magic number here). Powers of two are
+// valid, though shifts do better: x86-64 passes them, AArch64 only d >= 3 that are not one.
+static inline void jit_div_const_magic( int d, int *shift, uint64 *magic ) {
+	int L = 0;
+	while( ((int64)1 << L) < d ) L++;
+	*shift = 31 + L;
+	*magic = (((uint64)1 << *shift) / (uint64)d) + 1;
+}
 
 static ereg _reg_chk( ereg r, rkind k, ereg ret ) {
 	if( REG_KIND(r) != k ) jit_assert();

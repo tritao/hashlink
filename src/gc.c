@@ -51,10 +51,7 @@ HL_API double hl_sys_time( void );
 #endif
 #include "gc_sync.h"
 
-#if defined(__APPLE__) && defined(__aarch64__)
-#	include <pthread.h>
-#	include <libkern/OSCacheControl.h>
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 #	include <android/log.h>
 #	include <pthread.h>
 #	include <stdint.h>
@@ -578,6 +575,29 @@ static int gc_owner_class_register( void *owner ) {
 
 static hl_threads_info gc_threads;
 
+/*
+	`hl_gc_sole_tlab` is a one-way latch, written with the global lock held. No second thread runs program code before
+	`hl_register_thread` returns, and it clears the pointer before that. A first thread still holding the old value holds
+	its own buffers. It is never set again, so no reader can get another thread's.
+*/
+void *hl_gc_sole_tlab = NULL;
+#ifdef GC_TLAB
+static bool gc_sole_tlab_disabled = false;
+
+static void gc_sole_tlab_store( void *tlab ) {
+#	ifdef HL_VCC
+	InterlockedExchangePointer((PVOID volatile*)&hl_gc_sole_tlab,tlab);
+#	else
+	__atomic_store_n(&hl_gc_sole_tlab,tlab,__ATOMIC_RELEASE);
+#	endif
+}
+
+static void gc_sole_tlab_disable( void ) {
+	gc_sole_tlab_disabled = true;
+	gc_sole_tlab_store(NULL);
+}
+#endif
+
 #if defined(HL_THREADS) && defined(__linux__) && !defined(__ANDROID__) && defined(__GNUC__)
 // The VM is linked in at startup, so the cheap initial-exec TLS model applies and each allocation skips __tls_get_addr.
 __attribute__((visibility("default"), tls_model("initial-exec"))) HL_THREAD_VAR hl_thread_info *hl_gc_current_thread;
@@ -882,6 +902,12 @@ HL_API void hl_register_thread( void *stack_top ) {
 	t->stack_top = stack_top;
 	t->flags = HL_TRACK_MASK << HL_TREAD_TRACK_SHIFT;
 	current_thread = t;
+#	ifdef GC_TLAB
+	// Another thread is registered: stop sharing its buffers before this thread can run anything that allocates.
+	gc_global_lock(true);
+	if( gc_threads.count > 0 ) gc_sole_tlab_disable();
+	gc_global_lock(false);
+#	endif
 	if( hl_setup.thread_registered ) hl_setup.thread_registered();
 	hl_add_root(&t->exc_value);
 	hl_add_root(&t->exc_handler);
@@ -891,6 +917,13 @@ HL_API void hl_register_thread( void *stack_top ) {
 	memcpy(all,gc_threads.threads,sizeof(void*)*gc_threads.count);
 	gc_threads.threads = all;
 	all[gc_threads.count++] = t;
+#	ifdef GC_TLAB
+	// Checked again under the lock that appends: two first threads may have registered at once.
+	if( gc_threads.count == 1 && !gc_sole_tlab_disabled )
+		gc_sole_tlab_store(t->gc_tlab);
+	else
+		gc_sole_tlab_disable();
+#	endif
 	gc_global_lock(false);
 }
 
@@ -912,6 +945,7 @@ HL_API void hl_unregister_thread() {
 		}
 #	ifdef GC_TLAB
 	if( t->gc_tlab ) {
+		if( hl_gc_sole_tlab == t->gc_tlab ) gc_sole_tlab_disable();
 		gc_free_batch_flush(t);
 		gc_tlab_return_unused(t);
 		gc_young_note_unused(t);
@@ -1581,7 +1615,13 @@ static bool gc_tlab_alloc_prepare( hl_type *type, hl_jit_alloc_data *data, bool 
 	return true;
 }
 
-/** Whether JIT-compiled code can allocate inline on this target (see GC_JIT_INLINE_ALLOC). */
+/* macOS ARM64 has no static TLS offset, so its JIT reads `hl_gc_sole_tlab` instead: objects are allocated inline while
+   the program has one thread. */
+#if defined(GC_TLAB) && !defined(HL_TLAB_STATIC_TLS) && defined(__APPLE__) && defined(__aarch64__)
+#	define GC_JIT_SOLE_ALLOC
+#endif
+
+/** Whether JIT-compiled code can allocate objects and integer boxes inline on any thread (see GC_JIT_INLINE_ALLOC). */
 HL_API bool hl_jit_alloc_supported( void ) {
 #ifdef GC_JIT_INLINE_ALLOC
 	return true;
@@ -1591,8 +1631,10 @@ HL_API bool hl_jit_alloc_supported( void ) {
 }
 
 HL_API bool hl_jit_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) {
-#ifdef GC_JIT_INLINE_ALLOC
+#if defined(GC_JIT_INLINE_ALLOC)
 	return gc_tlab_alloc_prepare(type, data, true);
+#elif defined(GC_JIT_SOLE_ALLOC)
+	return gc_tlab_alloc_prepare(type, data, false);
 #else
 	(void)type; (void)data;
 	return false;
@@ -1840,22 +1882,10 @@ static HL_INLINE void gc_note_alloc_type( void *ptr, hl_type *t, int kind ) {
 // Zeroes a block just allocated. A block over many system pages has their memory asked for at once: touching it instead takes
 // a fault for every page, which costs more than the zeroing. Every byte is about to be written, so this maps nothing unused.
 static void gc_zero_block( void *ptr, int size ) {
-#if defined(__linux__) && !defined(GC_DEBUG)
-#	ifndef MADV_POPULATE_WRITE
-#		define MADV_POPULATE_WRITE 23
-#	endif
-	static bool unsupported = false; // kernels before 5.14, or with larger pages; set under the global lock
-	if( size >= GC_PAGE_SIZE && !unsupported ) {
-		// Aligned for systems with pages of up to 16 KB; the ends are touched as they are zeroed.
-		int_val from = ((int_val)ptr + 0x3FFF) & ~(int_val)0x3FFF;
-		int_val to = ((int_val)ptr + size) & ~(int_val)0x3FFF;
-		if( madvise((void*)from,(size_t)(to - from),MADV_POPULATE_WRITE) == 0 ) {
-			// A large block has a new mapping to itself, which the system zeroed.
-			if( size >= GC_LARGE_BLOCK ) return;
-		} else if( errno == EINVAL )
-			unsupported = true;
+	if( size >= GC_PAGE_SIZE && gc_vm_prefault(ptr,(size_t)size) ) {
+		// A large block has a new mapping to itself, which the system zeroed.
+		if( size >= GC_LARGE_BLOCK ) return;
 	}
-#endif
 	MZERO(ptr,size);
 }
 
@@ -2262,6 +2292,20 @@ static HL_INLINE bool atomic_bit_set( unsigned char *addr, unsigned char bitmask
 #define GC_MARK_CHUNK 512
 // Between two looks at whether a thread waits, in blocks.
 #define GC_MARK_SHARE_EVERY 64
+// The collecting thread marks alone up to this many blocks, and wakes the mark threads only for a graph larger than that:
+// most young collections mark less, and waking the threads and waiting for them to sleep again takes longer than such a
+// mark does. A multiple of GC_MARK_SHARE_EVERY.
+#define GC_MARK_SOLO_BLOCKS 8192
+// GC_MARK_SOLO_BLOCKS, or 0 to hand every mark to the mark threads at once (HL_GC_THREADS asked for a number of them).
+static int gc_mark_solo_blocks = GC_MARK_SOLO_BLOCKS;
+// The count at which gc_flush_mark stops and leaves the rest on its stack. Set only while the collecting thread marks
+// alone, with the mark threads idle.
+static int gc_mark_solo_limit = 0;
+
+static HL_INLINE void gc_mark_push( gc_mstack *stack, void *block ) {
+	if( stack->cur == stack->end ) stack->cur = hl_gc_mark_grow(stack);
+	*stack->cur++ = block;
+}
 // How often a thread without work looks for some before it sleeps, pausing in between.
 #define GC_MARK_IDLE_SPINS 256
 typedef struct gc_mark_chunk {
@@ -2509,10 +2553,20 @@ static int gc_flush_mark( gc_mstack *stack ) {
 		vdynamic *ptr = (vdynamic*)block;
 		ptr += 0; // prevent unreferenced warning
 #		endif
-		if( (++count & (GC_MARK_SHARE_EVERY - 1)) == 0 && gc_mark_pool_wanted() ) {
-			GC_STACK_END();
-			gc_mark_pool_give(stack);
-			GC_STACK_RESUME();
+		if( (++count & (GC_MARK_SHARE_EVERY - 1)) == 0 ) {
+			if( count == gc_mark_solo_limit ) {
+				// This block and those prefetched go back, marked and not yet scanned, for the mark threads.
+				GC_STACK_END();
+				gc_mark_push(stack,block);
+				for(;ahead_count;ahead_count--,ahead_first = (ahead_first + 1) & (GC_MARK_AHEAD - 1))
+					gc_mark_push(stack,ahead[ahead_first].block);
+				return count;
+			}
+			if( gc_mark_pool_wanted() ) {
+				GC_STACK_END();
+				gc_mark_pool_give(stack);
+				GC_STACK_RESUME();
+			}
 		}
 		int size;
 #		ifdef GC_PRECISE
@@ -2794,7 +2848,13 @@ static void gc_mark_drain() {
 		else
 			gc_flush_mark(st);
 	} else {
-		gc_dispatch_mark(st);
+		if( gc_mark_solo_blocks && !gc_evac_active ) {
+			gc_mark_pool.waiting = 0; // the last parallel mark left every thread waiting: there is nobody to give work to
+			gc_mark_solo_limit = gc_mark_solo_blocks;
+			gc_flush_mark(st);
+			gc_mark_solo_limit = 0;
+		}
+		gc_dispatch_mark(st); // nothing to do when the collecting thread marked it all
 		if( GC_STACK_COUNT(st) > 0 )
 			hl_fatal("assert");
 		gc_wait_mark_threads();
@@ -3897,6 +3957,7 @@ GC_COLD static void hl_gc_init() {
 		if( gc_mark_threads < 1 ) gc_mark_threads = 1;
 		if( gc_mark_threads > GC_MAX_MARK_THREADS ) gc_mark_threads = GC_MAX_MARK_THREADS;
 		gc_small_mark_threads = gc_mark_threads;
+		gc_mark_solo_blocks = 0;
 	}
 	// Mark workers and the sweeper start lazily on first use (gc_ensure_mark_threads / gc_wake_sweeper)
 	// so short-lived programs pay no thread-creation cost at startup.
@@ -4237,12 +4298,8 @@ static void hl_android_jit_write_end_range( void *code, int size ) {
 			still_writing = true;
 		}
 	}
-#	if defined(__aarch64__) || defined(__arm__)
-	if( !still_writing && code && size > 0 )
-		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
-#	else
-	(void)still_writing; (void)code; (void)size;
-#	endif
+	if( !still_writing )
+		gc_jit_flush_icache(code,size);
 	hl_android_jit_unlock();
 }
 
@@ -4284,12 +4341,8 @@ static void hl_android_jit_write_end( void *code, int size ) {
 		}
 		flush = true;
 	}
-#	if defined(__aarch64__) || defined(__arm__)
-	if( flush && code && size > 0 )
-		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
-#	else
-	(void)flush; (void)code; (void)size;
-#	endif
+	if( flush )
+		gc_jit_flush_icache(code,size);
 	hl_android_jit_unlock();
 }
 #endif
@@ -4347,61 +4400,43 @@ HL_PRIM void hl_free_executable_memory( void *c, int size ) {
 }
 
 HL_PRIM void hl_jit_write_begin( void ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	pthread_jit_write_protect_np(0); // pages become writable for this thread
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 	hl_android_jit_write_begin();
+#else
+	gc_jit_thread_protect(false); // pages become writable for this thread
 #endif
 }
 
 HL_PRIM void hl_jit_thread_init( void ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	// New thread starts in "writable" mode by default; switch to
+	// A new thread starts in "writable" mode on Apple arm64; switch to
 	// "executable" so the upcoming BLR into the shared JIT mapping works.
-	pthread_jit_write_protect_np(1);
-#endif
+	gc_jit_thread_protect(true);
 }
 
 HL_PRIM void hl_jit_write_end( void *code, int size ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	pthread_jit_write_protect_np(1); // back to executable
-	if( code && size > 0 )
-		sys_icache_invalidate(code, (size_t)size);
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 	hl_android_jit_write_end(code, size);
-#elif defined(__aarch64__) || defined(__arm__)
-	// Linux ARM(64): i-cache must be flushed after emitting instructions.
-	if( code && size > 0 )
-		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
 #else
-	(void)code; (void)size;
+	gc_jit_thread_protect(true); // back to executable
+	gc_jit_flush_icache(code,size);
 #endif
 }
 
 HL_PRIM void hl_jit_write_begin_range( void *code, int size ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	(void)code; (void)size;
-	pthread_jit_write_protect_np(0); // pages become writable for this thread
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 	hl_android_jit_write_begin_range(code, size);
 #else
 	(void)code; (void)size;
+	gc_jit_thread_protect(false);
 #endif
 }
 
 HL_PRIM void hl_jit_write_end_range( void *code, int size ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	pthread_jit_write_protect_np(1); // back to executable
-	if( code && size > 0 )
-		sys_icache_invalidate(code, (size_t)size);
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 	hl_android_jit_write_end_range(code, size);
-#elif defined(__aarch64__) || defined(__arm__)
-	// Linux ARM(64): i-cache must be flushed after emitting instructions.
-	if( code && size > 0 )
-		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
 #else
-	(void)code; (void)size;
+	gc_jit_thread_protect(true);
+	gc_jit_flush_icache(code,size);
 #endif
 }
 
@@ -4586,25 +4621,12 @@ static void gc_release_page_memory( gc_pheader *ph, bool lazy ) {
 		ph->released = GC_PAGE_LAZY_FREE;
 		return;
 	}
-#if defined(HL_WIN)
-	VirtualAlloc(ph->base,ph->page_size,MEM_RESET,PAGE_READWRITE);
-#elif defined(HL_CONSOLE) || defined(HL_EMSCRIPTEN)
-	(void)ph;
-#elif defined(__linux__)
-#if defined(MADV_FREE)
-	// Let Linux reclaim hot pages under pressure without forcing a fault on every reuse.
-	// An explicit collection or another sweep without reuse drops them immediately.
-	if( lazy && madvise(ph->base,ph->page_size,MADV_FREE) == 0 ) {
+	// An explicit collection or another sweep without reuse releases a lazily freed page eagerly.
+	if( lazy && gc_vm_release_lazy(ph->base,ph->page_size) ) {
 		ph->released = GC_PAGE_LAZY_FREE;
 		return;
 	}
-#endif
-	madvise(ph->base,ph->page_size,MADV_DONTNEED);
-#elif defined(MADV_FREE)
-	madvise(ph->base,ph->page_size,MADV_FREE);
-#else
-	posix_madvise(ph->base,ph->page_size,POSIX_MADV_DONTNEED);
-#endif
+	gc_vm_release_eager(ph->base,ph->page_size);
 #endif
 	ph->released = GC_PAGE_DISCARDED;
 }

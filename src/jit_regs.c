@@ -57,6 +57,7 @@ typedef struct {
 	bool save_calls;
 	bool loop_constant;
 	bool hoisted;
+	bool register_phi; // a loop phi the pressure of its loop lets live in a register
 	int overwrite;
 	emit_mode mode;
 	ereg pref_reg;
@@ -97,7 +98,6 @@ struct _regs_ctx {
 	int_arr *call_saved;
 	bool has_loop_constants;
 	bool has_try;
-	bool register_phis[2];
 	long long *call_weights;
 	int *loop_weights;
 	int *hot_calls;
@@ -417,7 +417,7 @@ static void regs_assign( regs_ctx *ctx, value_info *v ) {
 	// register as the merged source variable's location.
 	bool across = live_across_call(ctx, v, ctx->cur_op);
 	// Keep the established pressure policy across mandatory loop calls.
-	bool register_phi = ctx->register_phis[REG_MODE(v->mode)] &&
+	bool register_phi = v->register_phi &&
 		(!across || (ctx->hot_calls && ctx->hot_calls[v->last_read] == ctx->hot_calls[ctx->cur_op + 1]));
 	if( v->id < 0 && v->tracked && v->debug_loop && !register_phi ) {
 		if( v->stack_pos == INVALID ) v->stack_pos = regs_alloc_stack(ctx, hl_emit_mode_sizes[v->mode]);
@@ -455,7 +455,7 @@ static void regs_loop_liveness( regs_ctx *ctx, eblock *block, value_info *v, int
 	while( b ) {
 		if( write >= b->start_pos ) break;
 		// A loop phi needs its own back edge, not the extent of an enclosing loop.
-		if( v->id < 0 && ctx->register_phis[REG_MODE(v->mode)] && v->start >= b->start_pos ) {
+		if( v->id < 0 && v->register_phi && v->start >= b->start_pos ) {
 			if( v->start == b->start_pos && pos < b->loop_end ) pos = b->loop_end;
 			break;
 		}
@@ -601,10 +601,11 @@ static void regs_extend_debug_liveness( regs_ctx *ctx ) {
 	}
 }
 
-// Register phis won only with substantial register-file headroom. Baseline
-// live intervals conservatively include values already forced to memory; that
-// can reject opportunities but prevents the measured crowded-loop regressions.
-// Recompute liveness only after selecting a bank, keeping rejected banks exact.
+// Register phis need room in the register file. Baseline live intervals conservatively include values already forced to
+// memory; that can reject opportunities but prevents crowded-loop regressions. With cfg.phi_loop_pressure a phi is judged
+// by its own loop, whose live values must fit the bank, so a crowded stretch elsewhere in the function does not cost a
+// small loop its registers. Otherwise a bank is won or lost by the whole function's peak, with headroom to spare.
+// Recompute liveness only after selecting a phi, keeping functions without one exact.
 static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 	jit_ctx *jit = ctx->jit;
 	if( !(jit->cfg.regopt & JIT_REGOPT_LOOP_PHI) || jit->mod->debug || ctx->has_try ) return;
@@ -612,7 +613,11 @@ static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 	// policy. In loop-phi-only mode, leave every function containing one on the
 	// established allocator path.
 	if( ctx->ncalls[jit->instr_count] && !(jit->cfg.regopt & JIT_REGOPT_CALL_SAVE) ) return;
-	bool candidates[2] = {false,false};
+	bool local = jit->cfg.phi_loop_pressure;
+	int count = jit->instr_count + 1;
+	int *live = NULL;
+	int *peaks = NULL; // per mode and pressure range, its most live values plus one; 0 until computed
+	bool selected[2] = {false,false};
 	for(int b=0;b<jit->block_count;b++) {
 		eblock *bl = jit->blocks + b;
 		for(int p=0;p<bl->phi_count;p++) {
@@ -624,47 +629,60 @@ static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 			int end = bl->loop_end > 0 && bl->loop_end < v->last_read ? bl->loop_end : v->last_read;
 			bool across = ctx->ncalls[end] != ctx->ncalls[v->start + 1];
 			if( across && (!ctx->hot_calls || ctx->hot_calls[end] != ctx->hot_calls[v->start + 1]) ) continue;
-			candidates[REG_MODE(v->mode)] = true;
-		}
-	}
-	if( candidates[0] || candidates[1] ) {
-		int count = jit->instr_count + 1;
-		int *pressure = (int*)hl_zalloc(&jit->falloc,sizeof(int) * count * 2);
-		for(int i=1;i<nvalues;i++) {
-			value_info *v = VAL(i);
 			int mode = REG_MODE(v->mode);
-			if( !candidates[mode] || v->last_read <= v->start ) continue;
-			int end = v->last_read < count ? v->last_read : count - 1;
-			pressure[mode * count + v->start]++;
-			pressure[mode * count + end]--;
-		}
-		for(int mode=0;mode<2;mode++) {
-			int live = 0, peak = 0;
-			for(int i=0;i<count;i++) {
-				live += pressure[mode * count + i];
-				if( live > peak ) peak = live;
+			if( live == NULL ) {
+				live = (int*)hl_zalloc(&jit->falloc,sizeof(int) * count * 2);
+				peaks = (int*)hl_zalloc(&jit->falloc,sizeof(int) * jit->block_count * 2);
+				for(int i=1;i<nvalues;i++) {
+					value_info *u = VAL(i);
+					if( u->last_read <= u->start ) continue;
+					int *bank = live + REG_MODE(u->mode) * count;
+					bank[u->start]++;
+					bank[u->last_read < count ? u->last_read : count - 1]--;
+				}
+				for(int m=0;m<2;m++)
+					for(int i=1;i<count;i++)
+						live[m * count + i] += live[m * count + i - 1];
 			}
+			int *cached = peaks + mode * jit->block_count + (local ? b : 0);
+			if( !*cached ) {
+				int first = local ? bl->start_pos : 0;
+				int last = count - 1;
+				if( local ) {
+					int range_end = bl->loop_end > 0 ? bl->loop_end : end;
+					if( range_end < last ) last = range_end;
+				}
+				int peak = 0;
+				for(int i=first;i<=last;i++)
+					if( live[mode * count + i] > peak ) peak = live[mode * count + i];
+				*cached = peak + 1;
+			}
+			int peak = *cached - 1;
 			reg_config *config = REG_CFG(mode);
 			int registers = config->nscratchs + config->npersists;
-			// A float phi only needs a register for itself: XMM copies are cheap and there is no
-			// callee-saved policy to disturb. Crowded integer banks keep the stricter limit: half the
-			// bank free, or in a large one (AArch64) eight registers spare for phis and their copies.
-			ctx->register_phis[mode] = candidates[mode] && (peak * (mode ? 1 : 2) <= registers || peak + 8 <= registers);
+			// Judged by its loop, a phi only has to fit with what is live there: values the loop merely carries are
+			// spilled first when its body needs the registers. Judged by the whole function, a float phi only needs a
+			// register for itself (XMM copies are cheap and there is no callee-saved policy to disturb), and crowded
+			// integer banks keep half the bank free, or in a large one (AArch64) eight registers spare.
+			if( local ? peak <= registers : (peak * (mode ? 1 : 2) <= registers || peak + 8 <= registers) )
+				v->register_phi = selected[mode] = true;
 		}
-		if( ctx->register_phis[0] || ctx->register_phis[1] ) {
-			for(int i=1;i<nvalues;i++) {
-				value_info *v = VAL(i);
-				v->first_read = v->last_read = -1;
-				v->tot_reads = 0;
-				v->pref_reg = UNUSED;
-				int_arr_free(&v->reads);
-			}
-			for(int i=0;i<jit->block_count;i++) int_arr_free(&ctx->blocks_phis[i]);
-			ctx->cur_block = NULL;
-			ctx->has_direct_call = false;
-			regs_compute_liveness(ctx);
-			regs_extend_debug_liveness(ctx);
+	}
+	if( selected[0] || selected[1] ) {
+		for(int i=1;i<nvalues;i++) {
+			value_info *v = VAL(i);
+			// A bank won by the whole function's peak takes all its phis, those across calls included.
+			if( !local && i >= jit->value_count && selected[REG_MODE(v->mode)] ) v->register_phi = true;
+			v->first_read = v->last_read = -1;
+			v->tot_reads = 0;
+			v->pref_reg = UNUSED;
+			int_arr_free(&v->reads);
 		}
+		for(int i=0;i<jit->block_count;i++) int_arr_free(&ctx->blocks_phis[i]);
+		ctx->cur_block = NULL;
+		ctx->has_direct_call = false;
+		regs_compute_liveness(ctx);
+		regs_extend_debug_liveness(ctx);
 	}
 }
 
@@ -1343,6 +1361,7 @@ void hl_regs_function( jit_ctx *jit ) {
 		v->stack_pos = INVALID;
 		v->first_read = v->last_read = -1;
 		v->overwrite = -1;
+		v->register_phi = false;
 		if( i < jit->value_count ) {
 			v->id = i;
 			v->start = jit->values_writes[i];
@@ -1371,7 +1390,6 @@ void hl_regs_function( jit_ctx *jit ) {
 			}
 		}
 	}
-	ctx->register_phis[0] = ctx->register_phis[1] = false;
 	regs_compute_liveness(ctx);
 	regs_extend_debug_liveness(ctx);
 	if( (jit->cfg.regopt & JIT_REGOPT_CALL_SAVE) && !jit->mod->debug && !ctx->has_try && ctx->ncalls[jit->instr_count] ) {

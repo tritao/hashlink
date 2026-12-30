@@ -51,14 +51,28 @@ static HL_INLINE hl_thread_info *hl_inline_current_thread( const hl_jit_alloc_da
 }
 #endif
 
+#ifndef HL_TLAB_STATIC_TLS
+/* The only thread's allocation buffers, or NULL once a second thread has registered (hl_gc_sole_tlab). Read once per
+   use: a second read could return NULL after the first did not. */
+static HL_INLINE unsigned char *hl_inline_sole_tlab( void ) {
+#if defined(__GNUC__)
+	return (unsigned char*)__atomic_load_n(&hl_gc_sole_tlab,__ATOMIC_RELAXED);
+#else
+	return (unsigned char*)*(void * volatile *)&hl_gc_sole_tlab;
+#endif
+}
+#endif
+
 /* What a compiled function fetches once and passes to the `_t` allocators: it runs on one OS thread, so the info
    does not change under it. Where the info is a TLS lookup through a call (Mach-O, Windows DLLs) this saves the repeats.
    Static TLS reads it at a descriptor's own offset in an instruction or two, and a descriptor that failed to prepare
-   has none, so there (and without threads) nothing is kept and the `_t` allocators ignore the argument. */
+   has none, so there (and without threads) nothing is kept and the `_t` allocators ignore the argument. While the program
+   has one thread the lookup is not needed at all: those allocators use `hl_gc_sole_tlab`. */
 static HL_INLINE hl_thread_info *hl_inline_hoisted_thread( void ) {
 #if !defined(HL_THREADS) || defined(HL_TLAB_STATIC_TLS)
 	return NULL;
 #else
+	if( hl_inline_sole_tlab() ) return NULL;
 	return hl_inline_current_thread(NULL);
 #endif
 }
@@ -96,11 +110,18 @@ static HL_INLINE void *hl_inline_alloc_prefix_t( hl_thread_info *thread, const h
 #ifdef HL_TLAB_STATIC_TLS
 	(void)thread;
 	hl_thread_info *th = hl_inline_current_thread(d);
-#else
-	hl_thread_info *th = thread;
-#endif
 	if( TLAB_UNLIKELY(!th || !th->gc_tlab) ) return hl_jit_alloc_slow(t);
-	gc_tlab_slot *slot = (gc_tlab_slot*)((unsigned char*)th->gc_tlab + d->slot_offset);
+	unsigned char *tlab = (unsigned char*)th->gc_tlab;
+#else
+	unsigned char *tlab = hl_inline_sole_tlab();
+	if( TLAB_UNLIKELY(!tlab) ) {
+		// `thread` is NULL if there was one thread when the function fetched it, and a second has registered since.
+		hl_thread_info *th = thread ? thread : hl_inline_current_thread(d);
+		if( TLAB_UNLIKELY(!th || !th->gc_tlab) ) return hl_jit_alloc_slow(t);
+		tlab = (unsigned char*)th->gc_tlab;
+	}
+#endif
+	gc_tlab_slot *slot = (gc_tlab_slot*)(tlab + d->slot_offset);
 	if( TLAB_UNLIKELY(!gc_tlab_fixed_available(slot)) ) return hl_jit_alloc_slow(t);
 	unsigned char *p = slot->cur;
 	slot->cur = p + block;

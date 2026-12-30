@@ -35,6 +35,7 @@
 #include <hlmodule.h>
 #include <jit.h>
 #include "jit_aarch64_emit.h"
+#include "gc_platform.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -805,14 +806,12 @@ static void emit_uxt_to_w( code_ctx *ctx, emit_mode in_mode, Arm64Reg Rn, Arm64R
 // ----------------------------------------------------------------------------
 static void emit_div_mod( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, Arm64Reg b, int sf );
 
-// Signed 32-bit division or remainder of `a` by a constant d >= 3 that is not a power of two, without SDIV. The same
-// magic number as emit_div_const in jit_x86_64.c, which explains it: with L = ceil(log2 d), k = 31 + L and
-// M = floor(2^k / d) + 1, trunc(a / d) is ((int64)a * M >> k) - (a >> 31) for every int32 a. `a` must not be TMP2/TMP3.
+// Signed 32-bit division or remainder of `a` by a constant d >= 3 that is not a power of two, without SDIV
+// (jit_div_const_magic in jit.h). `a` must not be TMP2/TMP3.
 static void emit_div_const( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, int d ) {
-	int L = 0;
-	while( ((int64_t)1 << L) < d ) L++;
-	int k = 31 + L;
-	uint64 magic = (((uint64)1 << k) / (uint64)d) + 1;
+	int k;
+	uint64 magic;
+	jit_div_const_magic(d, &k, &magic);
 	emit_bitfield(ctx, 1, 0, 0, 31, a, ARM_TMP3);                                   // SXTW
 	load_immediate(ctx, (int64_t)magic, ARM_TMP2, true);
 	encode_madd_msub(ctx, 1, 0, ARM_TMP2, XZR, ARM_TMP3, ARM_TMP3);                 // MUL
@@ -831,7 +830,7 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 	Arm64Reg out = (REG_KIND(out_e) == R_REG) ? gpr_id(out_e) : ARM_TMP1;
 	Arm64Reg a = materialize_gpr(ctx, a_e, mode, ARM_TMP1);
 
-	// Constant-imm fast paths (ADD/SUB, 32-bit shifts, and positive constant div/mod).
+	// Constant-imm fast paths (ADD/SUB, shifts, and positive constant div/mod).
 	if( REG_KIND(b_e) == R_CONST ) {
 		int64_t v = (int64_t)REG_VALUE(b_e);
 		if( (op == OAdd || op == OSub) && v >= 0 && v <= 0xFFF ) {
@@ -842,16 +841,17 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 			encode_add_sub_imm(ctx, sf, op == OSub ? 0 : 1, 0, 0, (int)-v, a, out);
 			goto mask_subword;
 		}
-		if( sf == 0 && (op == OShl || op == OUShr || op == OSShr) ) {
-			int k = (int)(v & 31);
+		if( op == OShl || op == OUShr || op == OSShr ) {
+			int top = sf ? 63 : 31;
+			int k = (int)(v & top);
 			if( k == 0 )
-				emit_mov_gpr(ctx, out, a, 0);
+				emit_mov_gpr(ctx, out, a, sf);
 			else if( op == OShl )
-				emit_bitfield(ctx, 0, 2, 32 - k, 31 - k, a, out);
+				emit_bitfield(ctx, sf, 2, top + 1 - k, top - k, a, out);
 			else if( op == OUShr )
-				emit_bitfield(ctx, 0, 2, k, 31, a, out);
+				emit_bitfield(ctx, sf, 2, k, top, a, out);
 			else
-				emit_bitfield(ctx, 0, 0, k, 31, a, out);
+				emit_bitfield(ctx, sf, 0, k, top, a, out);
 			goto mask_subword;
 		}
 		if( sf == 0 && op == OSDiv && v >= 1 ) {
@@ -1459,12 +1459,19 @@ static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, 
 		emit_ld_st(ctx, true, M_UI8, ARM_TMP1, ARM_TMP1, 0);
 		slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
 	}
+#ifdef HL_TLAB_STATIC_TLS
 	// The thread's hl_thread_info, at the offset from the thread pointer that prepare measured, then its TLAB.
 	EMIT32(ctx, 0xD53BD040 | ARM_TMP1); // MRS X16, TPIDR_EL0
 	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, data->tls_offset);
 	slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
 	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, (int)offsetof(hl_thread_info,gc_tlab));
 	slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
+#else
+	// The only thread's TLAB; NULL once a second thread has registered, and then every allocation takes the slow path.
+	load_immediate(ctx, (int64_t)(uintptr_t)&hl_gc_sole_tlab, ARM_TMP1, true);
+	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, 0);
+	slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
+#endif
 	// Bump the slot's cursor when the block fits below its limit.
 	emit_ld_st(ctx, true, M_PTR, dst, ARM_TMP1, data->slot_offset);
 	slow[nslow++] = alloc_cbz(ctx, dst, false);
