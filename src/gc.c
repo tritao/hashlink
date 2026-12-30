@@ -3772,6 +3772,8 @@ static bool gc_sweeper_wait( double timeout_sec ) {
  * It then waits for the next collection, and when none comes for gc_idle_seconds gives back what the sweep kept. */
 static void gc_sweeper_main( void *param ) {
 	(void)param;
+	// Sweeper takes the GC lock and may spawn lazily while the profiler pool is full; never wait for the consumer.
+	hl_prof_no_wait(true);
 	hl_thread_set_name(hl_thread_current(), "hl.gc.sweeper");
 	bool woken = false;
 	while( true ) {
@@ -3806,14 +3808,15 @@ static void gc_wake_sweeper( void ) {
 }
 
 static void mark_thread_main( void *param ) {
+	// Marking runs while a collection holds the GC lock, which the profiler's consumer can be waiting for.
+	// Set no-wait before hl_thread_set_name, which emits a profiler event and may spawn lazily mid-collection.
+	hl_prof_no_wait(true);
 	int index = (int)(int_val)param;
 	gc_mthread *inf = &mark_threads[index];
 	char name[32];
 	snprintf(name,sizeof(name),"hl.gc.mark.%d",index);
 	hl_thread_set_name(hl_thread_current(),name);
 	gc_worker_freelists_own(index);
-	// Marking runs while a collection holds the GC lock, which the profiler's consumer can be waiting for.
-	hl_prof_no_wait(true);
 	while( true ) {
 		mark_sync_lock();
 		while( !inf->has_work )

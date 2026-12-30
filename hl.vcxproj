@@ -136,7 +136,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;ws2_32.lib</AdditionalDependencies>
       <RandomizedBaseAddress>false</RandomizedBaseAddress>
       <DataExecutionPrevention>false</DataExecutionPrevention>
       <LargeAddressAware>true</LargeAddressAware>
@@ -159,7 +159,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;ws2_32.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
       <RandomizedBaseAddress>false</RandomizedBaseAddress>
       <DataExecutionPrevention>false</DataExecutionPrevention>
       <StackReserveSize>4194304</StackReserveSize>
@@ -192,7 +192,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;ws2_32.lib</AdditionalDependencies>
       <LargeAddressAware>true</LargeAddressAware>
     </Link>
     <Manifest>
@@ -223,7 +223,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;ws2_32.lib</AdditionalDependencies>
       <LargeAddressAware>true</LargeAddressAware>
     </Link>
     <Manifest>
@@ -253,7 +253,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;ws2_32.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
@@ -282,7 +282,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
+      <AdditionalDependencies>libhl.lib;user32.lib;dbghelp.lib;dxguid.lib;ws2_32.lib;include/vtune/jitprofiling.lib</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
