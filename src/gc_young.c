@@ -58,12 +58,7 @@ static bool gc_young_forbidden;
 // the card table while turned on and off at run time; kept mapped, as compiled code may hold its address
 static unsigned char *gc_young_auto_cards;
 
-// The systems whose compiled code (JIT or AOT C) may turn young collections on by default.
-#if (defined(__linux__) || defined(__APPLE__)) && defined(HL_64) && defined(HL_THREADS) && !defined(__ANDROID__) && !defined(HL_GC_LINES) && !defined(HL_GC_LIFETIME)
-#	define GC_YOUNG_BUILD 1
-#else
-#	define GC_YOUNG_BUILD 0
-#endif
+// GC_YOUNG_BUILD is centralized in gc_platform.h.
 
 static int gc_young_card_count( gc_pheader *ph ) {
 	return (ph->page_size + (1 << GC_YOUNG_CARD_BITS) - 1) >> GC_YOUNG_CARD_BITS;

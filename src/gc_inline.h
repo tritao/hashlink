@@ -28,8 +28,10 @@ static HL_INLINE bool gc_tlab_fixed_available( const gc_tlab_slot *slot ) {
 	return (uintptr_t)slot->cur < (uintptr_t)slot->end;
 }
 
+#ifndef HL_TLAB_STATIC_TLS
 #if defined(__linux__) && !defined(__ANDROID__) && defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__))
 #define HL_TLAB_STATIC_TLS
+#endif
 #endif
 
 #if defined(HL_TLAB_STATIC_TLS)
