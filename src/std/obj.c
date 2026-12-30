@@ -312,7 +312,7 @@ HL_PRIM hl_runtime_obj *hl_get_obj_rt( hl_type *ot ) {
 #if defined(__GNUC__)
 	t = (hl_runtime_obj*)__atomic_load_n(&o->rt, __ATOMIC_ACQUIRE);
 #else
-	t = (hl_runtime_obj*)hl_atomic_load_ptr(&o->rt);
+	t = (hl_runtime_obj*)hl_atomic_load_ptr((void**)&o->rt);
 #endif
 	if( t ) return t;
 	if( o->super ) p = hl_get_obj_rt(o->super);
@@ -479,7 +479,7 @@ HL_PRIM hl_runtime_obj *hl_get_obj_rt( hl_type *ot ) {
 #if defined(__GNUC__)
 	__atomic_store_n(&o->rt, t, __ATOMIC_RELEASE);
 #else
-	hl_atomic_store_ptr(&o->rt, t);
+	hl_atomic_store_ptr((void**)&o->rt, t);
 #endif
 	hl_global_lock(false);
 	return t;

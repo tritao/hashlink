@@ -520,6 +520,8 @@ static void gc_cm_process( gc_cm_local *l ) {
 }
 
 static void gc_cm_worker_main( void *param ) {
+	// Never stall on the profiler pool if spawned while another thread holds GC/profiler locks.
+	hl_prof_no_wait(true);
 	char name[32];
 	snprintf(name,sizeof(name),"hl.gc.cmark.%d",(int)(int_val)param);
 	hl_thread_set_name(hl_thread_current(),name);
