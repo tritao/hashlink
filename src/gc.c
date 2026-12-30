@@ -2262,6 +2262,20 @@ static HL_INLINE bool atomic_bit_set( unsigned char *addr, unsigned char bitmask
 #define GC_MARK_CHUNK 512
 // Between two looks at whether a thread waits, in blocks.
 #define GC_MARK_SHARE_EVERY 64
+// The collecting thread marks alone up to this many blocks, and wakes the mark threads only for a graph larger than that:
+// most young collections mark less, and waking the threads and waiting for them to sleep again takes longer than such a
+// mark does. A multiple of GC_MARK_SHARE_EVERY.
+#define GC_MARK_SOLO_BLOCKS 8192
+// GC_MARK_SOLO_BLOCKS, or 0 to hand every mark to the mark threads at once (HL_GC_THREADS asked for a number of them).
+static int gc_mark_solo_blocks = GC_MARK_SOLO_BLOCKS;
+// The count at which gc_flush_mark stops and leaves the rest on its stack. Set only while the collecting thread marks
+// alone, with the mark threads idle.
+static int gc_mark_solo_limit = 0;
+
+static HL_INLINE void gc_mark_push( gc_mstack *stack, void *block ) {
+	if( stack->cur == stack->end ) stack->cur = hl_gc_mark_grow(stack);
+	*stack->cur++ = block;
+}
 // How often a thread without work looks for some before it sleeps, pausing in between.
 #define GC_MARK_IDLE_SPINS 256
 typedef struct gc_mark_chunk {
@@ -2509,10 +2523,20 @@ static int gc_flush_mark( gc_mstack *stack ) {
 		vdynamic *ptr = (vdynamic*)block;
 		ptr += 0; // prevent unreferenced warning
 #		endif
-		if( (++count & (GC_MARK_SHARE_EVERY - 1)) == 0 && gc_mark_pool_wanted() ) {
-			GC_STACK_END();
-			gc_mark_pool_give(stack);
-			GC_STACK_RESUME();
+		if( (++count & (GC_MARK_SHARE_EVERY - 1)) == 0 ) {
+			if( count == gc_mark_solo_limit ) {
+				// This block and those prefetched go back, marked and not yet scanned, for the mark threads.
+				GC_STACK_END();
+				gc_mark_push(stack,block);
+				for(;ahead_count;ahead_count--,ahead_first = (ahead_first + 1) & (GC_MARK_AHEAD - 1))
+					gc_mark_push(stack,ahead[ahead_first].block);
+				return count;
+			}
+			if( gc_mark_pool_wanted() ) {
+				GC_STACK_END();
+				gc_mark_pool_give(stack);
+				GC_STACK_RESUME();
+			}
 		}
 		int size;
 #		ifdef GC_PRECISE
@@ -2794,7 +2818,13 @@ static void gc_mark_drain() {
 		else
 			gc_flush_mark(st);
 	} else {
-		gc_dispatch_mark(st);
+		if( gc_mark_solo_blocks && !gc_evac_active ) {
+			gc_mark_pool.waiting = 0; // the last parallel mark left every thread waiting: there is nobody to give work to
+			gc_mark_solo_limit = gc_mark_solo_blocks;
+			gc_flush_mark(st);
+			gc_mark_solo_limit = 0;
+		}
+		gc_dispatch_mark(st); // nothing to do when the collecting thread marked it all
 		if( GC_STACK_COUNT(st) > 0 )
 			hl_fatal("assert");
 		gc_wait_mark_threads();
@@ -3897,6 +3927,7 @@ GC_COLD static void hl_gc_init() {
 		if( gc_mark_threads < 1 ) gc_mark_threads = 1;
 		if( gc_mark_threads > GC_MAX_MARK_THREADS ) gc_mark_threads = GC_MAX_MARK_THREADS;
 		gc_small_mark_threads = gc_mark_threads;
+		gc_mark_solo_blocks = 0;
 	}
 	// Mark workers and the sweeper start lazily on first use (gc_ensure_mark_threads / gc_wake_sweeper)
 	// so short-lived programs pay no thread-creation cost at startup.
