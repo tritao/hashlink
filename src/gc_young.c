@@ -51,10 +51,7 @@ static int64 gc_young_marked;
 // The finalizer blocks allocated since the last collection: the only ones a young collection can find dead.
 static void **gc_young_finalizers;
 static int gc_young_finalizer_count, gc_young_finalizer_max;
-// HL_GC_YOUNG=1 configured them; a policy may still turn them off and on again (gc_young_auto_before_full)
-static bool gc_young_static;
-// the policy FullOnly: off until another policy, whatever they would cost or HL_GC_YOUNG says
-static bool gc_young_forbidden;
+// gc_young_static and gc_young_forbidden are declared in gc.c alongside gc_young_auto.
 // the card table while turned on and off at run time; kept mapped, as compiled code may hold its address
 static unsigned char *gc_young_auto_cards;
 
@@ -607,8 +604,9 @@ GC_COLD static void gc_young_auto_init( void ) {
 
 // A program compiled to C starts (hl_module_init_aot).
 HL_API void hl_gc_young_compiled_code( void ) {
-#	if GC_YOUNG_BUILD
 	const char *young = getenv("HL_GC_YOUNG");
+	if( !(young && *young) && !gc_evac_mode ) gc_small_program = true;
+#	if GC_YOUNG_BUILD
 	if( gc_young_auto || gc_young_enabled || !hl_gc_satb_enabled() || gc_evac_mode || (young && *young) ) return;
 	gc_young_auto_allow();
 #	endif
@@ -629,6 +627,8 @@ static bool gc_young_jit_default( void ) {
 HL_API void hl_gc_young_jit_starts( void ) {
 	if( gc_young_jit_decided ) return;
 	gc_young_jit_decided = true;
+	const char *young = getenv("HL_GC_YOUNG");
+	if( !hl_setup.gc_full_only && !(young && *young) && !gc_evac_mode ) gc_small_program = true;
 	if( gc_young_auto_jit || gc_young_enabled || !hl_gc_satb_enabled() || gc_evac_mode || !gc_young_jit_default() ) return;
 	gc_young_auto_jit = true;
 	if( !gc_young_auto ) gc_young_auto_allow();
