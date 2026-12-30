@@ -13,7 +13,6 @@
 #ifndef JIT_INTRINSICS_H
 #define JIT_INTRINSICS_H
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 typedef enum {
 	INTR_SQRT, INTR_ABS, INTR_FLOOR, INTR_CEIL,
 	INTR_SPAN_GET, INTR_SPAN_GET_U8, INTR_SPAN_GET_I8, INTR_SPAN_GET_U16, INTR_SPAN_GET_I16
@@ -65,5 +64,4 @@ static const jit_intrinsic_entry *jit_intrinsic_lookup(hl_native *native) {
 	}
 	return NULL;
 }
-#endif
 #endif
