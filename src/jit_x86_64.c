@@ -476,6 +476,8 @@ void hl_jit_init_regs( regs_config *cfg ) {
 	const int supported = JIT_REGOPT_CALL_SAVE | JIT_REGOPT_LOOP_PHI |
 		JIT_REGOPT_NORET | JIT_REGOPT_LOOP_CONST | JIT_REGOPT_XMM_COPY;
 	cfg->regopt = option ? (int)strtol(option,NULL,0) & supported : supported;
+	// Operands can stay in memory and the bank is small, so a loop whose values fit it is worth its registers.
+	cfg->phi_loop_pressure = true;
 #endif
 #if defined(__linux__) && defined(__x86_64__) && !defined(HL_WIN_CALL)
 	// Small objects are allocated inline (ALLOC_OBJECT), with a cold call when the thread's run is exhausted.

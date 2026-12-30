@@ -260,6 +260,7 @@ typedef struct {
 	bool inline_arrays; // Backend handles OJitArrayGet / OJitArrayCheck / OJitArrayGetUnchecked.
 	bool fp_intrinsics; // Backend handles OJitSqrt / OJitAbs / OJitFloor / OJitCeil / OJitSpanGet*.
 	bool imm_folding; // Backend handles folded non-negative integer BINOP and CMP immediates.
+	bool phi_loop_pressure; // Judge a register phi by its own loop's pressure (regs_relax_loop_phis).
 	int regopt; // Backend-supported HL_JIT_REGOPT bits; zero retains baseline.
 	ereg req_bit_shifts;
 	ereg req_div_a;
