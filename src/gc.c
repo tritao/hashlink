@@ -51,10 +51,7 @@ HL_API double hl_sys_time( void );
 #endif
 #include "gc_sync.h"
 
-#if defined(__APPLE__) && defined(__aarch64__)
-#	include <pthread.h>
-#	include <libkern/OSCacheControl.h>
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 #	include <android/log.h>
 #	include <pthread.h>
 #	include <stdint.h>
@@ -1840,22 +1837,10 @@ static HL_INLINE void gc_note_alloc_type( void *ptr, hl_type *t, int kind ) {
 // Zeroes a block just allocated. A block over many system pages has their memory asked for at once: touching it instead takes
 // a fault for every page, which costs more than the zeroing. Every byte is about to be written, so this maps nothing unused.
 static void gc_zero_block( void *ptr, int size ) {
-#if defined(__linux__) && !defined(GC_DEBUG)
-#	ifndef MADV_POPULATE_WRITE
-#		define MADV_POPULATE_WRITE 23
-#	endif
-	static bool unsupported = false; // kernels before 5.14, or with larger pages; set under the global lock
-	if( size >= GC_PAGE_SIZE && !unsupported ) {
-		// Aligned for systems with pages of up to 16 KB; the ends are touched as they are zeroed.
-		int_val from = ((int_val)ptr + 0x3FFF) & ~(int_val)0x3FFF;
-		int_val to = ((int_val)ptr + size) & ~(int_val)0x3FFF;
-		if( madvise((void*)from,(size_t)(to - from),MADV_POPULATE_WRITE) == 0 ) {
-			// A large block has a new mapping to itself, which the system zeroed.
-			if( size >= GC_LARGE_BLOCK ) return;
-		} else if( errno == EINVAL )
-			unsupported = true;
+	if( size >= GC_PAGE_SIZE && gc_vm_prefault(ptr,(size_t)size) ) {
+		// A large block has a new mapping to itself, which the system zeroed.
+		if( size >= GC_LARGE_BLOCK ) return;
 	}
-#endif
 	MZERO(ptr,size);
 }
 
@@ -4268,12 +4253,8 @@ static void hl_android_jit_write_end_range( void *code, int size ) {
 			still_writing = true;
 		}
 	}
-#	if defined(__aarch64__) || defined(__arm__)
-	if( !still_writing && code && size > 0 )
-		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
-#	else
-	(void)still_writing; (void)code; (void)size;
-#	endif
+	if( !still_writing )
+		gc_jit_flush_icache(code,size);
 	hl_android_jit_unlock();
 }
 
@@ -4315,12 +4296,8 @@ static void hl_android_jit_write_end( void *code, int size ) {
 		}
 		flush = true;
 	}
-#	if defined(__aarch64__) || defined(__arm__)
-	if( flush && code && size > 0 )
-		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
-#	else
-	(void)flush; (void)code; (void)size;
-#	endif
+	if( flush )
+		gc_jit_flush_icache(code,size);
 	hl_android_jit_unlock();
 }
 #endif
@@ -4378,61 +4355,43 @@ HL_PRIM void hl_free_executable_memory( void *c, int size ) {
 }
 
 HL_PRIM void hl_jit_write_begin( void ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	pthread_jit_write_protect_np(0); // pages become writable for this thread
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 	hl_android_jit_write_begin();
+#else
+	gc_jit_thread_protect(false); // pages become writable for this thread
 #endif
 }
 
 HL_PRIM void hl_jit_thread_init( void ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	// New thread starts in "writable" mode by default; switch to
+	// A new thread starts in "writable" mode on Apple arm64; switch to
 	// "executable" so the upcoming BLR into the shared JIT mapping works.
-	pthread_jit_write_protect_np(1);
-#endif
+	gc_jit_thread_protect(true);
 }
 
 HL_PRIM void hl_jit_write_end( void *code, int size ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	pthread_jit_write_protect_np(1); // back to executable
-	if( code && size > 0 )
-		sys_icache_invalidate(code, (size_t)size);
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 	hl_android_jit_write_end(code, size);
-#elif defined(__aarch64__) || defined(__arm__)
-	// Linux ARM(64): i-cache must be flushed after emitting instructions.
-	if( code && size > 0 )
-		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
 #else
-	(void)code; (void)size;
+	gc_jit_thread_protect(true); // back to executable
+	gc_jit_flush_icache(code,size);
 #endif
 }
 
 HL_PRIM void hl_jit_write_begin_range( void *code, int size ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	(void)code; (void)size;
-	pthread_jit_write_protect_np(0); // pages become writable for this thread
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 	hl_android_jit_write_begin_range(code, size);
 #else
 	(void)code; (void)size;
+	gc_jit_thread_protect(false);
 #endif
 }
 
 HL_PRIM void hl_jit_write_end_range( void *code, int size ) {
-#if defined(__APPLE__) && defined(__aarch64__)
-	pthread_jit_write_protect_np(1); // back to executable
-	if( code && size > 0 )
-		sys_icache_invalidate(code, (size_t)size);
-#elif defined(HL_ANDROID)
+#if defined(HL_ANDROID)
 	hl_android_jit_write_end_range(code, size);
-#elif defined(__aarch64__) || defined(__arm__)
-	// Linux ARM(64): i-cache must be flushed after emitting instructions.
-	if( code && size > 0 )
-		__builtin___clear_cache((char*)code, (char*)code + (size_t)size);
 #else
-	(void)code; (void)size;
+	gc_jit_thread_protect(true);
+	gc_jit_flush_icache(code,size);
 #endif
 }
 
@@ -4617,25 +4576,12 @@ static void gc_release_page_memory( gc_pheader *ph, bool lazy ) {
 		ph->released = GC_PAGE_LAZY_FREE;
 		return;
 	}
-#if defined(HL_WIN)
-	VirtualAlloc(ph->base,ph->page_size,MEM_RESET,PAGE_READWRITE);
-#elif defined(HL_CONSOLE) || defined(HL_EMSCRIPTEN)
-	(void)ph;
-#elif defined(__linux__)
-#if defined(MADV_FREE)
-	// Let Linux reclaim hot pages under pressure without forcing a fault on every reuse.
-	// An explicit collection or another sweep without reuse drops them immediately.
-	if( lazy && madvise(ph->base,ph->page_size,MADV_FREE) == 0 ) {
+	// An explicit collection or another sweep without reuse releases a lazily freed page eagerly.
+	if( lazy && gc_vm_release_lazy(ph->base,ph->page_size) ) {
 		ph->released = GC_PAGE_LAZY_FREE;
 		return;
 	}
-#endif
-	madvise(ph->base,ph->page_size,MADV_DONTNEED);
-#elif defined(MADV_FREE)
-	madvise(ph->base,ph->page_size,MADV_FREE);
-#else
-	posix_madvise(ph->base,ph->page_size,POSIX_MADV_DONTNEED);
-#endif
+	gc_vm_release_eager(ph->base,ph->page_size);
 #endif
 	ph->released = GC_PAGE_DISCARDED;
 }
