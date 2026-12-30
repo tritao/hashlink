@@ -638,7 +638,10 @@ static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 				if( live > peak ) peak = live;
 			}
 			reg_config *config = REG_CFG(mode);
-			ctx->register_phis[mode] = candidates[mode] && peak * 2 <= config->nscratchs + config->npersists;
+			int registers = config->nscratchs + config->npersists;
+			// A float phi only needs a register for itself: XMM copies are cheap and there is no
+			// callee-saved policy to disturb. Crowded integer banks keep the stricter limit.
+			ctx->register_phis[mode] = candidates[mode] && peak * (mode ? 1 : 2) <= registers;
 		}
 		if( ctx->register_phis[0] || ctx->register_phis[1] ) {
 			for(int i=1;i<nvalues;i++) {
