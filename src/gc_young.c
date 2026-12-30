@@ -51,6 +51,19 @@ static int64 gc_young_marked;
 // The finalizer blocks allocated since the last collection: the only ones a young collection can find dead.
 static void **gc_young_finalizers;
 static int gc_young_finalizer_count, gc_young_finalizer_max;
+// HL_GC_YOUNG=1 configured them; a policy may still turn them off and on again (gc_young_auto_before_full)
+static bool gc_young_static;
+// the policy FullOnly: off until another policy, whatever they would cost or HL_GC_YOUNG says
+static bool gc_young_forbidden;
+// the card table while turned on and off at run time; kept mapped, as compiled code may hold its address
+static unsigned char *gc_young_auto_cards;
+
+// The systems whose JIT code may turn young collections on (gc_young_jit_default).
+#if (defined(__linux__) || defined(__APPLE__)) && defined(HL_64) && defined(HL_THREADS) && !defined(__ANDROID__) && !defined(HL_GC_LINES) && !defined(HL_GC_LIFETIME)
+#	define GC_YOUNG_BUILD 1
+#else
+#	define GC_YOUNG_BUILD 0
+#endif
 
 static int gc_young_card_count( gc_pheader *ph ) {
 	return (ph->page_size + (1 << GC_YOUNG_CARD_BITS) - 1) >> GC_YOUNG_CARD_BITS;
@@ -132,6 +145,7 @@ static unsigned char *gc_young_map_cards( void ) {
 GC_COLD static void gc_young_init( void ) {
 	const char *young = getenv("HL_GC_YOUNG");
 	gc_young_delay = false;
+	gc_young_static = gc_young_forbidden = false;
 	gc_young_enabled = young && strcmp(young,"1") == 0;
 	if( !gc_young_enabled ) return;
 	if( gc_cards_enabled || gc_measure_level >= 2 )
@@ -151,6 +165,8 @@ GC_COLD static void gc_young_init( void ) {
 	gc_young_open_log();
 	hl_gc_card_table = gc_young_map_cards();
 	if( !hl_gc_card_table ) out_of_memory("card table");
+	gc_young_auto_cards = hl_gc_card_table;
+	gc_young_static = true;
 	hl_gc_write_barrier_active = 1;
 }
 
@@ -406,7 +422,7 @@ static void gc_young_note_unused_run( gc_pheader *ph, int bid, int count ) {
 // Before thread `t`'s buffers are emptied: the world is stopping, or the thread is ending.
 static void gc_young_note_unused( hl_thread_info *t ) {
 #	ifdef GC_TLAB
-	if( (gc_young_enabled || gc_young_auto) && gc_young_verify ) gc_tlab_each_unused(t,gc_young_note_unused_run);
+	if( (gc_young_enabled || gc_young_auto || gc_young_static) && gc_young_verify ) gc_tlab_each_unused(t,gc_young_note_unused_run);
 #	else
 	(void)t;
 #	endif
@@ -552,6 +568,8 @@ static void gc_young_check( void ) {
  * Never with a native library, or natives of the host program, that do not declare HL_GC_BARRIER_STORES; with concurrent
  * marking; or with a setting that owns the barrier or checks full collections (gc_cm_incompatible).
  *
+ * A policy (hl_gc_set_policy) turns them off and on the same way, those of HL_GC_YOUNG=1 too.
+ *
  * HL_GC_YOUNG_AUTO_TEST=1 ignores what they cost: on at the first full collection, off and on again every fourth one. It
  * also takes HL_GC_YOUNG_TRIGGER, the allocation between two young collections.
  * The log says GC-YOUNG-AUTO,on=0|1,n=N. */
@@ -561,7 +579,6 @@ static void gc_young_check( void ) {
 #define GC_YOUNG_AUTO_GROWTH 8
 #define GC_YOUNG_AUTO_LEAST_LIVE (1 << 20)
 
-static unsigned char *gc_young_auto_cards;
 static bool gc_young_auto_want_on, gc_young_auto_test;
 static int gc_young_auto_costly, gc_young_auto_needed, gc_young_auto_fulls;
 static double gc_young_auto_resumed;
@@ -605,7 +622,7 @@ HL_API void hl_gc_young_compiled_code( void ) {
 /* Whether the JIT's programs may turn them on without HL_GC_YOUNG=auto: where the collector's tests run JIT code with every
  * young collection checked against a full mark, which they do not on Windows. */
 static bool gc_young_jit_default( void ) {
-#	if (defined(__linux__) || defined(__APPLE__)) && defined(HL_64) && defined(HL_THREADS) && !defined(__ANDROID__) && !defined(HL_GC_LINES) && !defined(HL_GC_LIFETIME)
+#	if GC_YOUNG_BUILD
 	const char *young = getenv("HL_GC_YOUNG");
 	return !hl_setup.gc_full_only && !(young && *young) && !gc_cm_enabled && !gc_young_auto_barred;
 #	else
@@ -634,7 +651,8 @@ static void gc_young_auto_switch( bool on ) {
 			return;
 		}
 	}
-	gc_young_enabled = gc_young_auto_on = on;
+	gc_young_enabled = on;
+	gc_young_auto_on = on && !gc_young_static;
 	hl_gc_card_table = on ? gc_young_auto_cards : NULL;
 	hl_gc_write_barrier_active = on ? 1 : 0;
 	gc_young_finalizer_count = 0; // this full collection walks every finalizer block
@@ -658,6 +676,11 @@ static bool gc_young_auto_unprofitable( void ) {
 
 // In every full collection, with the world stopped and before its mark.
 static void gc_young_auto_before_full( void ) {
+	if( gc_young_static ) {
+		if( gc_young_enabled == gc_young_forbidden ) gc_young_auto_switch(!gc_young_forbidden);
+		if( gc_young_verify && !gc_young_enabled ) gc_young_drop_free_bits();
+		return;
+	}
 	if( !gc_young_auto ) return;
 	gc_young_auto_fulls++;
 	if( gc_young_auto_test ) {
@@ -667,11 +690,11 @@ static void gc_young_auto_before_full( void ) {
 	if( gc_young_auto_on ) {
 		bool unprofitable = !gc_young_auto_test && !gc_young_auto_kept && gc_young_auto_unprofitable();
 		if( unprofitable && gc_young_auto_needed < 64 ) gc_young_auto_needed *= 2;
-		if( unprofitable || gc_young_auto_want_off || gc_young_auto_barred ) {
+		if( unprofitable || gc_young_auto_want_off || gc_young_auto_barred || gc_young_forbidden ) {
 			gc_young_auto_switch(false);
 			gc_young_auto_costly = 0;
 		}
-	} else if( gc_young_auto_want_on && !gc_young_auto_want_off && !gc_young_auto_barred && !gc_cm_enabled )
+	} else if( gc_young_auto_want_on && !gc_young_auto_want_off && !gc_young_auto_barred && !gc_cm_enabled && !gc_young_forbidden )
 		gc_young_auto_switch(true);
 	gc_young_auto_want_on = gc_young_auto_want_off = false;
 	gc_young_auto_collections = 0;
@@ -708,20 +731,54 @@ static bool gc_young_auto_full_due( void ) {
 		|| gc_young_old_growth > trigger / GC_YOUNG_AUTO_GROWTH;
 }
 
-/* A process that knows its collections are worth taking young, whatever the automatic collections cost, such as a
- * compile server, which keeps its session alive and collects between requests: young collections are turned on at a full
- * collection made now, and stay on. A full one then comes as with HL_GC_YOUNG=1, once what was promoted passes the trigger.
- * Whether they are on: not where the program's code or settings cannot take them (gc_young_auto), and not with concurrent
- * marking on, which the caller turns off first. */
-HL_PRIM bool hl_gc_keep_young( void ) {
-	gc_global_lock(true);
+// A new policy: what earlier collections and policies decided no longer holds.
+static void gc_young_policy_reset( bool forbidden ) {
+	gc_young_forbidden = forbidden;
+	gc_young_auto_kept = gc_young_auto_want_on = gc_young_auto_want_off = false;
+	gc_young_auto_costly = 0;
+}
+
+// The policy FullOnly, under the global lock and with concurrent marking off: a full collection turns them off.
+static void gc_young_turn_off( void ) {
+	gc_young_policy_reset(true);
+	if( gc_young_enabled ) gc_major();
+}
+
+/* The policy AutoYoung, under the global lock and with concurrent marking off: the collections' cost decides again, or
+ * HL_GC_YOUNG=1 applies again. Whether this build and HL_GC_YOUNG have young collections at all: a process whose code
+ * or natives bar them still follows the policy, which leaves them off. */
+static bool gc_young_automatic( void ) {
+	gc_young_policy_reset(false);
+	if( gc_young_static ) {
+		if( !gc_young_enabled ) gc_major();
+		return true;
+	}
+	if( gc_young_auto ) return true;
+	const char *young = getenv("HL_GC_YOUNG");
+	return GC_YOUNG_BUILD && !gc_evac_mode && !(young && *young);
+}
+
+/* The policy KeepYoung, under the global lock: a process that knows its collections are worth taking young, whatever the
+ * automatic collections cost, such as a compile server, which keeps its session alive and collects between requests.
+ * Young collections are turned on at a full collection made now, and stay on. A full one then comes as with
+ * HL_GC_YOUNG=1, once what was promoted passes the trigger. Whether they are on: not where the program's code or settings
+ * cannot take them (gc_young_auto), and not with concurrent marking on, which the caller turns off first. */
+static bool gc_young_keep( void ) {
+	gc_young_forbidden = false;
 	if( gc_young_auto && !gc_young_auto_barred && !gc_cm_enabled ) {
 		gc_young_auto_kept = true;
 		gc_young_auto_want_on = true;
 		gc_young_auto_want_off = false;
 		gc_major();
-	}
-	bool on = gc_young_enabled;
+	} else if( gc_young_static && !gc_young_enabled )
+		gc_major();
+	return gc_young_enabled;
+}
+
+// hl_gc_set_policy(HL_GC_POLICY_KEEP_YOUNG) that leaves concurrent marking as it is, for code built before policies.
+HL_PRIM bool hl_gc_keep_young( void ) {
+	gc_global_lock(true);
+	bool on = gc_young_keep();
 	gc_global_lock(false);
 	return on;
 }
@@ -833,9 +890,10 @@ static char *gc_young_off_by;
 HL_API void hl_gc_native_library( const char *name, bool barrier_stores ) {
 	if( barrier_stores ) return;
 	hl_gc_undeclared_natives();
-	if( !gc_young_enabled ) return;
+	if( !gc_young_enabled && !gc_young_static ) return;
 	gc_global_lock(true);
-	if( gc_young_enabled && !gc_young_auto_on && !gc_young_off_by ) {
+	// recorded while a policy has those of HL_GC_YOUNG=1 off too, which another turns on again
+	if( (gc_young_static || (gc_young_enabled && !gc_young_auto_on)) && !gc_young_off_by ) {
 		gc_young_off_by = strdup(name);
 		gc_young_budget = 0;
 		gc_young_trigger = 0; // collect at the default collector's points, as it would

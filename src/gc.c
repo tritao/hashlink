@@ -5250,6 +5250,7 @@ DEFINE_PRIM(_F64, gc_get_evacuation_sparsity, _NO_ARG);
 DEFINE_PRIM(_BOOL, gc_set_concurrent_mark, _BOOL);
 DEFINE_PRIM(_BOOL, gc_get_concurrent_mark, _NO_ARG);
 DEFINE_PRIM(_BOOL, gc_keep_young, _NO_ARG);
+DEFINE_PRIM(_BOOL, gc_set_policy, _I32);
 DEFINE_PRIM(_VOID, gc_detailed_stats, _REF(_F64) _REF(_F64) _REF(_F64) _REF(_F64));
 DEFINE_PRIM(_VOID, gc_dump_memory, _BYTES);
 DEFINE_PRIM(_VOID, gc_census_start, _I32);

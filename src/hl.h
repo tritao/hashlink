@@ -972,6 +972,12 @@ HL_API void hl_gc_major( void );
 // Frees a block whose only reference the caller holds and drops, without a collection (gc.c).
 HL_API void hl_gc_free_block( void *block );
 HL_API void hl_gc_collect( void );
+/* How full and young collections and marking are arranged (std.memory.CollectorPolicy, in its order). */
+#define HL_GC_POLICY_FULL_ONLY 0
+#define HL_GC_POLICY_AUTO_YOUNG 1
+#define HL_GC_POLICY_KEEP_YOUNG 2
+#define HL_GC_POLICY_CONCURRENT_MARK 3
+HL_API bool hl_gc_set_policy( int policy );
 HL_API void hl_gc_trim( void );
 HL_API bool hl_gc_allow_moving( void );
 HL_API bool hl_gc_compact( double limit, double least_freed, double least_fraction );

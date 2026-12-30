@@ -1057,7 +1057,8 @@ static const char *gc_cm_incompatible( void ) {
 #	ifdef HL_GC_LINES
 	return "line pages";
 #	endif
-	if( gc_young_enabled && !gc_young_auto_on ) return "HL_GC_YOUNG";
+	// their code has no snapshot barrier, even while a policy has them off
+	if( gc_young_static ) return "HL_GC_YOUNG";
 	if( gc_cards_enabled ) return "HL_GC_CARDS";
 	if( gc_measure_level ) return "HL_GC_MEASURE";
 	if( gc_flags & GC_STRESS ) return "HL_GC_STRESS";
@@ -1130,11 +1131,11 @@ static void gc_cm_start_workers( void ) {
 	(see the top of the file). Off: a mark under way is dropped, the second mark bits go; the idle workers stay. Returns
 	whether it is on, which this process's build or collector settings can keep off (gc_cm_unavailable).
 */
-GC_COLD static bool gc_cm_set_enabled( bool on ) {
+GC_COLD static bool gc_cm_set_locked( bool on ) {
 	if( on == gc_cm_enabled ) return gc_cm_enabled;
-	if( on && gc_cm_unavailable() ) return false;
-	gc_global_lock(true);
 	if( on ) {
+		if( gc_cm_unavailable() ) return false;
+		gc_young_policy_reset(false);
 		gc_young_auto_want_off = true; // this collection turns them off, if they are on
 		gc_major();
 		gc_cm_turn_on();
@@ -1148,7 +1149,6 @@ GC_COLD static bool gc_cm_set_enabled( bool on ) {
 		}
 		gc_cm_enabled = false;
 	}
-	gc_global_lock(false);
 	return gc_cm_enabled;
 }
 
@@ -1158,5 +1158,30 @@ HL_PRIM bool hl_gc_get_concurrent_mark() {
 }
 
 HL_PRIM bool hl_gc_set_concurrent_mark( bool enabled ) {
-	return gc_cm_set_enabled(enabled);
+	gc_global_lock(true);
+	bool on = gc_cm_set_locked(enabled);
+	gc_global_lock(false);
+	return on;
+}
+
+/* Arranges full and young collections and marking as `policy` (HL_GC_POLICY_*) says, and returns whether the collector
+ * now follows it. All of it happens under the global lock: no collection sees half a policy. */
+HL_PRIM bool hl_gc_set_policy( int policy ) {
+	if( policy < HL_GC_POLICY_FULL_ONLY || policy > HL_GC_POLICY_CONCURRENT_MARK ) return false;
+	bool done;
+	gc_global_lock(true);
+	if( policy == HL_GC_POLICY_CONCURRENT_MARK )
+		done = gc_cm_set_locked(true);
+	else {
+		gc_cm_set_locked(false);
+		if( policy == HL_GC_POLICY_FULL_ONLY ) {
+			gc_young_turn_off();
+			done = !gc_young_enabled;
+		} else if( policy == HL_GC_POLICY_AUTO_YOUNG )
+			done = gc_young_automatic();
+		else
+			done = gc_young_keep();
+	}
+	gc_global_lock(false);
+	return done;
 }
