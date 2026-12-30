@@ -1059,30 +1059,33 @@ static void emit_unop( code_ctx *ctx, int op, ereg out_e, ereg a_e, emit_mode mo
 }
 
 // ----------------------------------------------------------------------------
-// Inline array and span bounds checks + indexed loads (OJitArrayGet/Check, OJitSpanGet*).
+// Inline array and span bounds checks + indexed loads (OJitArrayGet/Check/Unchecked, OJitSpanGet*).
 // Unsigned CMP W_idx, W_len rejects negative indices too; cold per-(file,line) OOB stubs
 // set LR to the PC right after the branch and tail-branch to array_bounds_pos so stack
 // traces resolve to the failing access.
 // ----------------------------------------------------------------------------
 static void emit_array_or_span_op( code_ctx *ctx, int op, ereg out_e, ereg array_e, ereg index_e, emit_mode mode ) {
-	bool span = (op != OJitArrayGet && op != OJitArrayCheck);
+	bool span = (op != OJitArrayGet && op != OJitArrayCheck && op != OJitArrayGetUnchecked);
+	bool checked = (op != OJitArrayGetUnchecked);
 	int size_offset = span ? (int)offsetof(vspan, length) : (int)offsetof(varray, size);
 	int data_offset = span ? (int)offsetof(vspan, base) : (int)offsetof(varray, data);
 	Arm64Reg array = materialize_gpr(ctx, array_e, M_PTR, ARM_TMP1);
 	Arm64Reg index = materialize_gpr_ex(ctx, index_e, M_I32, ARM_TMP2, array);
-	emit_ld_st_ex(ctx, /*is_load=*/true, M_I32, ARM_TMP3, array, size_offset, index);
-	encode_add_sub_reg(ctx, /*sf=*/0, /*SUB*/1, /*S=*/1, 0, ARM_TMP3, 0, index, XZR); // CMP W_index, W_len
-	int branch_pos;
-	if( !ctx->far_branches ) {
-		branch_pos = byte_count(ctx->code);
-		encode_branch_cond(ctx, 0, COND_HS);
-	} else {
-		encode_branch_cond(ctx, 2, COND_LO);
-		branch_pos = byte_count(ctx->code);
-		encode_branch_uncond(ctx, 0);
+	if( checked ) {
+		emit_ld_st_ex(ctx, /*is_load=*/true, M_I32, ARM_TMP3, array, size_offset, index);
+		encode_add_sub_reg(ctx, /*sf=*/0, /*SUB*/1, /*S=*/1, 0, ARM_TMP3, 0, index, XZR); // CMP W_index, W_len
+		int branch_pos;
+		if( !ctx->far_branches ) {
+			branch_pos = byte_count(ctx->code);
+			encode_branch_cond(ctx, 0, COND_HS);
+		} else {
+			encode_branch_cond(ctx, 2, COND_LO);
+			branch_pos = byte_count(ctx->code);
+			encode_branch_uncond(ctx, 0);
+		}
+		int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_refs, branch_pos);
+		int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_refs, ctx->cur_bc_op);
 	}
-	int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_refs, branch_pos);
-	int_arr_add_impl(&ctx->jit->galloc, &ctx->array_fail_refs, ctx->cur_bc_op);
 	if( op == OJitArrayCheck ) {
 		Arm64Reg dst = (REG_KIND(out_e) == R_REG) ? gpr_id(out_e) : ARM_TMP1;
 		emit_ld_st_ex(ctx, /*is_load=*/true, M_PTR, dst, array, data_offset, index);
@@ -1890,7 +1893,7 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 			EMIT32(ctx, 0xD4200000);
 			break;
 		case BINOP:
-			if( e->size_offs >= OJitArrayGet && e->size_offs <= OJitArrayCheck )
+			if( e->size_offs >= OJitArrayGet && e->size_offs <= OJitArrayGetUnchecked )
 				emit_array_or_span_op(ctx, e->size_offs, out, e->a, e->b, e->mode);
 			else if( is_fp_mode(e->mode) )
 				emit_binop_fp(ctx, (hl_op)e->size_offs, out, e->a, e->b, e->mode);
