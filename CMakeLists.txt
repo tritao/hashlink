@@ -205,6 +205,10 @@ if (WITH_VM)
     target_link_libraries(hl_jit_objects PUBLIC hl_vm_interface)
 
     add_executable(hl src/main.c)
+    if(NOT HL_LIBHL_IN_VM)
+        # Standalone libhl is a shared library and does not export bundled LZ4 symbols.
+        target_sources(hl PRIVATE include/lz4/lz4.c)
+    endif()
     # Private: a library that links hl to import its API is not compiled as a part of the VM.
     target_link_libraries(hl PRIVATE hl_vm_objects hl_jit_objects)
     if(APPLE)
@@ -286,6 +290,9 @@ endif()
 
 # Prints a bytecode file as text, for diffing builds (see tools/hldump.c). It reads with the VM's own reader.
 add_executable(hldump tools/hldump.c src/code.c src/link.c)
+if(NOT HL_LIBHL_IN_VM)
+    target_sources(hldump PRIVATE include/lz4/lz4.c)
+endif()
 target_include_directories(hldump PRIVATE src)
 target_link_libraries(hldump PRIVATE libhl)
 

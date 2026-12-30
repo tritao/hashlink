@@ -24,6 +24,11 @@ static uint16_t rd16( const unsigned char *p ) { return (uint16_t)(p[0] | p[1] <
 static uint32_t rd32( const unsigned char *p ) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t rd64( const unsigned char *p ) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
 
+static size_t elf_strnlen( const char *s, size_t max ) {
+	const char *p = memchr(s, 0, max);
+	return p ? (size_t)(p - s) : max;
+}
+
 static int by_start( const void *a, const void *b ) {
 	const elf_function *x = a, *y = b;
 	return x->start < y->start ? -1 : x->start > y->start;
@@ -137,7 +142,7 @@ static void load_image( elf_image *image ) {
 			uint64_t value = rd64(sym + 8), symbol_size = rd64(sym + 16);
 			if( (kind != 2 && kind != 10) || section == 0 || value == 0 || symbol_size == 0 || name >= strtab_size ) continue; // STT_FUNC, STT_GNU_IFUNC
 			const char *text = (const char*)data + strtab + name;
-			size_t length = strnlen(text, (size_t)(strtab_size - name));
+			size_t length = elf_strnlen(text, (size_t)(strtab_size - name));
 			if( length == 0 || length == strtab_size - name ) continue;
 			if( image->count == capacity ) {
 				size_t next = capacity ? capacity * 2 : 256;
