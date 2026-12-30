@@ -18,7 +18,7 @@
  *   ----------------+---------+---------------+--------------------+---------------------+----------------+----------------------
  *   linux-x64       |   yes   |      yes      |        yes         |         yes         |      yes       |          yes
  *   linux-arm64     |   yes   |      yes      |        yes         |         yes         |      yes       |          yes
- *   macos-arm64/x64 |   yes   |      yes      |        no (TLV)    |         no (AOT ok) |      yes       |          yes
+ *   macos-arm64/x64 |   yes   |      yes      |        no (TLV)    | sole-tlab (arm64)   |      yes       |          yes
  *   windows-x64     |   yes   |      yes      |        no          |         no (AOT ok) |      no        |          yes
  *   android-arm64   |   yes   |      yes      |        no (dynTLS) |         no          |      no        |          yes
  */
@@ -73,6 +73,11 @@
  *   Windows          | unsupported        | MEM_RESET
  *   console, Wasm    | unsupported        | nothing
  */
+
+#if !defined(HL_WIN) && !defined(HL_CONSOLE) && !defined(HL_EMSCRIPTEN)
+#	include <errno.h>
+#	include <sys/mman.h>
+#endif
 
 /* Offers the memory to the OS, which takes it only under pressure: writing to a
  * page before then keeps it. False where unsupported, or when the call failed,
