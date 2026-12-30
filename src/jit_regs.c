@@ -613,12 +613,19 @@ static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 	// established allocator path.
 	if( ctx->ncalls[jit->instr_count] && !(jit->cfg.regopt & JIT_REGOPT_CALL_SAVE) ) return;
 	bool candidates[2] = {false,false};
-	for(int i=jit->value_count;i<nvalues;i++) {
-		value_info *v = VAL(i);
-		if( !v->tracked || !v->debug_loop ) continue;
-		bool across = ctx->ncalls[v->last_read] != ctx->ncalls[v->start + 1];
-		if( across && (!ctx->hot_calls || ctx->hot_calls[v->last_read] != ctx->hot_calls[v->start + 1]) ) continue;
-		candidates[REG_MODE(v->mode)] = true;
+	for(int b=0;b<jit->block_count;b++) {
+		eblock *bl = jit->blocks + b;
+		for(int p=0;p<bl->phi_count;p++) {
+			value_info *v = VAL_REG(bl->phis[p].value);
+			if( !v->tracked || !v->debug_loop ) continue;
+			// The baseline interval runs to the end of every enclosing loop, so a call anywhere in an
+			// outer loop would reject an inner phi. A register phi lives to its own back edge or its
+			// last use: judge its own loop, and regs_assign rejects it if a later use crosses a call.
+			int end = bl->loop_end > 0 && bl->loop_end < v->last_read ? bl->loop_end : v->last_read;
+			bool across = ctx->ncalls[end] != ctx->ncalls[v->start + 1];
+			if( across && (!ctx->hot_calls || ctx->hot_calls[end] != ctx->hot_calls[v->start + 1]) ) continue;
+			candidates[REG_MODE(v->mode)] = true;
+		}
 	}
 	if( candidates[0] || candidates[1] ) {
 		int count = jit->instr_count + 1;
@@ -640,8 +647,9 @@ static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 			reg_config *config = REG_CFG(mode);
 			int registers = config->nscratchs + config->npersists;
 			// A float phi only needs a register for itself: XMM copies are cheap and there is no
-			// callee-saved policy to disturb. Crowded integer banks keep the stricter limit.
-			ctx->register_phis[mode] = candidates[mode] && peak * (mode ? 1 : 2) <= registers;
+			// callee-saved policy to disturb. Crowded integer banks keep the stricter limit: half the
+			// bank free, or in a large one (AArch64) eight registers spare for phis and their copies.
+			ctx->register_phis[mode] = candidates[mode] && (peak * (mode ? 1 : 2) <= registers || peak + 8 <= registers);
 		}
 		if( ctx->register_phis[0] || ctx->register_phis[1] ) {
 			for(int i=1;i<nvalues;i++) {
