@@ -805,6 +805,27 @@ static void emit_uxt_to_w( code_ctx *ctx, emit_mode in_mode, Arm64Reg Rn, Arm64R
 // ----------------------------------------------------------------------------
 static void emit_div_mod( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, Arm64Reg b, int sf );
 
+// Signed 32-bit division or remainder of `a` by a constant d >= 3 that is not a power of two, without SDIV. The same
+// magic number as emit_div_const in jit_x86_64.c, which explains it: with L = ceil(log2 d), k = 31 + L and
+// M = floor(2^k / d) + 1, trunc(a / d) is ((int64)a * M >> k) - (a >> 31) for every int32 a. `a` must not be TMP2/TMP3.
+static void emit_div_const( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, int d ) {
+	int L = 0;
+	while( ((int64_t)1 << L) < d ) L++;
+	int k = 31 + L;
+	uint64 magic = (((uint64)1 << k) / (uint64)d) + 1;
+	emit_bitfield(ctx, 1, 0, 0, 31, a, ARM_TMP3);                                   // SXTW
+	load_immediate(ctx, (int64_t)magic, ARM_TMP2, true);
+	encode_madd_msub(ctx, 1, 0, ARM_TMP2, XZR, ARM_TMP3, ARM_TMP3);                 // MUL
+	emit_bitfield(ctx, 1, 0, k, 63, ARM_TMP3, ARM_TMP3);                            // ASR #k
+	encode_add_sub_reg(ctx, 0, 1, 0, SHIFT_ASR, a, 31, ARM_TMP3, ARM_TMP3);         // quotient
+	if( op == OSDiv )
+		emit_mov_gpr(ctx, out, ARM_TMP3, 0);
+	else {
+		load_immediate(ctx, d, ARM_TMP2, false);
+		encode_madd_msub(ctx, 0, 1, ARM_TMP2, a, ARM_TMP3, out);                    // a - q * d
+	}
+}
+
 static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg b_e, emit_mode mode ) {
 	int sf = sf_for(mode);
 	Arm64Reg out = (REG_KIND(out_e) == R_REG) ? gpr_id(out_e) : ARM_TMP1;
@@ -848,14 +869,15 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 					emit_bitfield(ctx, 0, 0, k, 31, ARM_TMP2, out);
 				}
 			} else {
-				load_immediate(ctx, v, ARM_TMP2, false);
-				encode_div(ctx, 0, 1, ARM_TMP2, a, out);
+				emit_div_const(ctx, op, out, a, (int)v);
 			}
 			goto mask_subword;
 		}
 		if( sf == 0 && op == OSMod && v >= 1 ) {
 			if( v == 1 ) {
 				load_immediate(ctx, 0, out, false);
+			} else if( (v & (v - 1)) != 0 ) {
+				emit_div_const(ctx, op, out, a, (int)v);
 			} else {
 				load_immediate(ctx, v, ARM_TMP2, false);
 				encode_div(ctx, 0, 1, ARM_TMP2, a, ARM_TMP3);
