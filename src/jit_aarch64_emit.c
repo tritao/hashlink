@@ -569,6 +569,54 @@ void encode_fp_1src(code_ctx *ctx, int M, int S, int type, int opcode, Arm64FpRe
 }
 
 /**
+ * Encode floating-point move immediate (scalar)
+ * Format: FMOV Sd/Dd, #imm8
+ *
+ * @param type  0=single precision (S), 1=double precision (D)
+ * @param imm8  8-bit encoded FP immediate: ±(1 + frac/16) * 2^(exp - 3)
+ * @param Rd    Destination FP register
+ */
+void encode_fp_mov_imm(code_ctx *ctx, int type, int imm8, Arm64FpReg Rd) {
+	unsigned int insn = BITS(0x1E, 24, 5) | BITS(type, 22, 2) | BIT(1, 21) |
+	                    BITS(imm8, 13, 8) | BITS(0x4, 10, 3) | BITS(Rd, 0, 5);
+	EMIT32(ctx, insn);
+}
+
+/**
+ * Check if an IEEE-754 binary64 bit pattern is an ARMv8-A FMOV #imm8 immediate:
+ *   sign (1) | exp in [1020..1027] (bias 1023 -> unbiased -3..+4) | top 4 frac bits, low 48 bits zero.
+ */
+bool encode_fp_imm8_f64(uint64_t bits, int *imm8) {
+	uint64_t frac = bits & ((1ULL << 52) - 1);
+	if (frac & ((1ULL << 48) - 1)) return false;
+	int exp = (int)((bits >> 52) & 0x7FF);
+	if (exp < 1020 || exp > 1027) return false;
+	int sign = (int)(bits >> 63) & 1;
+	int b = ((exp >> 10) ^ 1) & 1;
+	int cd = exp & 3;
+	int efgh = (int)(frac >> 48) & 0xF;
+	*imm8 = (sign << 7) | (b << 6) | (cd << 4) | efgh;
+	return true;
+}
+
+/**
+ * Check if an IEEE-754 binary32 bit pattern is an ARMv8-A FMOV #imm8 immediate:
+ *   sign (1) | exp in [124..131] (bias 127 -> unbiased -3..+4) | top 4 frac bits, low 19 bits zero.
+ */
+bool encode_fp_imm8_f32(uint32_t bits, int *imm8) {
+	uint32_t frac = bits & ((1u << 23) - 1);
+	if (frac & ((1u << 19) - 1)) return false;
+	int exp = (int)((bits >> 23) & 0xFF);
+	if (exp < 124 || exp > 131) return false;
+	int sign = (int)(bits >> 31) & 1;
+	int b = ((exp >> 7) ^ 1) & 1;
+	int cd = exp & 3;
+	int efgh = (int)(frac >> 19) & 0xF;
+	*imm8 = (sign << 7) | (b << 6) | (cd << 4) | efgh;
+	return true;
+}
+
+/**
  * Encode floating-point compare
  * Format: FCMP/FCMPE Vn, Vm
  *
