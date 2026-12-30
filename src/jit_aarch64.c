@@ -58,6 +58,10 @@
 // ============================================================================
 
 void hl_jit_init_regs( regs_config *cfg ) {
+	cfg->inline_arrays = true;
+	cfg->fp_intrinsics = true;
+	cfg->imm_folding = true;
+
 	const char *option = getenv("HL_JIT_REGOPT");
 	const int supported = JIT_REGOPT_CALL_SAVE | JIT_REGOPT_LOOP_PHI |
 		JIT_REGOPT_NORET | JIT_REGOPT_LOOP_CONST;
