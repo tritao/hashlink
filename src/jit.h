@@ -259,7 +259,7 @@ typedef struct {
 	bool alloc_box; // Independent opt-in integer boxing expansion.
 	bool inline_arrays; // Backend handles OJitArrayGet / OJitArrayCheck / OJitArrayGetUnchecked.
 	bool fp_intrinsics; // Backend handles OJitSqrt / OJitAbs / OJitFloor / OJitCeil / OJitSpanGet*.
-	bool imm_folding; // Backend handles folded non-negative M_I32 BINOP immediates.
+	bool imm_folding; // Backend handles folded non-negative integer BINOP and CMP immediates.
 	int regopt; // Backend-supported HL_JIT_REGOPT bits; zero retains baseline.
 	ereg req_bit_shifts;
 	ereg req_div_a;

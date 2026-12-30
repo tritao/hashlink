@@ -1489,11 +1489,29 @@ void hl_emit_remap_jumps( emit_ctx *ctx, void *_jumps, einstr *instrs, int *pos_
 	int_arr_reset((int_arr*)_jumps);
 }
 
-// A 32-bit operation whose right operand is a small non-negative constant takes it as an immediate, which saves the
-// register and the load; a division or remainder by one becomes a multiply (see emit_div_const in the backend). Done once
-// the function is complete so that a value whose address is taken can be left alone: it lives in memory, and a callee may
-// change it through the address, so its original constant no longer describes what a later read sees. Negative constants
-// stay in registers because an immediate with the top bit set would look like a phi at this stage.
+// An integer operation whose right operand is a small non-negative constant takes it as an immediate, which saves the
+// register and the load; a 32-bit division or remainder by one becomes a multiply (see emit_div_const in the backend).
+// 64-bit operations take it for shifts and masks, which the write barrier's card lookup needs: a variable shift has to
+// go through CL on x86-64. Done once the function is complete so that a value whose address is taken can be left alone:
+// it lives in memory, and a callee may change it through the address, so its original constant no longer describes what a
+// later read sees. Negative constants stay in registers because an immediate with the top bit set would look like a phi
+// at this stage.
+static bool takes_immediate( einstr *e ) {
+	bool wide = e->mode == M_PTR; // 64-bit integers too
+	if( e->op == CMP )
+		return wide || e->mode == M_I32;
+	if( e->op != BINOP )
+		return false;
+	switch( e->size_offs ) {
+	case OShl: case OSShr: case OUShr: case OAnd:
+		return wide || e->mode == M_I32;
+	case OAdd: case OSub: case OMul: case OSDiv: case OSMod: case OOr: case OXor:
+		return e->mode == M_I32;
+	default:
+		return false;
+	}
+}
+
 static void fold_immediates( emit_ctx *ctx ) {
 	int count = ctx->emit_pos;
 	unsigned char *address_taken = (unsigned char*)calloc(count, 1);
@@ -1505,20 +1523,12 @@ static void fold_immediates( emit_ctx *ctx ) {
 	}
 	for(int i=0;i<count;i++) {
 		einstr *e = ctx->instrs + i;
-		if( e->op != BINOP || e->mode != M_I32 || IS_NULL(e->b) || e->b <= 0 || REG_KIND(e->b) != R_VALUE )
+		if( !takes_immediate(e) || IS_NULL(e->b) || e->b <= 0 || REG_KIND(e->b) != R_VALUE )
 			continue;
-		switch( e->size_offs ) {
-		case OAdd: case OSub: case OMul: case OSDiv: case OSMod: case OShl: case OSShr: case OUShr: case OAnd: case OOr: case OXor:
-			{
-				int def = int_arr_get(ctx->values,e->b);
-				einstr *c = ctx->instrs + def;
-				if( c->op == LOAD_CONST && !address_taken[def] && (int)c->value >= 0 && (int)c->value < (1<<20) )
-					e->b = MK_CONST((int)c->value);
-			}
-			break;
-		default:
-			break;
-		}
+		int def = int_arr_get(ctx->values,e->b);
+		einstr *c = ctx->instrs + def;
+		if( c->op == LOAD_CONST && !address_taken[def] && c->value < (1<<20) )
+			e->b = MK_CONST((int)c->value);
 	}
 	free(address_taken);
 }

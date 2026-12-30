@@ -1051,9 +1051,9 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 	case OShl:
 	case OSShr:
 	case OUShr:
-		if( REG_KIND(b) == R_CONST && mode == M_I32 ) {
+		if( REG_KIND(b) == R_CONST && (mode == M_I32 || mode == M_PTR) ) {
 			// A constant count is an immediate, which avoids moving it through cl.
-			int count = REG_VALUE(b) & 31;
+			int count = REG_VALUE(b) & (mode == M_I32 ? 31 : HL_WSIZE * 8 - 1);
 			CpuOp shift = op == OShl ? SHL : (op == OSShr ? SAR : SHR);
 			if( out == a && IS_REG(a) ) {
 				if( count != 0 ) EMIT(shift,out,MK_CONST(count),mode);
@@ -1926,7 +1926,11 @@ void hl_codegen_function( jit_ctx *jit ) {
 					emit_mov(ctx, tmp, e->a, e->mode);
 					a = tmp;
 				}
-				EMIT(op,a,e->b,e->mode);
+				// TEST sets the flags as a compare with zero does, in a shorter instruction.
+				if( op == _CMP && IS_REG(a) && REG_KIND(e->b) == R_CONST && REG_VALUE(e->b) == 0 )
+					EMIT(_TEST,a,a,e->mode);
+				else
+					EMIT(op,a,e->b,e->mode);
 				if( IS_FLOAT(e->mode) && e->size_offs != OJSGt && e->size_offs != OJNull && e->size_offs != OJNotNull ) {
 					// handle NaNs
 					int jnotnan = jump_near(ctx,JNParity);

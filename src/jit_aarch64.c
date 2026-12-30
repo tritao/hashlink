@@ -830,7 +830,7 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 	Arm64Reg out = (REG_KIND(out_e) == R_REG) ? gpr_id(out_e) : ARM_TMP1;
 	Arm64Reg a = materialize_gpr(ctx, a_e, mode, ARM_TMP1);
 
-	// Constant-imm fast paths (ADD/SUB, 32-bit shifts, and positive constant div/mod).
+	// Constant-imm fast paths (ADD/SUB, shifts, and positive constant div/mod).
 	if( REG_KIND(b_e) == R_CONST ) {
 		int64_t v = (int64_t)REG_VALUE(b_e);
 		if( (op == OAdd || op == OSub) && v >= 0 && v <= 0xFFF ) {
@@ -841,16 +841,17 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 			encode_add_sub_imm(ctx, sf, op == OSub ? 0 : 1, 0, 0, (int)-v, a, out);
 			goto mask_subword;
 		}
-		if( sf == 0 && (op == OShl || op == OUShr || op == OSShr) ) {
-			int k = (int)(v & 31);
+		if( op == OShl || op == OUShr || op == OSShr ) {
+			int top = sf ? 63 : 31;
+			int k = (int)(v & top);
 			if( k == 0 )
-				emit_mov_gpr(ctx, out, a, 0);
+				emit_mov_gpr(ctx, out, a, sf);
 			else if( op == OShl )
-				emit_bitfield(ctx, 0, 2, 32 - k, 31 - k, a, out);
+				emit_bitfield(ctx, sf, 2, top + 1 - k, top - k, a, out);
 			else if( op == OUShr )
-				emit_bitfield(ctx, 0, 2, k, 31, a, out);
+				emit_bitfield(ctx, sf, 2, k, top, a, out);
 			else
-				emit_bitfield(ctx, 0, 0, k, 31, a, out);
+				emit_bitfield(ctx, sf, 0, k, top, a, out);
 			goto mask_subword;
 		}
 		if( sf == 0 && op == OSDiv && v >= 1 ) {
