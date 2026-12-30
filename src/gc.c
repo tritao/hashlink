@@ -3891,10 +3891,11 @@ GC_COLD static void hl_gc_init() {
 			// On one CPU, mark workers can only time-slice the same work.
 			gc_mark_threads = 1;
 			if( !mark_serial ) gc_mark_serial = true;
-		} else {
+		} else if( cpus > 0 ) {
 			int half = cpus / 2;
 			if( half > GC_MAX_MARK_THREADS ) half = GC_MAX_MARK_THREADS;
 			if( half > gc_mark_threads ) gc_mark_threads = half;
+			if( gc_mark_threads > cpus ) gc_mark_threads = cpus;
 		}
 	}
 	if( nthreads ) {

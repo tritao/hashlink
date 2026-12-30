@@ -539,7 +539,7 @@ static void gc_young_check( void ) {
 
 /* Young collections turned on at run time.
  *
- * Programs may turn them on unless HL_GC_YOUNG is set to something else than auto: those compiled to C on Linux x86-64, those
+ * Programs may turn them on unless HL_GC_YOUNG is set to something else than auto: those compiled to C on Linux and macOS, those
  * the JIT compiles on Linux and macOS (gc_young_jit_default). Not on Android, where nothing checks the natives of the host's
  * library. C code's stores test for a card table in any case. In JIT code that makes each store longer, which a large program
  * pays in compile time and memory even when they are never turned on, so the process decides once, before the JIT compiles its
