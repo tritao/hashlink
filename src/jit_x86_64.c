@@ -1119,6 +1119,7 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 		}
 		return;
 	case OJitArrayGet:
+	case OJitArrayGetUnchecked:
 	case OJitSpanGet:
 	case OJitSpanGetU8:
 	case OJitSpanGetI8:
@@ -1128,7 +1129,8 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			// Unsigned comparison rejects negative indices too; cold OOB stubs push this op's address before jumping to
 			// array_bounds_pos so stack traces resolve to this op. An array keeps its data after a header word; a span's base
 			// is its first element.
-			bool span = op != OJitArrayGet;
+			bool span = (op != OJitArrayGet && op != OJitArrayGetUnchecked);
+			bool checked = (op != OJitArrayGetUnchecked);
 			int size_offset = span ? (int)offsetof(vspan,length) : (int)offsetof(varray,size);
 			int data_offset = span ? (int)offsetof(vspan,base) : (int)offsetof(varray,data);
 			ereg array = a, index = b;
@@ -1139,11 +1141,13 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 				EMIT(_PUSH,index_tmp,UNUSED,M_PTR);
 				emit_mov(ctx,index_tmp,index,M_I32); index = index_tmp;
 			}
-			EMIT(_CMP,index,MK_ADDR(REG_REG(array),size_offset),M_I32);
-			B(0x0F); B(0x83);
-			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,byte_count(ctx->code));
-			int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,ctx->cur_bc_op);
-			W(0);
+			if( checked ) {
+				EMIT(_CMP,index,MK_ADDR(REG_REG(array),size_offset),M_I32);
+				B(0x0F); B(0x83);
+				int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,byte_count(ctx->code));
+				int_arr_add_impl(&ctx->jit->galloc,&ctx->array_fail_refs,ctx->cur_bc_op);
+				W(0);
+			}
 			emit_mov(ctx,RTMP,MK_ADDR(REG_REG(array),data_offset),M_PTR);
 			ereg d = IS_REG(out) ? out : get_tmp(mode);
 			int reg = REG_REG(d) - (IS_FLOAT(mode) ? 64 : 0);
