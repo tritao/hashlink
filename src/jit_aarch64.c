@@ -1059,9 +1059,12 @@ static void emit_binop_fp( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg b
 
 // ----------------------------------------------------------------------------
 // Fused multiply-add.  A float multiply whose product is read only by the add or
-// subtract that follows it becomes one FMADD / FMSUB / FNMSUB, rounding once as
-// the C compiler's default contraction does in AOT builds.
+// subtract that follows it becomes one FMADD / FMSUB / FNMSUB, rounding once.
+// Disabled by default: Haxeon rounds each Float operation separately to match
+// x86-64 JIT, AOT (`-ffp-contract=off`), and Wasm (see float-multiply-add-rounding).
+// Define HL_JIT_FP_CONTRACT to opt into single-rounding FMA contraction.
 // ----------------------------------------------------------------------------
+#ifdef HL_JIT_FP_CONTRACT
 static void count_value_use( void *ptr, ereg *r ) {
 	code_ctx *ctx = (code_ctx*)ptr;
 	if( REG_KIND(*r) == R_VALUE && *r > 0 && ctx->value_uses[*r] < 2 ) ctx->value_uses[*r]++;
@@ -1230,6 +1233,7 @@ static bool emit_fused_mul_add( code_ctx *ctx, int cur_pos ) {
 		emit_ld_st(ctx, false, mode, out, gpr_id(out_e), REG_VALUE(out_e));
 	return true;
 }
+#endif
 
 static void emit_unop( code_ctx *ctx, int op, ereg out_e, ereg a_e, emit_mode mode ) {
 	if( is_fp_mode(mode) ) {
@@ -2117,11 +2121,13 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 		case BINOP:
 			if( e->size_offs >= OJitArrayGet && e->size_offs <= OJitArrayGetUnchecked )
 				emit_array_or_span_op(ctx, e->size_offs, out, e->a, e->b, e->mode);
+#ifdef HL_JIT_FP_CONTRACT
 			else if( emit_fused_mul_add(ctx, cur_pos) )
 			{
 				cur_pos++; // the add or subtract is emitted too
 				ctx->pos_map[cur_pos] = ctx->pos_map[cur_pos - 1];
 			}
+#endif
 			else if( is_fp_mode(e->mode) )
 				emit_binop_fp(ctx, (hl_op)e->size_offs, out, e->a, e->b, e->mode);
 			else
