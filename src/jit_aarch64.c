@@ -1057,6 +1057,96 @@ static void emit_binop_fp( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg b
 	}
 }
 
+// ----------------------------------------------------------------------------
+// Fused multiply-add.  A float multiply whose product is read only by the add or
+// subtract that follows it becomes one FMADD / FMSUB / FNMSUB, rounding once as
+// the C compiler's default contraction does in AOT builds.
+// ----------------------------------------------------------------------------
+static void count_value_use( void *ptr, ereg *r ) {
+	code_ctx *ctx = (code_ctx*)ptr;
+	if( REG_KIND(*r) == R_VALUE && *r > 0 && ctx->value_uses[*r] < 2 ) ctx->value_uses[*r]++;
+}
+
+static void count_value_uses( code_ctx *ctx ) {
+	jit_ctx *jit = ctx->jit;
+	ctx->value_uses = (unsigned char*)hl_zalloc(&jit->falloc, jit->value_count);
+	for(int i=0;i<jit->instr_count;i++)
+		hl_emit_reg_iter(jit, jit->instrs + i, ctx, count_value_use);
+	for(int b=0;b<jit->block_count;b++) {
+		eblock *bl = jit->blocks + b;
+		for(int p=0;p<bl->phi_count;p++)
+			for(int k=0;k<bl->phis[p].nvalues;k++)
+				count_value_use(ctx, bl->phis[p].values + k);
+	}
+}
+
+// The IR instruction whose expansion holds register-pass instruction `pos`.
+static int ir_instr_at( jit_ctx *jit, int pos ) {
+	int lo = 0, hi = jit->instr_count - 1;
+	while( lo < hi ) {
+		int mid = (lo + hi + 1) >> 1;
+		if( jit->reg_pos_map[mid] <= pos ) lo = mid; else hi = mid - 1;
+	}
+	return lo;
+}
+
+// The value written by IR instruction `pos`, or 0. values_writes increases from index 1.
+static ereg ir_value_of( jit_ctx *jit, int pos ) {
+	int lo = 1, hi = jit->value_count - 1;
+	while( lo <= hi ) {
+		int mid = (lo + hi) >> 1;
+		int w = jit->values_writes[mid];
+		if( w == pos ) return mid;
+		if( w < pos ) lo = mid + 1; else hi = mid - 1;
+	}
+	return 0;
+}
+
+/**
+ * Emits the multiply at `cur_pos` together with the add or subtract after it, or returns false and emits nothing.
+ * The two must be adjacent both in the IR, so no jump lands between them (a jump target starts with a BLOCK), and in
+ * the register pass, so the multiply's operands are still in place.
+ */
+static bool emit_fused_mul_add( code_ctx *ctx, int cur_pos ) {
+	jit_ctx *jit = ctx->jit;
+	einstr *mul = jit->reg_instrs + cur_pos;
+	if( cur_pos + 1 >= jit->reg_instr_count || mul->size_offs != OMul || !is_fp_mode(mul->mode) ) return false;
+	einstr *add = mul + 1;
+	if( add->op != BINOP || add->mode != mul->mode || (add->size_offs != OAdd && add->size_offs != OSub) ) return false;
+	// A debugger may read the product.
+	if( jit->mod->debug || !jit->reg_pos_map ) return false;
+
+	int ir = ir_instr_at(jit, cur_pos);
+	if( ir_instr_at(jit, cur_pos + 1) != ir + 1 ) return false;
+	einstr *ir_mul = jit->instrs + ir, *ir_add = ir_mul + 1;
+	if( ir_mul->op != BINOP || ir_mul->size_offs != OMul || ir_add->op != BINOP || ir_add->size_offs != add->size_offs )
+		return false;
+	ereg product = ir_value_of(jit, ir);
+	if( !product || (ir_add->a != product && ir_add->b != product) ) return false;
+	if( !ctx->value_uses ) count_value_uses(ctx);
+	// One read in the whole function: the add's (so not both of its operands), and nothing needs the product later.
+	if( ctx->value_uses[product] != 1 ) return false;
+
+	bool product_first = ir_add->a == product;
+	emit_mode mode = (emit_mode)mul->mode;
+	ereg out_e = jit->reg_writes[cur_pos + 1];
+	bool out_to_mem = (REG_KIND(out_e) != R_REG);
+	Arm64FpReg out = out_to_mem ? (Arm64FpReg)31 : fpr_id(out_e);
+	Arm64FpReg a = materialize_fpr(ctx, mul->a, mode, (Arm64FpReg)29);
+	Arm64FpReg b = materialize_fpr(ctx, mul->b, mode, (Arm64FpReg)30);
+	// V31 may also be the destination: the sources are all read before it is written.
+	Arm64FpReg acc = materialize_fpr(ctx, product_first ? add->b : add->a, mode, (Arm64FpReg)31);
+	int o1 = 0, o0 = 0; // FMADD: acc + a*b
+	if( add->size_offs == OSub ) {
+		o0 = 1; // FMSUB: acc - a*b
+		if( product_first ) o1 = 1; // FNMSUB: a*b - acc
+	}
+	encode_fp_3src(ctx, mode == M_F64 ? 1 : 0, o1, o0, b, acc, a, out);
+	if( out_to_mem )
+		emit_ld_st(ctx, false, mode, out, gpr_id(out_e), REG_VALUE(out_e));
+	return true;
+}
+
 static void emit_unop( code_ctx *ctx, int op, ereg out_e, ereg a_e, emit_mode mode ) {
 	if( is_fp_mode(mode) ) {
 		bool out_to_mem = (REG_KIND(out_e) != R_REG);
@@ -1869,6 +1959,7 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 	ctx->pos_map = (int*)malloc((jit->reg_instr_count + 1) * sizeof(int));
 	ctx->pos_map[0] = 0;
 	ctx->pending_push_addr = false;
+	ctx->value_uses = NULL;
 	byte_reserve(ctx->code, 64);
 	ctx->code.cur -= 64;
 
@@ -1942,6 +2033,11 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 		case BINOP:
 			if( e->size_offs >= OJitArrayGet && e->size_offs <= OJitArrayGetUnchecked )
 				emit_array_or_span_op(ctx, e->size_offs, out, e->a, e->b, e->mode);
+			else if( emit_fused_mul_add(ctx, cur_pos) )
+			{
+				cur_pos++; // the add or subtract is emitted too
+				ctx->pos_map[cur_pos] = ctx->pos_map[cur_pos - 1];
+			}
 			else if( is_fp_mode(e->mode) )
 				emit_binop_fp(ctx, (hl_op)e->size_offs, out, e->a, e->b, e->mode);
 			else

@@ -549,6 +549,13 @@ void encode_fp_arith(code_ctx *ctx, int M, int S, int type, Arm64FpReg Rm,
 	EMIT32(ctx, insn);
 }
 
+void encode_fp_3src(code_ctx *ctx, int type, int o1, int o0, Arm64FpReg Rm, Arm64FpReg Ra, Arm64FpReg Rn, Arm64FpReg Rd) {
+	// [31:24]=00011111, [23:22]=type, [21]=o1, [20:16]=Rm, [15]=o0, [14:10]=Ra, [9:5]=Rn, [4:0]=Rd
+	unsigned int insn = BITS(0x1F, 24, 8) | BITS(type, 22, 2) | BIT(o1, 21) | BITS(Rm, 16, 5) |
+	                    BIT(o0, 15) | BITS(Ra, 10, 5) | BITS(Rn, 5, 5) | BITS(Rd, 0, 5);
+	EMIT32(ctx, insn);
+}
+
 /**
  * Encode floating-point negate/abs/sqrt (1-source)
  * Format: FNEG/FABS/FSQRT Vd, Vn
