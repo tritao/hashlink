@@ -806,6 +806,33 @@ static void emit_uxt_to_w( code_ctx *ctx, emit_mode in_mode, Arm64Reg Rn, Arm64R
 // ----------------------------------------------------------------------------
 static void emit_div_mod( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, Arm64Reg b, int sf );
 
+// a % (1 << k), 1 <= k <= 30, is a less the multiple of 1 << k that it truncates to toward zero: a biased by (1 << k) - 1
+// when negative, with the low k bits cleared. `a` must not be TMP2.
+static void emit_mod_pow2( code_ctx *ctx, Arm64Reg out, Arm64Reg a, int d ) {
+	int k = 0;
+	while( (1 << k) < d ) k++;
+	emit_bitfield(ctx, 0, 0, 31, 31, a, ARM_TMP2);                                   // ASR #31
+	encode_add_sub_reg(ctx, 0, 0, 0, SHIFT_LSR, ARM_TMP2, 32 - k, a, ARM_TMP2);       // a + bias
+	encode_logical_imm(ctx, 0, 0x00, 0, 32 - k, 31 - k, ARM_TMP2, ARM_TMP2);          // AND #~(d - 1)
+	encode_add_sub_reg(ctx, 0, 1, 0, 0, ARM_TMP2, 0, a, out);
+}
+
+// The remainder by a constant that needs no SDIV: a positive one the IR took as an immediate, or a power of two of either
+// sign or INT_MIN it holds in a register. False for any other divisor, with nothing emitted.
+static bool emit_mod_const( code_ctx *ctx, Arm64Reg out, Arm64Reg a, int d ) {
+	if( d == INT32_MIN ) {
+		// a itself but for INT_MIN, which gives 0. Comparing with 1 overflows for INT_MIN alone.
+		encode_add_sub_imm(ctx, 0, 1, 1, 0, 1, a, XZR);
+		encode_cond_select(ctx, 0, 0, a, COND_VS, 0, XZR, out);
+		return true;
+	}
+	int ad = d < 0 ? -d : d;
+	if( ad < 2 || (ad & (ad - 1)) != 0 )
+		return false;
+	emit_mod_pow2(ctx, out, a, ad);
+	return true;
+}
+
 // Signed 32-bit division or remainder of `a` by a constant d >= 3 that is not a power of two, without SDIV
 // (jit_div_const_magic in jit.h). `a` must not be TMP2/TMP3.
 static void emit_div_const( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, int d ) {
@@ -876,16 +903,16 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 		if( sf == 0 && op == OSMod && v >= 1 ) {
 			if( v == 1 ) {
 				load_immediate(ctx, 0, out, false);
-			} else if( (v & (v - 1)) != 0 ) {
+			} else if( !emit_mod_const(ctx, out, a, (int)v) ) {
 				emit_div_const(ctx, op, out, a, (int)v);
-			} else {
-				load_immediate(ctx, v, ARM_TMP2, false);
-				encode_div(ctx, 0, 1, ARM_TMP2, a, ARM_TMP3);
-				encode_madd_msub(ctx, 0, 1, ARM_TMP2, a, ARM_TMP3, out);
 			}
 			goto mask_subword;
 		}
 	}
+
+	int d;
+	if( sf == 0 && op == OSMod && mode == M_I32 && jit_mod_const_divisor(ctx->jit, ctx->cur_op, &d) && emit_mod_const(ctx, out, a, d) )
+		goto mask_subword;
 
 	Arm64Reg b = materialize_gpr_ex(ctx, b_e, mode, ARM_TMP2, a);
 
@@ -1419,10 +1446,11 @@ static void emit_lea( code_ctx *ctx, einstr *e, ereg out_e ) {
 // ALLOC_OBJECT / ALLOC_BOXED: allocation from the thread's TLAB, as the x86-64
 // backend expands it (see hl_jit_alloc_prepare). The register allocator treats
 // the op as clobbering only its output, so the slow path keeps every scratch
-// register it could hold a value in.
+// register it could hold a value in. Saving them takes far more code than the
+// fast path, so each site only calls a helper that hl_codegen_init emits once.
 // ----------------------------------------------------------------------------
 
-// The longest expansion: six guards, the bump, zeroing and a slow path saving every scratch register.
+// Room for the longest expansion: six guards, the bump, the line marks, zeroing and the slow path's call.
 #define ALLOC_EXPANSION_BYTES	2048
 
 // A forward CBZ/CBNZ (sf=1) or B.cond to the slow path, patched once that is placed (both keep imm19 in bits 5-23).
@@ -1439,7 +1467,6 @@ static int alloc_branch_cond( code_ctx *ctx, ArmCondition cond ) {
 }
 
 static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, int initialized ) {
-	regs_config *cfg = &ctx->jit->cfg;
 	Arm64Reg dst = REG_KIND(out) == R_REG ? gpr_id(out) : ARM_TMP3;
 	int slow[16], nslow = 0;
 	// Policy guards (tracking, a pending stop of the world): any set bit takes the slow path.
@@ -1528,24 +1555,14 @@ static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, 
 	encode_branch_uncond(ctx, 0);
 	for( int i = 0; i < nslow; i++ )
 		patch_branch(ctx, slow[i], byte_count(ctx->code), 1);
-	// The failed bump can leave an address in a free block; it is not a GC root.
+	// The failed bump can leave an address in a free block; it is not a GC root, and the helper saves dst.
 	load_immediate(ctx, 0, dst, true);
-	int ngpr = cfg->regs.nscratchs, nfp = cfg->floats.nscratchs;
-	int frame = ((ngpr + nfp) * HL_WSIZE + 15) & ~15; // SP stays 16-byte aligned (stack_stores)
-	emit_sp_offs(ctx, -frame);
-	for( int i = 0; i < ngpr; i++ )
-		if( gpr_id(cfg->regs.scratch[i]) != dst ) emit_ld_st(ctx, false, M_PTR, gpr_id(cfg->regs.scratch[i]), SP_REG, i * HL_WSIZE);
-	for( int i = 0; i < nfp; i++ )
-		emit_ld_st(ctx, false, M_F64, fpr_id(cfg->floats.scratch[i]), SP_REG, (ngpr + i) * HL_WSIZE);
-	load_immediate(ctx, (int64_t)(uintptr_t)data->type, X0, true);
-	load_immediate(ctx, (int64_t)(uintptr_t)(data->runtime ? (void*)hl_jit_alloc_slow : (void*)hl_jit_box_slow), ARM_TMP1, true);
-	encode_branch_reg(ctx, /*BLR*/1, ARM_TMP1);
-	if( dst != X0 ) emit_mov_gpr(ctx, dst, X0, 1);
-	for( int i = 0; i < nfp; i++ )
-		emit_ld_st(ctx, true, M_F64, fpr_id(cfg->floats.scratch[i]), SP_REG, (ngpr + i) * HL_WSIZE);
-	for( int i = 0; i < ngpr; i++ )
-		if( gpr_id(cfg->regs.scratch[i]) != dst ) emit_ld_st(ctx, true, M_PTR, gpr_id(cfg->regs.scratch[i]), SP_REG, i * HL_WSIZE);
-	emit_sp_offs(ctx, frame);
+	load_immediate(ctx, (int64_t)(uintptr_t)data->type, ARM_TMP1, true);
+	int call = ctx->jit->out_pos + byte_count(ctx->code);
+	int helper = data->runtime ? ctx->alloc_slow_pos : ctx->box_slow_pos;
+	if( ctx->jit->relocatable ) int_arr_add_impl(&ctx->jit->galloc, &ctx->near_refs, call);
+	encode_branch_link(ctx, (helper - call) >> 2);
+	emit_mov_gpr(ctx, dst, ARM_TMP1, 1);
 	patch_branch(ctx, done, byte_count(ctx->code), 0);
 	if( REG_KIND(out) != R_REG )
 		emit_mov(ctx, out, R(ARM_TMP3), M_PTR);
@@ -1636,6 +1653,7 @@ static void near_ref_move( unsigned char *ref, int base ) {
 	unsigned int *insn = (unsigned int*)ref; // B or BL: imm26
 	*insn = (*insn & ~0x03FFFFFFu) | ((*insn - (unsigned)(base >> 2)) & 0x03FFFFFF);
 }
+#define JIT_ALLOC_STUBS // hl_codegen_share copies their positions too
 #include "jit_join.h"
 
 // Insert (or find) a 64-bit value in the constant table; record the current
@@ -2366,10 +2384,34 @@ static void emit_hl2c_trampoline( code_ctx *ctx ) {
 	emit_helper_epilogue(ctx);
 }
 
+// The slow path of every inline allocation: X16 holds the type on entry and the object on return, and every other
+// register the allocator may hold a value in is kept (X15 and X17 are private to one op). The saved registers are
+// roots: a collection scans them as part of this thread's stack. The frame record keeps the FP chain to the caller.
+static void emit_alloc_slow_stub( code_ctx *ctx, void *target ) {
+	regs_config *cfg = &ctx->jit->cfg;
+	int ngpr = cfg->regs.nscratchs, nfp = cfg->floats.nscratchs;
+	int frame = ((ngpr + nfp) * HL_WSIZE + 15) & ~15; // SP stays 16-byte aligned
+	emit_helper_prologue(ctx);
+	emit_sp_offs(ctx, -frame);
+	for( int i = 0; i < ngpr; i++ )
+		emit_ld_st(ctx, false, M_PTR, gpr_id(cfg->regs.scratch[i]), SP_REG, i * HL_WSIZE);
+	for( int i = 0; i < nfp; i++ )
+		emit_ld_st(ctx, false, M_F64, fpr_id(cfg->floats.scratch[i]), SP_REG, (ngpr + i) * HL_WSIZE);
+	emit_mov_gpr(ctx, X0, ARM_TMP1, 1);
+	load_immediate(ctx, (int64_t)(uintptr_t)target, ARM_TMP1, true);
+	encode_branch_reg(ctx, /*BLR*/1, ARM_TMP1);
+	emit_mov_gpr(ctx, ARM_TMP1, X0, 1);
+	for( int i = 0; i < nfp; i++ )
+		emit_ld_st(ctx, true, M_F64, fpr_id(cfg->floats.scratch[i]), SP_REG, (ngpr + i) * HL_WSIZE);
+	for( int i = 0; i < ngpr; i++ )
+		emit_ld_st(ctx, true, M_PTR, gpr_id(cfg->regs.scratch[i]), SP_REG, i * HL_WSIZE);
+	emit_helper_epilogue(ctx);
+}
+
 void hl_codegen_init( jit_ctx *jit ) {
 	code_ctx *ctx = jit->code;
-	byte_reserve(ctx->code, 4096);
-	ctx->code.cur -= 4096;
+	byte_reserve(ctx->code, 8192);
+	ctx->code.cur -= 8192;
 
 	// hl_null_access stub.
 	ctx->null_access_pos = jit->out_pos + byte_count(ctx->code);
@@ -2385,6 +2427,14 @@ void hl_codegen_init( jit_ctx *jit ) {
 	ctx->array_bounds_pos = jit->out_pos + byte_count(ctx->code);
 	emit_array_bounds_stub(ctx, (void*)hl_array_out_of_bounds);
 	flush_helper(ctx, ctx->array_bounds_pos);
+
+	// Allocation slow paths (called from each inline allocation site).
+	ctx->alloc_slow_pos = jit->out_pos + byte_count(ctx->code);
+	emit_alloc_slow_stub(ctx, (void*)hl_jit_alloc_slow);
+	flush_helper(ctx, ctx->alloc_slow_pos);
+	ctx->box_slow_pos = jit->out_pos + byte_count(ctx->code);
+	emit_alloc_slow_stub(ctx, (void*)hl_jit_box_slow);
+	flush_helper(ctx, ctx->box_slow_pos);
 
 	// c2hl + hl2c trampolines.
 	jit->code_funs.c2hl = jit->out_pos + byte_count(ctx->code);

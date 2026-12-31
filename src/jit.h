@@ -412,6 +412,30 @@ static inline void jit_div_const_magic( int d, int *shift, uint64 *magic ) {
 	*magic = (((uint64)1 << *shift) / (uint64)d) + 1;
 }
 
+// The divisor of the 32-bit remainder being emitted at `cur_op`, when it is a constant: the IR only takes a small
+// non-negative one as an immediate and holds any other in a register, so it is read from the load that made the value.
+// A value whose address is taken lives in memory, where a callee may have changed it.
+static inline bool jit_mod_const_divisor( jit_ctx *jit, int cur_op, int *d ) {
+	if( !jit->reg_pos_map ) return false;
+	int lo = 0, hi = jit->instr_count - 1; // the instruction whose expansion holds cur_op
+	while( lo < hi ) {
+		int mid = (lo + hi + 1) >> 1;
+		if( jit->reg_pos_map[mid] <= cur_op ) lo = mid; else hi = mid - 1;
+	}
+	einstr *e = jit->instrs + lo;
+	if( e->op != BINOP || e->size_offs != OSMod || e->mode != M_I32 || e->b <= 0 || REG_KIND(e->b) != R_VALUE )
+		return false;
+	einstr *c = jit->instrs + jit->values_writes[e->b];
+	if( c->op != LOAD_CONST )
+		return false;
+	for(int i=0;i<jit->instr_count;i++) {
+		einstr *a = jit->instrs + i;
+		if( a->op == ADDRESS && a->a == e->b ) return false;
+	}
+	*d = (int)c->value;
+	return true;
+}
+
 static ereg _reg_chk( ereg r, rkind k, ereg ret ) {
 	if( REG_KIND(r) != k ) jit_assert();
 	return ret;

@@ -686,7 +686,8 @@ static void gc_save_context(hl_thread_info *t, void *prev_stack ) {
 	prev_stack = (void*)aligned_prev_stack;
 	t->stack_cur = prev_stack;
 	int size = (int)((char*)prev_stack - (char*)stack_cur) / sizeof(void*);
-	if( size > HL_MAX_EXTRA_STACK ) hl_fatal("GC_SAVE_CONTEXT");
+	// negative: the caller's frame was already popped (a tail call), so there is nothing valid to copy
+	if( size < 0 || size > HL_MAX_EXTRA_STACK ) hl_fatal("GC_SAVE_CONTEXT");
 	t->extra_stack_size = size;
 	memcpy(t->extra_stack_data, stack_cur, size*sizeof(void*));
 #	endif
@@ -1050,12 +1051,15 @@ static void gc_stop_yield() {
 #if defined(HL_VCC)
 #	include <intrin.h>
 #	define GC_STOP_NOINLINE __declspec(noinline)
+#	define GC_KEEP_FRAME() _ReadWriteBarrier()
 #	define GC_CALLER_FRAME(local) ((void*)_AddressOfReturnAddress())
 #elif defined(HL_GCC) || defined(HL_CLANG)
 #	define GC_STOP_NOINLINE __attribute__((noinline))
+#	define GC_KEEP_FRAME() __asm__ __volatile__("" ::: "memory")
 #	define GC_CALLER_FRAME(local) __builtin_frame_address(0)
 #else
 #	define GC_STOP_NOINLINE
+#	define GC_KEEP_FRAME()
 #	define GC_CALLER_FRAME(local) ((void*)(local))
 #endif
 
@@ -1119,7 +1123,13 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 		hl_prof_no_wait(false);
 	}
 #	else
-	if( b ) gc_save_context(current_thread,GC_CALLER_FRAME(&b));
+	if( b ) {
+		gc_save_context(current_thread,GC_CALLER_FRAME(&b));
+		// Not a tail call: the stack is scanned from this frame, which holds the callee-saved registers pushed here and
+		// must stay below gc_save_context's. Popped first, the copy it makes runs off the top of the stack (AArch64,
+		// where the frame address is at the bottom of the frame).
+		GC_KEEP_FRAME();
+	}
 #	endif
 	if( !b ) gc_timeline_mark('s');
 }

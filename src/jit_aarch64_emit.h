@@ -83,6 +83,9 @@ struct _code_ctx {
 	int null_access_pos;
 	int null_field_pos;
 	int array_bounds_pos;
+	// The inline allocations' shared slow paths, for objects and for boxes.
+	int alloc_slow_pos;
+	int box_slow_pos;
 	int_arr array_fail_refs;
 	int_arr array_fail_stubs;
 	// PUSH_ADDR is the ARM equivalent of the x86 null-access return-address

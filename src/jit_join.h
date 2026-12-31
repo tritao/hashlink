@@ -52,6 +52,10 @@ void hl_codegen_share( jit_ctx *jit, jit_ctx *main ) {
 	jit->code->null_access_pos = main->code->null_access_pos;
 	jit->code->null_field_pos = main->code->null_field_pos;
 	jit->code->array_bounds_pos = main->code->array_bounds_pos;
+#ifdef JIT_ALLOC_STUBS
+	jit->code->alloc_slow_pos = main->code->alloc_slow_pos;
+	jit->code->box_slow_pos = main->code->box_slow_pos;
+#endif
 }
 
 /** Adds what a run refers to to `jit`, for code that will start at `base`. `output` is the run's code. */
