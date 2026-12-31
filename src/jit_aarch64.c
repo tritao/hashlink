@@ -806,6 +806,33 @@ static void emit_uxt_to_w( code_ctx *ctx, emit_mode in_mode, Arm64Reg Rn, Arm64R
 // ----------------------------------------------------------------------------
 static void emit_div_mod( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, Arm64Reg b, int sf );
 
+// a % (1 << k), 1 <= k <= 30, is a less the multiple of 1 << k that it truncates to toward zero: a biased by (1 << k) - 1
+// when negative, with the low k bits cleared. `a` must not be TMP2.
+static void emit_mod_pow2( code_ctx *ctx, Arm64Reg out, Arm64Reg a, int d ) {
+	int k = 0;
+	while( (1 << k) < d ) k++;
+	emit_bitfield(ctx, 0, 0, 31, 31, a, ARM_TMP2);                                   // ASR #31
+	encode_add_sub_reg(ctx, 0, 0, 0, SHIFT_LSR, ARM_TMP2, 32 - k, a, ARM_TMP2);       // a + bias
+	encode_logical_imm(ctx, 0, 0x00, 0, 32 - k, 31 - k, ARM_TMP2, ARM_TMP2);          // AND #~(d - 1)
+	encode_add_sub_reg(ctx, 0, 1, 0, 0, ARM_TMP2, 0, a, out);
+}
+
+// The remainder by a constant that needs no SDIV: a positive one the IR took as an immediate, or a power of two of either
+// sign or INT_MIN it holds in a register. False for any other divisor, with nothing emitted.
+static bool emit_mod_const( code_ctx *ctx, Arm64Reg out, Arm64Reg a, int d ) {
+	if( d == INT32_MIN ) {
+		// a itself but for INT_MIN, which gives 0. Comparing with 1 overflows for INT_MIN alone.
+		encode_add_sub_imm(ctx, 0, 1, 1, 0, 1, a, XZR);
+		encode_cond_select(ctx, 0, 0, a, COND_VS, 0, XZR, out);
+		return true;
+	}
+	int ad = d < 0 ? -d : d;
+	if( ad < 2 || (ad & (ad - 1)) != 0 )
+		return false;
+	emit_mod_pow2(ctx, out, a, ad);
+	return true;
+}
+
 // Signed 32-bit division or remainder of `a` by a constant d >= 3 that is not a power of two, without SDIV
 // (jit_div_const_magic in jit.h). `a` must not be TMP2/TMP3.
 static void emit_div_const( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, int d ) {
@@ -876,16 +903,16 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 		if( sf == 0 && op == OSMod && v >= 1 ) {
 			if( v == 1 ) {
 				load_immediate(ctx, 0, out, false);
-			} else if( (v & (v - 1)) != 0 ) {
+			} else if( !emit_mod_const(ctx, out, a, (int)v) ) {
 				emit_div_const(ctx, op, out, a, (int)v);
-			} else {
-				load_immediate(ctx, v, ARM_TMP2, false);
-				encode_div(ctx, 0, 1, ARM_TMP2, a, ARM_TMP3);
-				encode_madd_msub(ctx, 0, 1, ARM_TMP2, a, ARM_TMP3, out);
 			}
 			goto mask_subword;
 		}
 	}
+
+	int d;
+	if( sf == 0 && op == OSMod && mode == M_I32 && jit_mod_const_divisor(ctx->jit, ctx->cur_op, &d) && emit_mod_const(ctx, out, a, d) )
+		goto mask_subword;
 
 	Arm64Reg b = materialize_gpr_ex(ctx, b_e, mode, ARM_TMP2, a);
 

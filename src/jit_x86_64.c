@@ -187,6 +187,7 @@ typedef enum {
 #define JUGte		0x83
 #define JEq			0x84
 #define JNeq		0x85
+#define JNOverflow	0x81
 #define JULte		0x86
 #define JUGt		0x87
 #define JParity		0x8A
@@ -931,6 +932,47 @@ static void patch_jump_near( code_ctx *ctx, int jpos ) {
 	ctx->code.values[jpos + 1] = (unsigned char)(byte_count(ctx->code) - (jpos + 2));
 }
 
+static void emit_cmov( code_ctx *ctx, ereg out, ereg r, int cond, emit_mode m );
+
+// a % INT_MIN is a itself but for INT_MIN, which gives 0. Comparing with 1 overflows for INT_MIN alone.
+static void emit_mod_int_min( code_ctx *ctx, ereg out, ereg a ) {
+	if( IS_REG(out) ) {
+		emit_mov(ctx,out,a,M_I32);
+		EMIT(XOR,RTMP,RTMP,M_I32);
+		EMIT(_CMP,out,MK_CONST(1),M_I32);
+		emit_cmov(ctx,out,RTMP,JOverflow,M_I32);
+		return;
+	}
+	emit_mov(ctx,RTMP,a,M_I32);
+	EMIT(_CMP,RTMP,MK_CONST(1),M_I32);
+	int jno = jump_near(ctx,JNOverflow);
+	EMIT(XOR,RTMP,RTMP,M_I32);
+	patch_jump_near(ctx,jno);
+	emit_mov(ctx,out,RTMP,M_I32);
+}
+
+// a % (1 << k), 1 <= k <= 30, is a less the multiple of 1 << k that it truncates to toward zero: a biased by (1 << k) - 1
+// when negative, with the low k bits shifted out and back. No immediate holds more than a shift count, so any k works.
+static void emit_mod_pow2( code_ctx *ctx, ereg out, ereg a, int d ) {
+	int k = 0;
+	while( (1 << k) < d ) k++;
+	emit_mov(ctx,RTMP,a,M_I32);
+	EMIT(SAR,RTMP,MK_CONST(31),M_I32);
+	EMIT(SHR,RTMP,MK_CONST(32 - k),M_I32);
+	EMIT(ADD,RTMP,a,M_I32);
+	EMIT(SHR,RTMP,MK_CONST(k),M_I32);
+	EMIT(SHL,RTMP,MK_CONST(k),M_I32);
+	if( IS_REG(out) ) {
+		emit_mov(ctx,out,a,M_I32);
+		EMIT(SUB,out,RTMP,M_I32);
+	} else {
+		// Avoid emit_mov(out, a) when both are memory: it uses RTMP as its scratch.
+		EMIT(SUB,RTMP,a,M_I32);
+		EMIT(NEG,RTMP,UNUSED,M_I32);
+		emit_mov(ctx,out,RTMP,M_I32);
+	}
+}
+
 // Signed 32-bit division or remainder by a constant d >= 2, without a divide instruction (jit_div_const_magic in jit.h).
 // The remainder is n - q * d.
 static void emit_div_const( code_ctx *ctx, hl_op op, ereg out, ereg a, int d ) {
@@ -968,6 +1010,19 @@ static void emit_div_mod( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emi
 	if( (op == OSDiv || op == OSMod) && mode == M_I32 && REG_KIND(b) == R_CONST && REG_VALUE(b) >= 2 ) {
 		emit_div_const(ctx, op, out, a, REG_VALUE(b));
 		return;
+	}
+	// A remainder takes the sign of the dividend alone, so a % -(1 << k) is a % (1 << k).
+	int d;
+	if( op == OSMod && mode == M_I32 && jit_mod_const_divisor(ctx->jit, ctx->cur_op, &d) ) {
+		if( d == INT32_MIN ) {
+			emit_mod_int_min(ctx, out, a);
+			return;
+		}
+		int ad = d < 0 ? -d : d;
+		if( ad >= 2 && (ad & (ad - 1)) == 0 ) {
+			emit_mod_pow2(ctx, out, a, ad);
+			return;
+		}
 	}
 	ereg bas = R(RAX), div = R(RDX);
 	if( out != bas ) EMIT(_PUSH,bas,UNUSED,M_PTR);
