@@ -1102,10 +1102,92 @@ static ereg ir_value_of( jit_ctx *jit, int pos ) {
 	return 0;
 }
 
+// The block holding IR instruction `pos`.
+static eblock *ir_block_at( jit_ctx *jit, int pos ) {
+	int lo = 0, hi = jit->block_count - 1;
+	while( lo < hi ) {
+		int mid = (lo + hi + 1) >> 1;
+		if( jit->blocks[mid].start_pos <= pos ) lo = mid; else hi = mid - 1;
+	}
+	return jit->blocks + lo;
+}
+
+// Whether `v` is computed from `from` through nothing but float adds, subtracts, moves and the
+// phis of the loop's body.
+static bool adds_up_from( jit_ctx *jit, eblock *header, ereg v, ereg from, int depth ) {
+	if( v == from ) return true;
+	if( depth == 0 || IS_NULL(v) || !REG_IS_VAL(v) ) return false;
+	if( v > 0 ) {
+		einstr *e = jit->instrs + jit->values_writes[v];
+		if( e->op == MOV ) return adds_up_from(jit, header, e->a, from, depth - 1); // the update of a local in a branch
+		if( e->op != BINOP || !is_fp_mode(e->mode) || (e->size_offs != OAdd && e->size_offs != OSub) ) return false;
+		return adds_up_from(jit, header, e->a, from, depth - 1) || adds_up_from(jit, header, e->b, from, depth - 1);
+	}
+	// a join inside the body: `if( c ) sum += x;`
+	for(eblock *bl=header+1;bl<jit->blocks+jit->block_count && bl->start_pos<=header->loop_end;bl++)
+		for(int p=0;p<bl->phi_count;p++) {
+			ephi *phi = bl->phis + p;
+			if( phi->value != v ) continue;
+			for(int k=0;k<phi->nvalues;k++)
+				if( adds_up_from(jit, header, phi->values[k], from, depth - 1) )
+					return true;
+			return false;
+		}
+	return false;
+}
+
+// Whether a back edge of the loop starting at `header` brings `phi` a new value computed from `from` in that way.
+static bool carries_round( jit_ctx *jit, eblock *header, ephi *phi, ereg from, int depth ) {
+	for(int k=0;k<phi->nvalues;k++)
+		if( jit->blocks[phi->blocks[k]].start_pos >= header->start_pos && phi->values[k] != phi->value &&
+			adds_up_from(jit, header, phi->values[k], from, depth) )
+			return true;
+	return false;
+}
+
+#define REDUCTION_DEPTH 12
+#define FUSED_REDUCTIONS_MIN 3
+
+/**
+ * Whether fusing the add at IR position `pos`, which adds a product to `acc` and produces `sum`, would make its loop
+ * slower.  A separate FADD leaves only a 2 cycle add on the path from one iteration's sum to the next, the multiply
+ * running ahead of it, while FMADD puts its whole 4 cycle latency there (Neoverse N2, Apple cores).  In a short loop
+ * with a lone reduction such as `sum += a[i] * b[i]`, that path is what bounds the iteration.
+ *
+ * It does not when the body is long enough to hide the latency, which is assumed of a loop that has a square root,
+ * contains another loop, or carries FUSED_REDUCTIONS_MIN or more float reductions.  Only a recurrence through the
+ * addend counts: in `x = x * r + c` the multiply is on the path either way, and fusing shortens it.
+ */
+static bool fusion_lengthens_reduction( jit_ctx *jit, int pos, ereg acc, ereg sum ) {
+	eblock *block = ir_block_at(jit, pos);
+	eblock *header = block->loop_end > 0 ? block : block->loop_parent;
+	if( !header || pos > header->loop_end ) return false;
+
+	bool carried = false;
+	int reductions = 0;
+	for(int p=0;p<header->phi_count;p++) {
+		ephi *phi = header->phis + p;
+		if( !is_fp_mode(phi->mode) ) continue;
+		if( !carries_round(jit, header, phi, phi->value, REDUCTION_DEPTH) ) continue;
+		reductions++;
+		if( adds_up_from(jit, header, acc, phi->value, REDUCTION_DEPTH) && carries_round(jit, header, phi, sum, REDUCTION_DEPTH) )
+			carried = true;
+	}
+	if( !carried || reductions >= FUSED_REDUCTIONS_MIN ) return false;
+
+	for(eblock *bl=header+1;bl<jit->blocks+jit->block_count && bl->start_pos<=header->loop_end;bl++)
+		if( bl->loop_end > 0 ) return false;
+	for(int i=header->start_pos;i<=header->loop_end;i++)
+		if( jit->instrs[i].op == UNOP && jit->instrs[i].size_offs == OJitSqrt )
+			return false;
+	return true;
+}
+
 /**
  * Emits the multiply at `cur_pos` together with the add or subtract after it, or returns false and emits nothing.
  * The two must be adjacent both in the IR, so no jump lands between them (a jump target starts with a BLOCK), and in
- * the register pass, so the multiply's operands are still in place.
+ * the register pass, so the multiply's operands are still in place.  A short loop's lone reduction is left unfused,
+ * see fusion_lengthens_reduction.
  */
 static bool emit_fused_mul_add( code_ctx *ctx, int cur_pos ) {
 	jit_ctx *jit = ctx->jit;
@@ -1128,6 +1210,8 @@ static bool emit_fused_mul_add( code_ctx *ctx, int cur_pos ) {
 	if( ctx->value_uses[product] != 1 ) return false;
 
 	bool product_first = ir_add->a == product;
+	ereg acc_value = product_first ? ir_add->b : ir_add->a;
+	if( fusion_lengthens_reduction(jit, ir + 1, acc_value, ir_value_of(jit, ir + 1)) ) return false;
 	emit_mode mode = (emit_mode)mul->mode;
 	ereg out_e = jit->reg_writes[cur_pos + 1];
 	bool out_to_mem = (REG_KIND(out_e) != R_REG);
