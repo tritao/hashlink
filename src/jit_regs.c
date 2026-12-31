@@ -58,6 +58,7 @@ typedef struct {
 	bool loop_constant;
 	bool hoisted;
 	bool register_phi; // a loop phi the pressure of its loop lets live in a register
+	bool in_memory; // read from its stack slot, to leave its register to a loop phi
 	int overwrite;
 	emit_mode mode;
 	ereg pref_reg;
@@ -419,7 +420,7 @@ static void regs_assign( regs_ctx *ctx, value_info *v ) {
 	// Keep the established pressure policy across mandatory loop calls.
 	bool register_phi = v->register_phi &&
 		(!across || (ctx->hot_calls && ctx->hot_calls[v->last_read] == ctx->hot_calls[ctx->cur_op + 1]));
-	if( v->id < 0 && v->tracked && v->debug_loop && !register_phi ) {
+	if( v->in_memory || (v->id < 0 && v->tracked && v->debug_loop && !register_phi) ) {
 		if( v->stack_pos == INVALID ) v->stack_pos = regs_alloc_stack(ctx, hl_emit_mode_sizes[v->mode]);
 		v->reg = MK_STACK_REG(v->stack_pos);
 		return;
@@ -601,6 +602,60 @@ static void regs_extend_debug_liveness( regs_ctx *ctx ) {
 	}
 }
 
+/* A loop whose float values just exceed the bank would otherwise keep every accumulator in memory, each costing a load,
+ * a store and a store-to-load latency per iteration. A value the loop only reads costs no more than a load per use, so
+ * move the coldest of those to their stack slots, at most one per phi, and only then leave the coldest phis behind.
+ * Returns false, changing nothing, when the loop is not such a case. */
+static bool regs_fit_float_phis( regs_ctx *ctx, eblock *bl, int *live ) {
+	jit_ctx *jit = ctx->jit;
+	int first = bl->start_pos, end = bl->loop_end;
+	// Returning calls already push scratch values to memory.
+	if( ctx->ncalls[end] != ctx->ncalls[first] ) return false;
+	value_info *phis[16];
+	int nphis = 0;
+	for(int p=0;p<bl->phi_count && nphis < 16;p++) {
+		value_info *v = VAL_REG(bl->phis[p].value);
+		if( v->tracked && v->debug_loop && IS_FLOAT(v->mode) && ctx->ncalls[v->last_read] == ctx->ncalls[first + 1] )
+			phis[nphis++] = v;
+	}
+	if( !nphis ) return false;
+	int peak = 0;
+	for(int i=first;i<end;i++)
+		if( live[i] > peak ) peak = live[i];
+	reg_config *cfg = &jit->cfg.floats;
+	int excess = peak - (cfg->nscratchs + cfg->npersists);
+	if( excess <= 0 || excess > nphis ) return false;
+	// Arguments are placed on entry, so only values an instruction writes before the loop can move.
+	value_info *reads[16];
+	int nreads = 0;
+	for(int i=jit->fun->type->fun->nargs + 1;i<jit->value_count;i++) {
+		value_info *v = VAL(i);
+		if( !IS_FLOAT(v->mode) || v->in_memory || v->start >= first || v->last_read < end ) continue;
+		// keep the `excess` coldest, coldest first
+		int k = nreads;
+		while( k > 0 && v->tot_reads < reads[k-1]->tot_reads ) k--;
+		if( k == excess ) continue;
+		if( nreads < excess ) nreads++;
+		for(int j=nreads-1;j>k;j--) reads[j] = reads[j-1];
+		reads[k] = v;
+	}
+	int left = excess - nreads;
+	if( left >= nphis ) return false;
+	for(int i=0;i<nreads;i++) {
+		value_info *v = reads[i];
+		v->in_memory = true;
+		for(int k=v->start;k<v->last_read && k<=jit->instr_count;k++)
+			live[k]--;
+	}
+	for(int n=nphis - left;n>0;n--) {
+		int best = -1;
+		for(int k=0;k<nphis;k++)
+			if( !phis[k]->register_phi && (best < 0 || phis[k]->tot_reads > phis[best]->tot_reads) ) best = k;
+		phis[best]->register_phi = true;
+	}
+	return true;
+}
+
 // Register phis need room in the register file. Baseline live intervals conservatively include values already forced to
 // memory; that can reject opportunities but prevents crowded-loop regressions. With cfg.phi_loop_pressure a phi is judged
 // by its own loop, whose live values must fit the bank, so a crowded stretch elsewhere in the function does not cost a
@@ -620,6 +675,26 @@ static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 	bool selected[2] = {false,false};
 	for(int b=0;b<jit->block_count;b++) {
 		eblock *bl = jit->blocks + b;
+		if( live == NULL && bl->phi_count ) {
+			live = (int*)hl_zalloc(&jit->falloc,sizeof(int) * count * 2);
+			peaks = (int*)hl_zalloc(&jit->falloc,sizeof(int) * jit->block_count * 2);
+			for(int i=1;i<nvalues;i++) {
+				value_info *u = VAL(i);
+				if( u->last_read <= u->start ) continue;
+				int *bank = live + REG_MODE(u->mode) * count;
+				bank[u->start]++;
+				bank[u->last_read < count ? u->last_read : count - 1]--;
+			}
+			for(int m=0;m<2;m++)
+				for(int i=1;i<count;i++)
+					live[m * count + i] += live[m * count + i - 1];
+		}
+		// A loop too crowded for all its float phis may still hold them, or some of them.
+		bool fitted = local && bl->loop_end > 0 && bl->phi_count && regs_fit_float_phis(ctx,bl,live + count);
+		if( fitted ) {
+			selected[1] = true;
+			memset(peaks + jit->block_count,0,sizeof(int) * jit->block_count);
+		}
 		for(int p=0;p<bl->phi_count;p++) {
 			value_info *v = VAL_REG(bl->phis[p].value);
 			if( !v->tracked || !v->debug_loop ) continue;
@@ -630,20 +705,7 @@ static void regs_relax_loop_phis( regs_ctx *ctx, int nvalues ) {
 			bool across = ctx->ncalls[end] != ctx->ncalls[v->start + 1];
 			if( across && (!ctx->hot_calls || ctx->hot_calls[end] != ctx->hot_calls[v->start + 1]) ) continue;
 			int mode = REG_MODE(v->mode);
-			if( live == NULL ) {
-				live = (int*)hl_zalloc(&jit->falloc,sizeof(int) * count * 2);
-				peaks = (int*)hl_zalloc(&jit->falloc,sizeof(int) * jit->block_count * 2);
-				for(int i=1;i<nvalues;i++) {
-					value_info *u = VAL(i);
-					if( u->last_read <= u->start ) continue;
-					int *bank = live + REG_MODE(u->mode) * count;
-					bank[u->start]++;
-					bank[u->last_read < count ? u->last_read : count - 1]--;
-				}
-				for(int m=0;m<2;m++)
-					for(int i=1;i<count;i++)
-						live[m * count + i] += live[m * count + i - 1];
-			}
+			if( fitted && mode ) continue;
 			int *cached = peaks + mode * jit->block_count + (local ? b : 0);
 			if( !*cached ) {
 				int first = local ? bl->start_pos : 0;
