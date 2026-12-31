@@ -1419,10 +1419,11 @@ static void emit_lea( code_ctx *ctx, einstr *e, ereg out_e ) {
 // ALLOC_OBJECT / ALLOC_BOXED: allocation from the thread's TLAB, as the x86-64
 // backend expands it (see hl_jit_alloc_prepare). The register allocator treats
 // the op as clobbering only its output, so the slow path keeps every scratch
-// register it could hold a value in.
+// register it could hold a value in. Saving them takes far more code than the
+// fast path, so each site only calls a helper that hl_codegen_init emits once.
 // ----------------------------------------------------------------------------
 
-// The longest expansion: six guards, the bump, zeroing and a slow path saving every scratch register.
+// Room for the longest expansion: six guards, the bump, the line marks, zeroing and the slow path's call.
 #define ALLOC_EXPANSION_BYTES	2048
 
 // A forward CBZ/CBNZ (sf=1) or B.cond to the slow path, patched once that is placed (both keep imm19 in bits 5-23).
@@ -1439,7 +1440,6 @@ static int alloc_branch_cond( code_ctx *ctx, ArmCondition cond ) {
 }
 
 static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, int initialized ) {
-	regs_config *cfg = &ctx->jit->cfg;
 	Arm64Reg dst = REG_KIND(out) == R_REG ? gpr_id(out) : ARM_TMP3;
 	int slow[16], nslow = 0;
 	// Policy guards (tracking, a pending stop of the world): any set bit takes the slow path.
@@ -1528,24 +1528,14 @@ static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, 
 	encode_branch_uncond(ctx, 0);
 	for( int i = 0; i < nslow; i++ )
 		patch_branch(ctx, slow[i], byte_count(ctx->code), 1);
-	// The failed bump can leave an address in a free block; it is not a GC root.
+	// The failed bump can leave an address in a free block; it is not a GC root, and the helper saves dst.
 	load_immediate(ctx, 0, dst, true);
-	int ngpr = cfg->regs.nscratchs, nfp = cfg->floats.nscratchs;
-	int frame = ((ngpr + nfp) * HL_WSIZE + 15) & ~15; // SP stays 16-byte aligned (stack_stores)
-	emit_sp_offs(ctx, -frame);
-	for( int i = 0; i < ngpr; i++ )
-		if( gpr_id(cfg->regs.scratch[i]) != dst ) emit_ld_st(ctx, false, M_PTR, gpr_id(cfg->regs.scratch[i]), SP_REG, i * HL_WSIZE);
-	for( int i = 0; i < nfp; i++ )
-		emit_ld_st(ctx, false, M_F64, fpr_id(cfg->floats.scratch[i]), SP_REG, (ngpr + i) * HL_WSIZE);
-	load_immediate(ctx, (int64_t)(uintptr_t)data->type, X0, true);
-	load_immediate(ctx, (int64_t)(uintptr_t)(data->runtime ? (void*)hl_jit_alloc_slow : (void*)hl_jit_box_slow), ARM_TMP1, true);
-	encode_branch_reg(ctx, /*BLR*/1, ARM_TMP1);
-	if( dst != X0 ) emit_mov_gpr(ctx, dst, X0, 1);
-	for( int i = 0; i < nfp; i++ )
-		emit_ld_st(ctx, true, M_F64, fpr_id(cfg->floats.scratch[i]), SP_REG, (ngpr + i) * HL_WSIZE);
-	for( int i = 0; i < ngpr; i++ )
-		if( gpr_id(cfg->regs.scratch[i]) != dst ) emit_ld_st(ctx, true, M_PTR, gpr_id(cfg->regs.scratch[i]), SP_REG, i * HL_WSIZE);
-	emit_sp_offs(ctx, frame);
+	load_immediate(ctx, (int64_t)(uintptr_t)data->type, ARM_TMP1, true);
+	int call = ctx->jit->out_pos + byte_count(ctx->code);
+	int helper = data->runtime ? ctx->alloc_slow_pos : ctx->box_slow_pos;
+	if( ctx->jit->relocatable ) int_arr_add_impl(&ctx->jit->galloc, &ctx->near_refs, call);
+	encode_branch_link(ctx, (helper - call) >> 2);
+	emit_mov_gpr(ctx, dst, ARM_TMP1, 1);
 	patch_branch(ctx, done, byte_count(ctx->code), 0);
 	if( REG_KIND(out) != R_REG )
 		emit_mov(ctx, out, R(ARM_TMP3), M_PTR);
@@ -1636,6 +1626,7 @@ static void near_ref_move( unsigned char *ref, int base ) {
 	unsigned int *insn = (unsigned int*)ref; // B or BL: imm26
 	*insn = (*insn & ~0x03FFFFFFu) | ((*insn - (unsigned)(base >> 2)) & 0x03FFFFFF);
 }
+#define JIT_ALLOC_STUBS // hl_codegen_share copies their positions too
 #include "jit_join.h"
 
 // Insert (or find) a 64-bit value in the constant table; record the current
@@ -2366,10 +2357,34 @@ static void emit_hl2c_trampoline( code_ctx *ctx ) {
 	emit_helper_epilogue(ctx);
 }
 
+// The slow path of every inline allocation: X16 holds the type on entry and the object on return, and every other
+// register the allocator may hold a value in is kept (X15 and X17 are private to one op). The saved registers are
+// roots: a collection scans them as part of this thread's stack. The frame record keeps the FP chain to the caller.
+static void emit_alloc_slow_stub( code_ctx *ctx, void *target ) {
+	regs_config *cfg = &ctx->jit->cfg;
+	int ngpr = cfg->regs.nscratchs, nfp = cfg->floats.nscratchs;
+	int frame = ((ngpr + nfp) * HL_WSIZE + 15) & ~15; // SP stays 16-byte aligned
+	emit_helper_prologue(ctx);
+	emit_sp_offs(ctx, -frame);
+	for( int i = 0; i < ngpr; i++ )
+		emit_ld_st(ctx, false, M_PTR, gpr_id(cfg->regs.scratch[i]), SP_REG, i * HL_WSIZE);
+	for( int i = 0; i < nfp; i++ )
+		emit_ld_st(ctx, false, M_F64, fpr_id(cfg->floats.scratch[i]), SP_REG, (ngpr + i) * HL_WSIZE);
+	emit_mov_gpr(ctx, X0, ARM_TMP1, 1);
+	load_immediate(ctx, (int64_t)(uintptr_t)target, ARM_TMP1, true);
+	encode_branch_reg(ctx, /*BLR*/1, ARM_TMP1);
+	emit_mov_gpr(ctx, ARM_TMP1, X0, 1);
+	for( int i = 0; i < nfp; i++ )
+		emit_ld_st(ctx, true, M_F64, fpr_id(cfg->floats.scratch[i]), SP_REG, (ngpr + i) * HL_WSIZE);
+	for( int i = 0; i < ngpr; i++ )
+		emit_ld_st(ctx, true, M_PTR, gpr_id(cfg->regs.scratch[i]), SP_REG, i * HL_WSIZE);
+	emit_helper_epilogue(ctx);
+}
+
 void hl_codegen_init( jit_ctx *jit ) {
 	code_ctx *ctx = jit->code;
-	byte_reserve(ctx->code, 4096);
-	ctx->code.cur -= 4096;
+	byte_reserve(ctx->code, 8192);
+	ctx->code.cur -= 8192;
 
 	// hl_null_access stub.
 	ctx->null_access_pos = jit->out_pos + byte_count(ctx->code);
@@ -2385,6 +2400,14 @@ void hl_codegen_init( jit_ctx *jit ) {
 	ctx->array_bounds_pos = jit->out_pos + byte_count(ctx->code);
 	emit_array_bounds_stub(ctx, (void*)hl_array_out_of_bounds);
 	flush_helper(ctx, ctx->array_bounds_pos);
+
+	// Allocation slow paths (called from each inline allocation site).
+	ctx->alloc_slow_pos = jit->out_pos + byte_count(ctx->code);
+	emit_alloc_slow_stub(ctx, (void*)hl_jit_alloc_slow);
+	flush_helper(ctx, ctx->alloc_slow_pos);
+	ctx->box_slow_pos = jit->out_pos + byte_count(ctx->code);
+	emit_alloc_slow_stub(ctx, (void*)hl_jit_box_slow);
+	flush_helper(ctx, ctx->box_slow_pos);
 
 	// c2hl + hl2c trampolines.
 	jit->code_funs.c2hl = jit->out_pos + byte_count(ctx->code);
