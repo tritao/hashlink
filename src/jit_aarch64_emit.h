@@ -92,6 +92,8 @@ struct _code_ctx {
 	// push: the target is installed in LR and the following CALL_PTR branches
 	// to a stub without linking.
 	bool pending_push_addr;
+	// How many times the IR reads each value, saturated at 2. Built at the first floating-point multiply of a pass.
+	unsigned char *value_uses;
 };
 
 // Write a 32-bit instruction to ctx->code. Caller is responsible for byte_reserve.
@@ -242,6 +244,7 @@ void encode_tbz_tbnz(code_ctx *ctx, int b5, int op, int b40, int imm14, Arm64Reg
 
 // Floating-point instructions
 void encode_fp_arith(code_ctx *ctx, int M, int S, int type, Arm64FpReg Rm, int opcode, Arm64FpReg Rn, Arm64FpReg Rd);
+void encode_fp_3src(code_ctx *ctx, int type, int o1, int o0, Arm64FpReg Rm, Arm64FpReg Ra, Arm64FpReg Rn, Arm64FpReg Rd);
 void encode_fp_1src(code_ctx *ctx, int M, int S, int type, int opcode, Arm64FpReg Rn, Arm64FpReg Rd);
 void encode_fp_mov_imm(code_ctx *ctx, int type, int imm8, Arm64FpReg Rd);
 void encode_fp_compare(code_ctx *ctx, int M, int S, int type, Arm64FpReg Rm, int op, Arm64FpReg Rn);
