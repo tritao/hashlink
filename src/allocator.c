@@ -888,6 +888,9 @@ static bool gc_empty_lazy;
 // gives it back once the program has gone without a collection for a while (gc_allocator_idle_begin).
 static int gc_empty_lazy_pages;
 static bool gc_empty_idle;
+static bool gc_empty_trim;
+static bool gc_cm_trim_pending;
+#define GC_SWEEPER_TRIM_THRESHOLD (16LL << 20)
 /*
 	Whether the deferred sweep under way also flushes the pages it passes that hold live blocks, on the sweeper's thread: with
 	concurrent marking, whose remark leaves every page to flush as a stop-the-world mark does. Left to the allocator, each
@@ -895,7 +898,7 @@ static bool gc_empty_idle;
 	the stop-the-world collector's count of free bytes flushed them all after its pause. Cleared when the sweep is done.
 */
 static bool gc_empty_sweep_flushes = false;
-static void gc_empty_sweep_cancel(void) { gc_empty_link = NULL; gc_empty_pid = GC_PAGE_SLOTS; gc_empty_idle = false; }
+static void gc_empty_sweep_cancel(void) { gc_empty_link = NULL; gc_empty_pid = GC_PAGE_SLOTS; gc_empty_idle = false; gc_empty_trim = false; }
 
 // Takes ph out of the list pid, keeping the allocation cursor and the empty-page sweep's place valid.
 static void gc_allocator_unlink_page( int pid, gc_pheader *ph ) {
@@ -946,6 +949,7 @@ static void gc_empty_sweep_begin(void) {
 	gc_empty_retained = 0;
 	gc_empty_lazy_pages = 0;
 	gc_empty_idle = false;
+	gc_empty_trim = false;
 	gc_empty_pid = 0;
 	gc_empty_link = NULL;
 	gc_empty_sweep_flushes = gc_cm_enabled;
@@ -956,6 +960,21 @@ static bool gc_allocator_idle_begin( void ) {
 	if( !gc_empty_lazy_pages || gc_empty_link || gc_empty_pid < GC_PAGE_SLOTS ) return false;
 	gc_empty_lazy_pages = 0;
 	gc_empty_idle = true;
+	gc_empty_trim = false;
+	gc_empty_pid = 0;
+	return true;
+}
+// After a concurrent mark's empty-page sweep finishes, trims retained empty pages above GC_SWEEPER_TRIM_THRESHOLD (16 MiB)
+// off the mutator thread so continuous allocation bursts keep RSS bounded without blocking mutators or discarding a small
+// warm page cache. False when a sweep is still running, a concurrent mark is active, or retained pages are within budget.
+static bool gc_allocator_trim_begin( void ) {
+	if( !gc_cm_trim_pending ) return false;
+	if( gc_cm_marking || gc_load_acquire(&gc_cm_clear_state) ) return false;
+	if( gc_empty_link || gc_empty_pid < GC_PAGE_SLOTS ) return false;
+	gc_cm_trim_pending = false;
+	if( gc_empty_retained <= GC_SWEEPER_TRIM_THRESHOLD ) return false;
+	gc_empty_idle = false;
+	gc_empty_trim = true;
 	gc_empty_pid = 0;
 	return true;
 }
@@ -976,6 +995,26 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 		gc_allocator_page_data *p = &ph->alloc;
 		if( gc_empty_idle ) {
 			if( ph->released == GC_PAGE_LAZY_FREE ) gc_release_page_memory(ph,false);
+			gc_empty_link = &ph->next_page;
+			continue;
+		}
+		if( gc_empty_trim ) {
+			if( p->need_flush && (!gc_young_collecting || p->allocated || ph->released) && gc_page_is_empty(ph) ) {
+				if( gc_empty_retained > GC_SWEEPER_TRIM_THRESHOLD ) {
+					double release_started = gc_measure_now();
+					if( ph->released == GC_PAGE_LAZY_FREE && gc_empty_lazy_pages > 0 ) gc_empty_lazy_pages--;
+					gc_empty_retained = gc_empty_retained > ph->page_size ? gc_empty_retained - ph->page_size : 0;
+					gc_allocator_reclaim_page(gc_empty_pid-1,ph);
+					gc_measure_release += gc_measure_now() - release_started;
+					continue;
+				}
+				if( ph->released == GC_PAGE_LAZY_FREE ) {
+					double release_started = gc_measure_now();
+					gc_release_page_memory(ph,false);
+					if( gc_empty_lazy_pages > 0 ) gc_empty_lazy_pages--;
+					gc_measure_release += gc_measure_now() - release_started;
+				}
+			}
 			gc_empty_link = &ph->next_page;
 			continue;
 		}
@@ -1005,6 +1044,7 @@ static bool gc_allocator_sweep_slice(double deadline, bool deferred) {
 	}
 	gc_empty_sweep_flushes = false;
 	gc_empty_idle = false;
+	gc_empty_trim = false;
 	return true;
 }
 /*
