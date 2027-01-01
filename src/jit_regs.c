@@ -806,7 +806,7 @@ static void regs_assign_regs( regs_ctx *ctx ) {
 			// try to preserve ops in the from  A = A op B
 			if( (e.op == UNOP || e.op == BINOP) && (e.size_offs < OJitArrayGet || e.size_offs > OJitArrayGetUnchecked) && write->pref_reg == UNUSED ) {
 				value_info *v = VAL_REG(e.a);
-				if( IS_REG(v->reg) ) write->pref_reg = v->reg;
+				if( IS_REG(v->reg) && REG_MODE(v->mode) == REG_MODE(write->mode) ) write->pref_reg = v->reg;
 			}
 		}
 
