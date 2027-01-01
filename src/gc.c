@@ -4110,6 +4110,16 @@ GC_COLD static void hl_gc_init() {
 
 static void hl_gc_free() {
 	gc_stack_overflow_exn = NULL;
+#	ifdef HL_THREADS
+	// Background GC workers have no stop/join protocol and may still acquire global_lock.
+	if( !mark_threads_started && !gc_sweeper_started && !gc_cm_workers_started ) {
+		gc_mark_threads_configured = false;
+		hl_mutex_free_raw(gc_threads.global_lock);
+		gc_threads.global_lock = NULL;
+		hl_mutex_free_raw(gc_threads.exclusive_lock);
+		gc_threads.exclusive_lock = NULL;
+	}
+#	endif
 }
 
 // ---- UTILITIES ----------------------
