@@ -179,7 +179,9 @@ hl_runtime_status hl_runtime_module_load( const unsigned char *bytes, int length
 			module->debug_hlb_size = length;
 		}
 	}
-	if( module == NULL || module->debug_hlb == NULL || !hl_module_init(module,HL_MODULE_PATCHABLE) ) {
+	// Under a debugger, compiled for it as the program's own module is, so that a local keeps its value to the end of its scope.
+	if( module == NULL || module->debug_hlb == NULL
+		|| !hl_module_init(module,HL_MODULE_PATCHABLE | (hl_setup.is_debugger_enabled ? HL_MODULE_DEBUG : 0)) ) {
 		if( module != NULL ) hl_module_free_shutdown(module);
 		hl_code_destroy(code);
 		return HL_RUNTIME_JIT_FAILED;

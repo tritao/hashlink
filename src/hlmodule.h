@@ -281,6 +281,9 @@ typedef struct {
 	int *debug;
 	int debug_count;
 	hl_source_span *debug_spans;
+	/* Its locals, as `hl_function.assigns` (name string, opcode, scope end), for the JIT's variable locations and a debugger. */
+	int nassigns;
+	int *assigns;
 } hl_patch_function;
 
 /* The rows of a function a patch's sections define with the running code, which may have other lines. */
@@ -488,6 +491,9 @@ typedef struct {
 	uchar **patch_ustrings;
 	char *patch_string_data;
 	int patch_initial_string_count;
+	/* The types and debug files the module was loaded with: a debugger, which reads them from the module, is sent the ones patches added. */
+	int loaded_type_count;
+	int loaded_debug_file_count;
 	void **patch_type_allocations;
 	int patch_type_allocation_count;
 	int patch_type_allocation_capacity;

@@ -22,7 +22,12 @@
 #include <hl.h>
 #include <hlmodule.h>
 #include <stdlib.h>
+#include <string.h>
 #include <stdio.h>
+#define OP_BEGIN static const int opcode_nargs[] = {
+#define OP(_,_a,_b,_c) (_b == AR ? _c : (_c == X ? (_b == X ? (_a == X ? 0 : 1) : 2) : 3)),
+#define OP_END 0 };
+#include "opcodes.h"
 #ifdef HL_WIN
 #include <windows.h>
 #else
@@ -102,6 +107,188 @@ static void send_debug_function( hl_function *f, hl_debug_infos *d, int function
 	send(d->vars,d->vars_size);
 }
 
+/* A record sent with its length before it, so that a client can skip it. */
+typedef struct {
+	unsigned char *data;
+	int size;
+	int capacity;
+} debug_record;
+
+static void record_write( debug_record *r, const void *data, int size ) {
+	if( r->size + size > r->capacity ) {
+		int capacity = (r->size + size) * 2;
+		unsigned char *grown = (unsigned char*)realloc(r->data,capacity);
+		if( grown == NULL ) hl_fatal("Out of memory describing patched code");
+		r->data = grown;
+		r->capacity = capacity;
+	}
+	memcpy(r->data + r->size,data,size);
+	r->size += size;
+}
+
+static void record_byte( debug_record *r, int value ) {
+	unsigned char byte = (unsigned char)value;
+	record_write(r,&byte,1);
+}
+
+static void record_int( debug_record *r, int value ) {
+	record_write(r,&value,4);
+}
+
+static void record_text( debug_record *r, const char *text, int length ) {
+	record_int(r,length);
+	if( length > 0 ) record_write(r,text,length);
+}
+
+static void record_name( debug_record *r, const uchar *name ) {
+	char buffer[1024];
+	int length = name == NULL ? 0 : utostr(buffer,sizeof(buffer),name);
+	record_text(r,buffer,length < 0 ? 0 : length);
+}
+
+static void send_record( debug_record *r ) {
+	send(&r->size,4);
+	if( r->size > 0 ) send(r->data,r->size);
+	free(r->data);
+}
+
+static int type_index( hl_module *m, hl_type *t ) {
+	return (int)(t - m->code->types);
+}
+
+/* The types and debug files patches added, which the module the debugger read does not have. */
+static void send_added_tables( hl_module *m ) {
+	debug_record out = {0};
+	record_int(&out,m->loaded_type_count);
+	record_int(&out,m->code->ntypes - m->loaded_type_count);
+	for(int i=m->loaded_type_count;i<m->code->ntypes;i++) {
+		hl_type *t = m->code->types + i;
+		record_byte(&out,t->kind);
+		switch( t->kind ) {
+		case HFUN:
+		case HMETHOD:
+			record_int(&out,t->fun->nargs);
+			for(int j=0;j<t->fun->nargs;j++) record_int(&out,type_index(m,t->fun->args[j]));
+			record_int(&out,type_index(m,t->fun->ret));
+			break;
+		case HREF:
+		case HNULL:
+		case HPACKED:
+			record_int(&out,type_index(m,t->tparam));
+			break;
+		case HABSTRACT:
+			record_name(&out,t->abs_name);
+			break;
+		case HOBJ:
+		case HSTRUCT:
+			record_name(&out,t->obj->name);
+			record_int(&out,t->obj->super ? type_index(m,t->obj->super) : -1);
+			record_int(&out,t->obj->nfields);
+			for(int j=0;j<t->obj->nfields;j++) {
+				record_name(&out,t->obj->fields[j].name);
+				record_int(&out,type_index(m,t->obj->fields[j].t));
+			}
+			break;
+		case HVIRTUAL:
+			record_int(&out,t->virt->nfields);
+			for(int j=0;j<t->virt->nfields;j++) {
+				record_name(&out,t->virt->fields[j].name);
+				record_int(&out,type_index(m,t->virt->fields[j].t));
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	record_int(&out,m->loaded_debug_file_count);
+	record_int(&out,m->code->ndebugfiles - m->loaded_debug_file_count);
+	for(int i=m->loaded_debug_file_count;i<m->code->ndebugfiles;i++)
+		record_text(&out,m->code->debugfiles[i],m->code->debugfiles_lens[i]);
+	send_record(&out);
+}
+
+/* An index as the HLB format writes it. */
+static unsigned char *write_index( unsigned char *out, int value ) {
+	int v = value < 0 ? -value : value;
+	unsigned char sign = value < 0 ? 0x20 : 0;
+	if( value >= 0 && value < 0x80 )
+		*out++ = (unsigned char)value;
+	else if( v < 0x2000 ) {
+		*out++ = (unsigned char)(0x80 | sign | (v >> 8));
+		*out++ = (unsigned char)v;
+	} else {
+		*out++ = (unsigned char)(0xC0 | sign | (v >> 24));
+		*out++ = (unsigned char)(v >> 16);
+		*out++ = (unsigned char)(v >> 8);
+		*out++ = (unsigned char)v;
+	}
+	return out;
+}
+
+static void record_opcode( debug_record *record, hl_opcode *o ) {
+	int extra = 0, count = 0, nargs = opcode_nargs[o->op];
+	unsigned char *buffer, *out;
+	if( o->op == OSwitch )
+		extra = o->p2;
+	else if( nargs < 0 )
+		extra = o->p3;
+	else if( nargs > 4 )
+		extra = nargs - 3;
+	buffer = (unsigned char*)malloc(32 + 4 * extra);
+	if( buffer == NULL ) hl_fatal("Out of memory describing patched code");
+	out = buffer;
+	*out++ = (unsigned char)o->op;
+	if( o->op == OSwitch ) {
+		out = write_index(out,o->p1);
+		out = write_index(out,o->p2);
+		for(int i=0;i<o->p2;i++) out = write_index(out,o->extra[i]);
+		out = write_index(out,o->p3);
+	} else {
+		if( nargs < 0 ) {
+			out = write_index(out,o->p1);
+			out = write_index(out,o->p2);
+			out = write_index(out,o->p3);
+			for(int i=0;i<o->p3;i++) out = write_index(out,o->extra[i]);
+		} else {
+			if( nargs > 0 ) out = write_index(out,o->p1);
+			if( nargs > 1 ) out = write_index(out,o->p2);
+			if( nargs > 2 ) out = write_index(out,o->p3);
+			if( nargs == 4 ) out = write_index(out,(int)(int_val)o->extra);
+			for(int i=0;i<extra;i++) out = write_index(out,o->extra[i]);
+		}
+	}
+	count = (int)(out - buffer);
+	record_write(record,buffer,count);
+	free(buffer);
+}
+
+/*
+ * A patched function as the debugger reads the module's own from its file: its name, types, code, the line of each opcode and
+ * its locals. Without them the debugger would read the patched code as the code it replaced.
+ */
+static void send_function_code( hl_module *m, int function_index, hl_function *f ) {
+	debug_record out = {0};
+	record_text(&out,m->code->function_names[function_index],m->code->function_names_lens[function_index]);
+	record_int(&out,type_index(m,f->type));
+	record_int(&out,f->nregs);
+	for(int i=0;i<f->nregs;i++) record_int(&out,type_index(m,f->regs[i]));
+	for(int i=0;i<f->nops;i++) record_opcode(&out,f->ops + i);
+	for(int i=0;i<f->nops;i++) {
+		int file = 0, line = 0;
+		if( !hl_function_position(m->code,f,i,&file,&line) ) file = line = 0;
+		record_int(&out,file);
+		record_int(&out,line);
+	}
+	record_int(&out,f->nassigns);
+	for(int i=0;i<f->nassigns;i++) {
+		int name = ASSIGN_NAME(f,i);
+		record_text(&out,m->code->strings[name],m->code->strings_lens[name]);
+		record_int(&out,ASSIGN_POS(f,i));
+		record_int(&out,ASSIGN_SCOPE_END(f,i));
+	}
+	send_record(&out);
+}
+
 static void send_patch_regions( hl_module *m ) {
 	int count = hl_module_patch_debug_region_count(m);
 	send(&m,sizeof(void*));
@@ -110,6 +297,7 @@ static void send_patch_regions( hl_module *m ) {
 	send(&m->revision,4);
 	send(&m->globals_data,sizeof(void*));
 	send(&m->code->types,sizeof(void*));
+	send_added_tables(m);
 	send(&m->jit_code,sizeof(void*));
 	send(&m->codesize,4);
 	send(&m->code->nfunctions,4);
@@ -142,6 +330,7 @@ static void send_patch_regions( hl_module *m ) {
 				else if( !hl_module_patch_debug_source_span_get(m,i,j,opcode,&span) ) return;
 				send(&span,sizeof(span));
 			}
+			send_function_code(m,function_index,function);
 		}
 		int snapshot_count = hl_module_patch_debug_source_snapshot_count(m,i);
 		send(&snapshot_count,4);
@@ -231,7 +420,7 @@ static void hl_debug_loop() {
 		client_socket = s;
 		hl_mutex_release(debug_notify_lock);
 		// HLD3 only: the debugger keeps the connection to hear of modules loaded, patched and retired, and acknowledges each.
-		send("HLD3",4);
+		send("HLD4",4);
 		send(&flags,4);
 		send(&hl_ver, 4);
 		send(&pid,4);

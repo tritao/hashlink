@@ -2072,6 +2072,9 @@ static unsigned long long function_digest( link_ctx *L, hl_function *f ) {
 		if( link_op_nargs[o->op] == 4 ) h = digest_mix(h, (unsigned int)(int_val)o->extra);
 		for(int j=0;j<n;j++) h = digest_mix(h, (unsigned int)o->extra[j]);
 	}
+	// A function whose locals alone changed is compiled again: where each local lives comes with its code.
+	h = digest_mix(h, (unsigned int)f->nassigns);
+	for(int k=0;k<f->nassigns * 3;k++) h = digest_mix(h, (unsigned int)f->assigns[k]);
 	return h;
 }
 
@@ -2138,6 +2141,11 @@ static void patch_function( link_ctx *L, link_section *s, int i, hl_function *f 
 	if( f->debug ) {
 		pf->debug = (int*)malloc(sizeof(int) * 2 * (f->nops + 1));
 		memcpy(pf->debug, f->debug, sizeof(int) * 2 * f->nops);
+	}
+	if( f->nassigns > 0 ) {
+		pf->nassigns = f->nassigns;
+		pf->assigns = (int*)malloc(sizeof(int) * 3 * f->nassigns);
+		memcpy(pf->assigns, f->assigns, sizeof(int) * 3 * f->nassigns);
 	}
 }
 

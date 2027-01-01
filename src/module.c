@@ -1520,6 +1520,8 @@ int hl_module_init( hl_module *m, int flags ) {
 	bool hot_reload = (flags & HL_MODULE_HOT_RELOAD) != 0;
 	if( !module_init_prepare(m, flags, NULL) )
 		return 0;
+	m->loaded_type_count = m->code->ntypes;
+	m->loaded_debug_file_count = m->code->ndebugfiles;
 #	ifdef WIN64_UNWIND_TABLES
 	m->unwind_table_size = m->code->nfunctions + 10; // extra space for jit internals
 	m->unwind_table = malloc(sizeof(RUNTIME_FUNCTION) * m->unwind_table_size);
