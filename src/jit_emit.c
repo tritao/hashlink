@@ -3230,13 +3230,14 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 		{
 			vreg *vt = R(o->p3);
 			vreg *vf = R((int)(int_val)o->extra);
-			emit_test(ctx, LOAD(ra), OJFalse);
+			ereg cond = LOAD(ra);
+			ereg tval = LOAD(vt);
+			ereg fval = LOAD(vf);
+			STORE(dst, fval);
+			emit_test(ctx, cond, OJFalse);
 			int jfalse = emit_jump(ctx, true);
-			STORE(dst, LOAD(vt));
-			int jend = emit_jump(ctx, false);
+			STORE(dst, emit_gen(ctx, MOV, tval, UNUSED, hl_type_mode(dst->t)));
 			patch_jump(ctx, jfalse);
-			STORE(dst, LOAD(vf));
-			patch_jump(ctx, jend);
 		}
 		break;
 	case OArraySize:
