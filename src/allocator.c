@@ -52,13 +52,14 @@ static inline unsigned int TRAILING_ZEROES( unsigned int x ) {
 // blocks from it. Objects of 41 to 256 bytes used to share the variable-size pages, where each allocation scanned the free
 // list of a fragmented page for a run long enough (the hottest loop of a cold compile of the app); they have classes of
 // their own now, in steps of 8 bytes up to 128 and then 32.
-#	define GC_PARTITIONS	25
-#	define GC_FIXED_PARTS	20
-static const int GC_SBITS[GC_PARTITIONS] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,	3,6,13,	3,0};
-static const int GC_SIZES[GC_PARTITIONS] = {8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,160,192,224,256,	8,64,1<<13,	8,0};
+#	define GC_PARTITIONS	29
+#	define GC_FIXED_PARTS	24
+static const int GC_SBITS[GC_PARTITIONS] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,	3,6,13,	3,0};
+static const int GC_SIZES[GC_PARTITIONS] = {8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,160,192,224,256,320,384,448,512,	8,64,1<<13,	8,0};
 #	define GC_ALIGN_BITS		3
 // The class of a size that is a multiple of GC_ALIGN, indexed by size / GC_ALIGN.
-static const unsigned char GC_FIXED_PART_OF[33] = {0, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, 16,16,16,16, 17,17,17,17, 18,18,18,18, 19,19,19,19};
+static const unsigned char GC_FIXED_PART_OF[65] = {0, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, 16,16,16,16, 17,17,17,17, 18,18,18,18, 19,19,19,19,
+	20,20,20,20,20,20,20,20, 21,21,21,21,21,21,21,21, 22,22,22,22,22,22,22,22, 23,23,23,23,23,23,23,23};
 #	define GC_FIXED_PART(sz)	((int)GC_FIXED_PART_OF[(sz) >> GC_ALIGN_BITS])
 #else
 #	define GC_PARTITIONS	10
