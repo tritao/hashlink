@@ -62,14 +62,18 @@ hl_socket *hl_diag_transport_accept( hl_diag_transport *transport ) {
 	return transport == NULL ? NULL : hl_socket_accept(transport->listener);
 }
 
+/* data must not be GC memory: send() blocks for as long as the client does not read, and a collection must not wait for
+   it, or a stalled client stops the whole program. */
 bool hl_diag_transport_send( hl_socket *socket, const void *data, int size ) {
 	int pos = 0;
+	hl_blocking(true);
 	while( pos < size ) {
 		int count = hl_socket_send(socket,(vbyte*)data,pos,size-pos);
-		if( count <= 0 ) return false;
+		if( count <= 0 ) break;
 		pos += count;
 	}
-	return true;
+	hl_blocking(false);
+	return pos >= size;
 }
 
 bool hl_diag_transport_recv( hl_socket *socket, void *data, int size ) {
