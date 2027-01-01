@@ -810,6 +810,9 @@ HL_API int hl_hash_utf8( const char *str ); // no cache
 HL_API int hl_hash_gen( const uchar *name, bool cache_name );
 /* hl_hash_gen that caches a name which stays where it is for as long as the process, without copying it. */
 HL_API int hl_hash_lasting( const uchar *name );
+/* `hl_hash_lasting` for many names at once, each at its offset from `names` with the hash it was already given. Answers -1,
+   or the index of the first name whose hash another name holds, after which none is registered. */
+HL_API int hl_hash_register_lasting( const uchar *names, const int *offsets, const int *hashes, int count );
 HL_API vbyte *hl_field_name( int hash );
 
 /* What a failed runtime check found, in the order of Haxeon's std.RuntimeErrorKind. */
@@ -986,6 +989,8 @@ HL_API void *hl_gc_lifetime( const char *name );
 HL_API void hl_gc_owner_release( void *owner );
 HL_API void hl_add_root( void *ptr );
 HL_API void hl_add_root_owner( void *ptr, void *owner );
+/* `hl_add_root_owner` for each of `count` slots, taking the collector's lock once. */
+HL_API void hl_add_roots_owner( void **const *slots, int count, void *owner );
 HL_API void hl_remove_root( void *ptr );
 HL_API int hl_gc_owner_root_count( void *owner );
 HL_API void hl_gc_major( void );

@@ -187,8 +187,11 @@ static hl_cached_name *hl_cache_entry( hl_cached_name *cache, int size, int hash
 	return cache + at;
 }
 
-static void hl_cache_grow() {
-	int size = hl_cache_size ? hl_cache_size * 2 : 1024;
+/* Makes room for `count` names, at most half of the entries used. */
+static void hl_cache_reserve( int count ) {
+	int size = hl_cache_size ? hl_cache_size : 1024;
+	while( count * 2 > size ) size *= 2;
+	if( size == hl_cache_size ) return;
 	hl_cached_name *cache = (hl_cached_name*)calloc(size,sizeof(hl_cached_name));
 	if( cache == NULL ) hl_fatal("Out of memory");
 	for(int i=0;i<hl_cache_size;i++)
@@ -231,7 +234,7 @@ static int hash_name( const uchar *name, bool cache_name, bool lasting ) {
 	if( cache_name ) {
 		hl_cached_name *entry;
 		hl_mutex_acquire(hl_cache_lock);
-		if( hl_cache_count * 2 >= hl_cache_size ) hl_cache_grow();
+		hl_cache_reserve(hl_cache_count + 1);
 		entry = hl_cache_entry(hl_cache,hl_cache_size,h);
 		// check for potential conflict (see haxe#5572)
 		while( entry->name != NULL && ucmp(entry->name,oname) != 0 ) {
@@ -255,6 +258,28 @@ HL_PRIM int hl_hash_gen( const uchar *name, bool cache_name ) {
 
 HL_PRIM int hl_hash_lasting( const uchar *name ) {
 	return hash_name(name,true,true);
+}
+
+HL_PRIM int hl_hash_register_lasting( const uchar *names, const int *offsets, const int *hashes, int count ) {
+	if( count <= 0 ) return -1;
+	int conflict = -1;
+	hl_mutex_acquire(hl_cache_lock);
+	hl_cache_reserve(hl_cache_count + count);
+	for(int i=0;i<count;i++) {
+		const uchar *name = names + offsets[i];
+		hl_cached_name *entry = hl_cache_entry(hl_cache,hl_cache_size,hashes[i]);
+		if( entry->name == NULL ) {
+			entry->hash = hashes[i];
+			entry->name = name;
+			entry->owned = false;
+			hl_cache_count++;
+		} else if( ucmp(entry->name,name) != 0 ) {
+			conflict = i;
+			break;
+		}
+	}
+	hl_mutex_release(hl_cache_lock);
+	return conflict;
 }
 
 HL_PRIM vbyte *hl_field_name( int hash ) {
