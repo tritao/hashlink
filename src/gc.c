@@ -3889,6 +3889,10 @@ static void gc_sweeper_main( void *param ) {
 		if( !woken ) gc_sweeper_wait(-1.0);
 		woken = false;
 		gc_sweeper_walk();
+		hl_mutex_acquire(gc_threads.global_lock);
+		bool trim = gc_allocator_trim_begin();
+		hl_mutex_release(gc_threads.global_lock);
+		if( trim ) gc_sweeper_walk();
 		gc_return_malloc_memory();
 		if( gc_idle_seconds <= 0 ) continue;
 		hl_mutex_acquire(gc_threads.global_lock);

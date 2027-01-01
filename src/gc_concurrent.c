@@ -913,6 +913,7 @@ static void gc_cm_finish( bool forced ) {
 	bool wake = gc_cm_clear_later();
 	double swapped = hl_sys_time();
 	gc_allocator_after_mark();
+	if( gc_sweeper_enabled ) gc_cm_trim_pending = true;
 	gc_move_after_full_mark();
 	gc_cm_cycles++;
 	// a caller of hl_gc_major waiting for this mark (gc_cm_major)
