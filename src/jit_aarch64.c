@@ -1644,9 +1644,57 @@ static int alloc_branch_cond( code_ctx *ctx, ArmCondition cond ) {
 	return pos;
 }
 
+// LDR/STR of the sampling countdown at [X16 + offset]. An offset beyond the scaled imm12 moves X16 there and back: the
+// register-offset form would need a third scratch register, and X15 may hold the block.
+static void emit_alloc_countdown( code_ctx *ctx, bool is_load, int offset ) {
+	int high = offset & ~0x7FFF;
+	if( high ) encode_add_sub_imm(ctx, 1, 0 /*ADD*/, 0, 1 /*LSL 12*/, high >> 12, ARM_TMP1, ARM_TMP1);
+	emit_ld_st(ctx, is_load, M_PTR, ARM_TMP2, ARM_TMP1, offset - high);
+	if( high ) encode_add_sub_imm(ctx, 1, 1 /*SUB*/, 0, 1 /*LSL 12*/, high >> 12, ARM_TMP1, ARM_TMP1);
+}
+
+// The checks between the guards and taking the block: leaves the buffers in X16 and the block's end in dst.
+static void emit_alloc_slot( code_ctx *ctx, Arm64Reg dst, hl_jit_alloc_data *data, int *slow, int *nslow, bool sampling ) {
+	// Object layouts keep lazy prototype initialization; primitive boxes need no prototype.
+	if( data->runtime ) {
+		load_immediate(ctx, (int64_t)(uintptr_t)&data->runtime->allocation_ready, ARM_TMP1, true);
+		emit_ld_st(ctx, true, M_UI8, ARM_TMP1, ARM_TMP1, 0);
+		slow[(*nslow)++] = alloc_cbz(ctx, ARM_TMP1, false);
+	}
+#ifdef HL_TLAB_STATIC_TLS
+	// The thread's hl_thread_info, at the offset from the thread pointer that prepare measured, then its TLAB.
+	EMIT32(ctx, 0xD53BD040 | ARM_TMP1); // MRS X16, TPIDR_EL0
+	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, data->tls_offset);
+	slow[(*nslow)++] = alloc_cbz(ctx, ARM_TMP1, false);
+	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, (int)offsetof(hl_thread_info,gc_tlab));
+	slow[(*nslow)++] = alloc_cbz(ctx, ARM_TMP1, false);
+#else
+	// The only thread's TLAB; NULL once a second thread has registered, and then every allocation takes the slow path.
+	load_immediate(ctx, (int64_t)(uintptr_t)&hl_gc_sole_tlab, ARM_TMP1, true);
+	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, 0);
+	slow[(*nslow)++] = alloc_cbz(ctx, ARM_TMP1, false);
+#endif
+	if( sampling ) {
+		// The allocation due to be sampled takes the slow call.
+		emit_alloc_countdown(ctx, true, data->sample_offset);
+		encode_add_sub_imm(ctx, 1, 1 /*SUB*/, 1 /*S*/, 0, 1, ARM_TMP2, XZR); // CMP X17, #1
+		slow[(*nslow)++] = alloc_branch_cond(ctx, COND_LE);
+	}
+	// Bump the slot's cursor when the block fits below its limit.
+	emit_ld_st(ctx, true, M_PTR, dst, ARM_TMP1, data->slot_offset);
+	slow[(*nslow)++] = alloc_cbz(ctx, dst, false);
+	encode_add_sub_imm(ctx, 1, 0 /*ADD*/, 0, 0, data->block, dst, dst);
+	emit_ld_st(ctx, true, M_PTR, ARM_TMP2, ARM_TMP1, data->slot_offset + HL_WSIZE);
+	encode_add_sub_reg(ctx, 1, 1 /*SUB*/, 1 /*S*/, 0, ARM_TMP2, 0, dst, XZR); // CMP dst, limit
+	slow[(*nslow)++] = alloc_branch_cond(ctx, COND_HI);
+}
+
 static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, int initialized ) {
 	Arm64Reg dst = REG_KIND(out) == R_REG ? gpr_id(out) : ARM_TMP3;
 	int slow[16], nslow = 0;
+	// Under allocation profiling the one guard fails, and an out-of-line copy of the checks counts the allocation.
+	bool can_sample = data->nguards == 1 && data->guards[0].address == (void*)&hl_alloc_blocked;
+	int sample_ref = 0;
 	// Policy guards (tracking, a pending stop of the world): any set bit takes the slow path.
 	for( int i = 0; i < data->nguards; i++ ) {
 		hl_jit_alloc_guard *guard = data->guards + i;
@@ -1656,34 +1704,13 @@ static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, 
 			load_immediate(ctx, (int64_t)guard->mask, ARM_TMP2, true);
 			encode_logical_reg(ctx, 1, 0x00 /*AND*/, 0, 0, ARM_TMP2, 0, ARM_TMP1, ARM_TMP1);
 		}
-		slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, true);
+		if( can_sample )
+			sample_ref = alloc_cbz(ctx, ARM_TMP1, true);
+		else
+			slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, true);
 	}
-	// Object layouts keep lazy prototype initialization; primitive boxes need no prototype.
-	if( data->runtime ) {
-		load_immediate(ctx, (int64_t)(uintptr_t)&data->runtime->allocation_ready, ARM_TMP1, true);
-		emit_ld_st(ctx, true, M_UI8, ARM_TMP1, ARM_TMP1, 0);
-		slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
-	}
-#ifdef HL_TLAB_STATIC_TLS
-	// The thread's hl_thread_info, at the offset from the thread pointer that prepare measured, then its TLAB.
-	EMIT32(ctx, 0xD53BD040 | ARM_TMP1); // MRS X16, TPIDR_EL0
-	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, data->tls_offset);
-	slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
-	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, (int)offsetof(hl_thread_info,gc_tlab));
-	slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
-#else
-	// The only thread's TLAB; NULL once a second thread has registered, and then every allocation takes the slow path.
-	load_immediate(ctx, (int64_t)(uintptr_t)&hl_gc_sole_tlab, ARM_TMP1, true);
-	emit_ld_st(ctx, true, M_PTR, ARM_TMP1, ARM_TMP1, 0);
-	slow[nslow++] = alloc_cbz(ctx, ARM_TMP1, false);
-#endif
-	// Bump the slot's cursor when the block fits below its limit.
-	emit_ld_st(ctx, true, M_PTR, dst, ARM_TMP1, data->slot_offset);
-	slow[nslow++] = alloc_cbz(ctx, dst, false);
-	encode_add_sub_imm(ctx, 1, 0 /*ADD*/, 0, 0, data->block, dst, dst);
-	emit_ld_st(ctx, true, M_PTR, ARM_TMP2, ARM_TMP1, data->slot_offset + HL_WSIZE);
-	encode_add_sub_reg(ctx, 1, 1 /*SUB*/, 1 /*S*/, 0, ARM_TMP2, 0, dst, XZR); // CMP dst, limit
-	slow[nslow++] = alloc_branch_cond(ctx, COND_HI);
+	emit_alloc_slot(ctx, dst, data, slow, &nslow, false);
+	int take = byte_count(ctx->code);
 	emit_ld_st(ctx, false, M_PTR, dst, ARM_TMP1, data->slot_offset);
 	encode_add_sub_imm(ctx, 1, 1 /*SUB*/, 0, 0, data->block, dst, dst);
 	if( data->line_bitmap_bytes ) {
@@ -1731,6 +1758,23 @@ static void emit_small_alloc( code_ctx *ctx, ereg out, hl_jit_alloc_data *data, 
 	emit_ld_st(ctx, false, M_PTR, ARM_TMP1, dst, 0);
 	int done = byte_count(ctx->code);
 	encode_branch_uncond(ctx, 0);
+	if( can_sample ) {
+		patch_branch(ctx, sample_ref, byte_count(ctx->code), 1);
+		// X16 still holds the guard's value: only the allocation callback blocking is counted here.
+		hl_alloc_block_state sampling = {{0}};
+		sampling.why[HL_ALLOC_BLOCKED_CALLBACK] = 1;
+		load_immediate(ctx, (int64_t)sampling.any, ARM_TMP2, true);
+		encode_add_sub_reg(ctx, 1, 1 /*SUB*/, 1 /*S*/, 0, ARM_TMP2, 0, ARM_TMP1, XZR); // CMP X16, X17
+		slow[nslow++] = alloc_branch_cond(ctx, COND_NE);
+		emit_alloc_slot(ctx, dst, data, slow, &nslow, true);
+		// Count the allocation, then take the block as above.
+		emit_alloc_countdown(ctx, true, data->sample_offset);
+		encode_add_sub_imm(ctx, 1, 1 /*SUB*/, 0, 0, 1, ARM_TMP2, ARM_TMP2);
+		emit_alloc_countdown(ctx, false, data->sample_offset);
+		int back = byte_count(ctx->code);
+		encode_branch_uncond(ctx, 0);
+		patch_branch(ctx, back, take, 0);
+	}
 	for( int i = 0; i < nslow; i++ )
 		patch_branch(ctx, slow[i], byte_count(ctx->code), 1);
 	// The failed bump can leave an address in a free block; it is not a GC root, and the helper saves dst.
