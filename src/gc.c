@@ -1899,6 +1899,8 @@ static void *gc_tlab_alloc( hl_thread_info *th, int size, int flags, int oc ) {
 # define GC_ALLOC_NOINLINE
 #endif
 
+static const uchar gc_stack_overflow_msg[] = USTR("Stack overflow");
+static vdynamic gc_stack_overflow_exn_val;
 static vdynamic *gc_stack_overflow_exn = NULL;
 
 HL_NO_RETURN( void hl_throw_stack_overflow( void ) );
@@ -2267,9 +2269,14 @@ static void mark_work_unlock( void ) { gc_mutex_unlock(&mark_work_mutex); }
 static void mark_work_wait( void ) { gc_cond_wait(&mark_work_cv, &mark_work_mutex); }
 static void mark_work_signal( void ) { gc_cond_signal(&mark_work_cv); }
 static void mark_work_broadcast( void ) { gc_cond_broadcast(&mark_work_cv); }
+static void gc_configure_mark_threads( void );
 static void gc_ensure_mark_threads( void ) {
-	if( gc_mark_threads <= 1 ) return;
 	mark_sync_lock();
+	gc_configure_mark_threads();
+	if( gc_mark_threads <= 1 ) {
+		mark_sync_unlock();
+		return;
+	}
 	if( !mark_threads_started ) {
 		mark_threads_started = true;
 		mark_threads_active = 0;
@@ -2948,6 +2955,9 @@ static int64 gc_count_marked_bytes( bool allocated_only ) {
 static void gc_mark_drain() {
 	int i;
 	gc_mstack *st = &global_mark_stack;
+#ifdef HL_THREADS
+	gc_configure_mark_threads();
+#endif
 	if( gc_mark_threads <= 1 ) {
 		if( gc_evac_active )
 			gc_flush_mark_evac(st, 0);
@@ -3119,6 +3129,9 @@ static void gc_free_count_worker( int tid, void *param ) {
 static void gc_count_free_memory( void ) {
 	gc_stats.free_memory = 0;
 	gc_free_count all = {0};
+#ifdef HL_THREADS
+	gc_configure_mark_threads();
+#endif
 	if( gc_mark_threads > 1 && gc_stats.pages_count >= 64 && !gc_measure_level )
 		all.pages = (gc_pheader**)malloc(sizeof(gc_pheader*) * gc_stats.pages_count);
 	if( !all.pages ) {
@@ -3951,6 +3964,11 @@ static void gc_wake_sweeper( void ) {}
 #endif
 
 HL_API int hl_gc_get_mark_threads( hl_thread **tids ) {
+#ifdef HL_THREADS
+	mark_sync_lock();
+	gc_configure_mark_threads();
+	mark_sync_unlock();
+#endif
 	if( gc_mark_threads <= 1 )
 		return 0;
 	if( tids == NULL )
@@ -3981,6 +3999,34 @@ static int gc_processors( void ) {
 	long count = sysconf(_SC_NPROCESSORS_ONLN);
 	return count > 0 ? (int)count : 0;
 #	endif
+}
+static bool gc_mark_threads_configured = false;
+static void gc_configure_mark_threads( void ) {
+	if( gc_mark_threads_configured ) return;
+	gc_mark_threads_configured = true;
+	const char *mark_serial = getenv("HL_GC_MARK_SERIAL");
+	char *nthreads = getenv("HL_GC_THREADS");
+	// Half the processors, from four mark threads to GC_MAX_MARK_THREADS: a mark runs while the program's threads are stopped.
+	if( !nthreads ) {
+		int cpus = gc_processors();
+		if( cpus == 1 ) {
+			// On one CPU, mark workers can only time-slice the same work.
+			gc_mark_threads = 1;
+			if( !mark_serial ) gc_mark_serial = true;
+		} else if( cpus > 0 ) {
+			int half = cpus / 2;
+			if( half > GC_MAX_MARK_THREADS ) half = GC_MAX_MARK_THREADS;
+			if( half > gc_mark_threads ) gc_mark_threads = half;
+			if( gc_mark_threads > cpus ) gc_mark_threads = cpus;
+		}
+	}
+	if( nthreads ) {
+		gc_mark_threads = atoi(nthreads);
+		if( gc_mark_threads < 1 ) gc_mark_threads = 1;
+		if( gc_mark_threads > GC_MAX_MARK_THREADS ) gc_mark_threads = GC_MAX_MARK_THREADS;
+		gc_small_mark_threads = gc_mark_threads;
+		gc_mark_solo_blocks = 0;
+	}
 }
 #endif
 
@@ -4043,35 +4089,11 @@ GC_COLD static void hl_gc_init() {
 #	ifdef HL_THREADS
 	gc_mark_sync_init();
 	gc_sweeper_sync_init();
-	hl_add_root(&gc_threads.global_lock);
-	hl_add_root(&gc_threads.exclusive_lock);
 #	endif
-	gc_threads.global_lock = hl_mutex_alloc(false);
-	gc_threads.exclusive_lock = hl_mutex_alloc(false);
+	gc_threads.global_lock = hl_mutex_alloc_raw(false);
+	gc_threads.exclusive_lock = hl_mutex_alloc_raw(false);
 #	ifdef HL_THREADS
-	char *nthreads = getenv("HL_GC_THREADS");
-	// Half the processors, from four mark threads to GC_MAX_MARK_THREADS: a mark runs while the program's threads are stopped.
-	if( !nthreads ) {
-		int cpus = gc_processors();
-		if( cpus == 1 ) {
-			// On one CPU, mark workers can only time-slice the same work.
-			gc_mark_threads = 1;
-			if( !mark_serial ) gc_mark_serial = true;
-		} else if( cpus > 0 ) {
-			int half = cpus / 2;
-			if( half > GC_MAX_MARK_THREADS ) half = GC_MAX_MARK_THREADS;
-			if( half > gc_mark_threads ) gc_mark_threads = half;
-			if( gc_mark_threads > cpus ) gc_mark_threads = cpus;
-		}
-	}
-	if( nthreads ) {
-		gc_mark_threads = atoi(nthreads);
-		if( gc_mark_threads < 1 ) gc_mark_threads = 1;
-		if( gc_mark_threads > GC_MAX_MARK_THREADS ) gc_mark_threads = GC_MAX_MARK_THREADS;
-		gc_small_mark_threads = gc_mark_threads;
-		gc_mark_solo_blocks = 0;
-	}
-	// Mark workers and the sweeper start lazily on first use (gc_ensure_mark_threads / gc_wake_sweeper)
+	// Mark thread sizing (gc_configure_mark_threads), mark workers, and the sweeper initialize lazily on first use
 	// so short-lived programs pay no thread-creation cost at startup.
 	const char *idle = getenv("HL_GC_IDLE_SECONDS");
 	if( idle && atof(idle) >= 0 && atof(idle) <= 3600 ) gc_idle_seconds = atof(idle);
@@ -4080,24 +4102,14 @@ GC_COLD static void hl_gc_init() {
 	gc_sweeper_enabled = !(sweeper && strcmp(sweeper,"0") == 0);
 #	endif
 	gc_cm_start_workers();
-	// Pre-allocate and root an immortal "Stack overflow" exception so low-stack throws never allocate or take GC locks.
-	{
-		bool active = gc_is_active;
-		gc_is_active = false;
-		hl_add_root(&gc_stack_overflow_exn);
-		gc_stack_overflow_exn = hl_alloc_strbytes(USTR("Stack overflow"));
-		gc_is_active = active;
-	}
+	// Point to a static immortal "Stack overflow" exception so low-stack throws never allocate GC pages or take GC locks.
+	gc_stack_overflow_exn_val.t = &hlt_bytes;
+	gc_stack_overflow_exn_val.v.ptr = (void*)gc_stack_overflow_msg;
+	gc_stack_overflow_exn = &gc_stack_overflow_exn_val;
 }
 
 static void hl_gc_free() {
-	if( gc_stack_overflow_exn != NULL ) {
-		hl_remove_root(&gc_stack_overflow_exn);
-		gc_stack_overflow_exn = NULL;
-	}
-#	ifdef HL_THREADS
-	hl_remove_root(&gc_threads.global_lock);
-#	endif
+	gc_stack_overflow_exn = NULL;
 }
 
 // ---- UTILITIES ----------------------
