@@ -61,6 +61,7 @@
 void hl_jit_init_regs( regs_config *cfg ) {
 	cfg->inline_arrays = true;
 	cfg->fp_intrinsics = true;
+	cfg->fp_select = true;
 	cfg->imm_folding = true;
 
 	const char *option = getenv("HL_JIT_REGOPT");
@@ -1270,8 +1271,10 @@ static void emit_unop( code_ctx *ctx, int op, ereg out_e, ereg a_e, emit_mode mo
 		case ONeg:      encode_fp_1src(ctx, 0, 0, type, /*FNEG=*/2, a, out); break;
 		case OJitAbs:   encode_fp_1src(ctx, 0, 0, type, /*FABS=*/1, a, out); break;
 		case OJitSqrt:  encode_fp_1src(ctx, 0, 0, type, /*FSQRT=*/3, a, out); break;
-		case OJitCeil:  encode_fp_1src(ctx, 0, 0, type, /*FRINTP=*/9, a, out); break;
-		case OJitFloor: encode_fp_1src(ctx, 0, 0, type, /*FRINTM=*/10, a, out); break;
+		case OJitCeil:    encode_fp_1src(ctx, 0, 0, type, /*FRINTP=*/9, a, out); break;
+		case OJitFloor:   encode_fp_1src(ctx, 0, 0, type, /*FRINTM=*/10, a, out); break;
+		case OJitTrunc:   encode_fp_1src(ctx, 0, 0, type, /*FRINTZ=*/11, a, out); break;
+		case OJitNearest: encode_fp_1src(ctx, 0, 0, type, /*FRINTN=*/8, a, out); break;
 		default: jit_error("aarch64 emit_unop float: unsupported op");
 		}
 		if( out_to_mem ) {
@@ -2192,12 +2195,25 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 				emit_array_or_span_op(ctx, e->size_offs, out, e->a, e->b, e->mode);
 			else if( e->size_offs == OJitSelect ) {
 				ArmCondition cond = get_cond_jump(ctx);
-				int sf = sf_for(e->mode);
-				Arm64Reg dst = (REG_KIND(out) == R_REG) ? gpr_id(out) : ARM_TMP3;
-				Arm64Reg ta = materialize_gpr(ctx, e->a, e->mode, ARM_TMP1);
-				Arm64Reg fb = materialize_gpr_ex(ctx, e->b, e->mode, ARM_TMP2, ta);
-				encode_cond_select(ctx, sf, 0, dst, cond, 0, ta, fb);
-				if( REG_KIND(out) != R_REG ) emit_mov(ctx, out, R(ARM_TMP3), e->mode);
+				if( is_fp_mode(e->mode) ) {
+					int type = (e->mode == M_F64) ? 1 : 0;
+					Arm64FpReg dst = (REG_KIND(out) == R_REG) ? fpr_id(out) : (Arm64FpReg)31;
+					Arm64FpReg ta = materialize_fpr(ctx, e->a, e->mode, (Arm64FpReg)29);
+					Arm64FpReg fb = materialize_fpr(ctx, e->b, e->mode, (Arm64FpReg)30);
+					// FCSEL Dd/Sd, Dn/Sn, Dm/Sm, cond
+					unsigned int insn = 0x1E200C00u | ((unsigned)type << 22) | ((unsigned)fb << 16) |
+					                    ((unsigned)cond << 12) | ((unsigned)ta << 5) | (unsigned)dst;
+					EMIT32(ctx, insn);
+					if( REG_KIND(out) != R_REG )
+						emit_ld_st(ctx, false, e->mode, dst, gpr_id(out), REG_VALUE(out));
+				} else {
+					int sf = sf_for(e->mode);
+					Arm64Reg dst = (REG_KIND(out) == R_REG) ? gpr_id(out) : ARM_TMP3;
+					Arm64Reg ta = materialize_gpr(ctx, e->a, e->mode, ARM_TMP1);
+					Arm64Reg fb = materialize_gpr_ex(ctx, e->b, e->mode, ARM_TMP2, ta);
+					encode_cond_select(ctx, sf, 0, fb, cond, 0, ta, dst);
+					if( REG_KIND(out) != R_REG ) emit_mov(ctx, out, R(ARM_TMP3), e->mode);
+				}
 			}
 #ifdef HL_JIT_FP_CONTRACT
 			else if( emit_fused_mul_add(ctx, cur_pos) )

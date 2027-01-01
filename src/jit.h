@@ -43,6 +43,8 @@
 #define OJitArrayGetUnchecked 0x7E17
 #define OJitSelect 0x7E18
 #define OJitBitCast 0x7E19
+#define OJitTrunc 0x7E1A
+#define OJitNearest 0x7E1B
 #define OJitSqrt	0x7E00
 #define OJitAbs	0x7E01
 #define OJitFloor	0x7E02
@@ -260,7 +262,8 @@ typedef struct {
 	bool alloc_inline; // Inline small-object allocation: on for Linux x86-64 and AArch64; false on all other targets.
 	bool alloc_box; // Independent opt-in integer boxing expansion.
 	bool inline_arrays; // Backend handles OJitArrayGet / OJitArrayCheck / OJitArrayGetUnchecked.
-	bool fp_intrinsics; // Backend handles OJitSqrt / OJitAbs / OJitFloor / OJitCeil / OJitSpanGet*.
+	bool fp_intrinsics; // Backend handles OJitSqrt / OJitAbs / OJitFloor / OJitCeil / OJitTrunc / OJitNearest / OJitSpanGet*.
+	bool fp_select; // Backend handles OJitSelect for M_F32 / M_F64 (e.g. AArch64 FCSEL).
 	bool imm_folding; // Backend handles folded non-negative integer BINOP and CMP immediates.
 	bool phi_loop_pressure; // Judge a register phi by its own loop's pressure (regs_relax_loop_phis).
 	int regopt; // Backend-supported HL_JIT_REGOPT bits; zero retains baseline.

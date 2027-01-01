@@ -89,7 +89,7 @@ HL_PRIM void hl_array_out_of_bounds( varray *a, int index ) {
 }
 
 // Element `index` of a span (hl.h vspan), raising as an array read does when it is out of range. The x86-64 JIT reads
-// 32-bit and double elements inline (jit_intrinsics.h); the other widths, and other architectures, call these.
+// 32-bit and double elements inline (OSpanGet in jit_emit.c); the other widths, and other architectures, call these.
 static void span_check( vspan *s, int index ) {
 	if( (unsigned)index >= (unsigned)s->length ) hl_array_out_of_bounds(NULL, index);
 }

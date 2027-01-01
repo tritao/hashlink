@@ -1294,7 +1294,7 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			if( d != out ) emit_mov(ctx,out,d,mode);
 		}
 		return;
-	case OJitFloor: case OJitCeil:
+	case OJitFloor: case OJitCeil: case OJitTrunc: case OJitNearest:
 		{
 			// ROUNDSD is SSE4.1. Conversion to the native's Int result is a separate CONV.
 			ereg d = IS_REG(out) ? out : get_tmp(mode);
@@ -1304,7 +1304,8 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			if( reg & 8 ) B(0x45);
 			B(0x0F); B(0x3A); B(0x0B);
 			MOD_RM(3,reg,reg);
-			B((op == OJitFloor ? 1 : 2) | 8);
+			int imm = (op == OJitFloor) ? 1 : (op == OJitCeil) ? 2 : (op == OJitTrunc) ? 3 : 0;
+			B(imm | 8);
 			if( d != out ) emit_mov(ctx,out,d,mode);
 		}
 		return;

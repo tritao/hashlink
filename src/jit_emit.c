@@ -3026,7 +3026,7 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 			ereg cond = LOAD(ra);
 			ereg tval = LOAD(vt);
 			ereg fval = LOAD(vf);
-			if( mode == M_I32 || mode == M_PTR ) {
+			if( mode == M_I32 || mode == M_PTR || (ctx->jit->cfg.fp_select && (mode == M_F64 || mode == M_F32)) ) {
 				emit_test(ctx, cond, OJTrue);
 				STORE(dst, emit_gen_ext(ctx, BINOP, tval, fval, mode, OJitSelect));
 			} else {
@@ -3051,10 +3051,12 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 				case 1: jop = OJitAbs; break;
 				case 2:
 				case 3:
+				case 4:
+				case 5:
 #					if defined(__x86_64__) || defined(_M_X64)
 					if( hl_jit_has_sse41() )
 #					endif
-						jop = (uop == 2) ? OJitFloor : OJitCeil;
+						jop = (uop == 2) ? OJitFloor : (uop == 3) ? OJitCeil : (uop == 4) ? OJitTrunc : OJitNearest;
 					break;
 				default: break;
 				}
