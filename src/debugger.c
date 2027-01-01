@@ -156,7 +156,43 @@ static int type_index( hl_module *m, hl_type *t ) {
 	return (int)(t - m->code->types);
 }
 
-/* The types and debug files patches added, which the module the debugger read does not have. */
+/* Whether function `index`, still run as loaded, is at other lines than the module the debugger read says. */
+static bool lines_moved( hl_module *m, int index ) {
+	hl_code *c = m->code;
+	hl_function *f = c->functions + index;
+	if( f->debug == NULL || m->patch_owners[f->findex] != NULL ) return false;
+	if( m->rewritten_lines != NULL && m->rewritten_lines[index] ) return true;
+	for(int i=0;i<f->nops;i++) {
+		int place = f->debug[i * 2] & 0x7FFFFFFF;
+		if( place >= m->loaded_place_count || place >= c->ndebugplaces ) continue;
+		if( c->debugplaces[place].line != m->loaded_places[place].line || c->debugplaces[place].file != m->loaded_places[place].file )
+			return true;
+	}
+	return false;
+}
+
+/* The lines patches moved of functions they did not change: a count, then each function's index, opcode count and lines. */
+static void record_moved_lines( debug_record *out, hl_module *m ) {
+	bool any = m->loaded_places != NULL || m->rewritten_lines != NULL;
+	int count = 0;
+	for(int i=0;any && i<m->code->nfunctions;i++)
+		if( lines_moved(m,i) ) count++;
+	record_int(out,count);
+	for(int i=0;count > 0 && i<m->code->nfunctions;i++) {
+		hl_function *f = m->code->functions + i;
+		if( !lines_moved(m,i) ) continue;
+		record_int(out,i);
+		record_int(out,f->nops);
+		for(int opcode=0;opcode<f->nops;opcode++) {
+			int file = 0, line = 0;
+			if( !hl_function_position(m->code,f,opcode,&file,&line) ) file = line = 0;
+			record_int(out,file);
+			record_int(out,line);
+		}
+	}
+}
+
+/* The types and debug files patches added, which the module the debugger read does not have, and the lines they moved. */
 static void send_added_tables( hl_module *m ) {
 	debug_record out = {0};
 	record_int(&out,m->loaded_type_count);
@@ -204,6 +240,7 @@ static void send_added_tables( hl_module *m ) {
 	record_int(&out,m->code->ndebugfiles - m->loaded_debug_file_count);
 	for(int i=m->loaded_debug_file_count;i<m->code->ndebugfiles;i++)
 		record_text(&out,m->code->debugfiles[i],m->code->debugfiles_lens[i]);
+	record_moved_lines(&out,m);
 	send_record(&out);
 }
 
@@ -420,7 +457,7 @@ static void hl_debug_loop() {
 		client_socket = s;
 		hl_mutex_release(debug_notify_lock);
 		// HLD3 only: the debugger keeps the connection to hear of modules loaded, patched and retired, and acknowledges each.
-		send("HLD4",4);
+		send("HLD5",4);
 		send(&flags,4);
 		send(&hl_ver, 4);
 		send(&pid,4);

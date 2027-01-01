@@ -1352,6 +1352,11 @@ static void publish_patch_debug( hl_module *m, hl_patch *patch ) {
 		c->debugfiles_lens = lens;
 		c->ndebugfiles = n;
 	}
+	if( m->loaded_places == NULL && patch->debug_place_count > 0 && c->ndebugplaces > 0 ) {
+		m->loaded_places = (hl_debug_place*)hl_malloc(&c->alloc,sizeof(hl_debug_place)*c->ndebugplaces);
+		memcpy(m->loaded_places,c->debugplaces,sizeof(hl_debug_place)*c->ndebugplaces);
+		m->loaded_place_count = c->ndebugplaces;
+	}
 	if( patch->debug_place_count > c->debugplaces_capacity ) {
 		int capacity = patch->debug_place_count + patch->debug_place_count / 2;
 		hl_debug_place *places = (hl_debug_place*)hl_malloc(&c->alloc,sizeof(hl_debug_place)*capacity);
@@ -1364,7 +1369,17 @@ static void publish_patch_debug( hl_module *m, hl_patch *patch ) {
 	for(int i=0;i<patch->lines_count;i++) {
 		hl_patch_lines *lines = patch->lines + i;
 		hl_function *f = hl_module_running_function(m,lines->findex);
-		if( f && f->debug && f->nops == lines->count ) memcpy(f->debug,lines->debug,sizeof(int)*2*lines->count);
+		if( f && f->debug && f->nops == lines->count && memcmp(f->debug,lines->debug,sizeof(int)*2*lines->count) != 0 ) {
+			int index = m->functions_indexes[lines->findex];
+			if( index < c->nfunctions && f == c->functions + index ) {
+				if( m->rewritten_lines == NULL ) {
+					m->rewritten_lines = (unsigned char*)hl_malloc(&c->alloc,c->nfunctions);
+					memset(m->rewritten_lines,0,c->nfunctions);
+				}
+				m->rewritten_lines[index] = 1;
+			}
+			memcpy(f->debug,lines->debug,sizeof(int)*2*lines->count);
+		}
 	}
 }
 

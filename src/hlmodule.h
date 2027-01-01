@@ -494,6 +494,11 @@ typedef struct {
 	/* The types and debug files the module was loaded with: a debugger, which reads them from the module, is sent the ones patches added. */
 	int loaded_type_count;
 	int loaded_debug_file_count;
+	/* The places lines counted from as loaded, and by function index whether patches rewrote its rows: a debugger is sent the
+	   lines of the functions a patch moved without changing their code. Null until a patch first does either. */
+	hl_debug_place *loaded_places;
+	int loaded_place_count;
+	unsigned char *rewritten_lines;
 	void **patch_type_allocations;
 	int patch_type_allocation_count;
 	int patch_type_allocation_capacity;
