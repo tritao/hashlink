@@ -933,6 +933,7 @@ static void patch_jump_near( code_ctx *ctx, int jpos ) {
 }
 
 static void emit_cmov( code_ctx *ctx, ereg out, ereg r, int cond, emit_mode m );
+static int get_cond_jump( code_ctx *ctx );
 
 // a % INT_MIN is a itself but for INT_MIN, which gives 0. Comparing with 1 overflows for INT_MIN alone.
 static void emit_mod_int_min( code_ctx *ctx, ereg out, ereg a ) {
