@@ -757,6 +757,7 @@ bool hl_diagnostics_start( int port, bool public_bind ) {
 	diag_stopped = false;
 #ifdef HL_THREADS
 	hl_add_root(&diag_client);
+	hl_prof_prepare();
 	if( !hl_thread_start(diagnostics_loop,NULL,true) ) {
 		hl_remove_root(&diag_client);
 		hl_diag_transport_close(diag_transport); diag_transport = NULL; return false;
@@ -776,7 +777,7 @@ void hl_diagnostics_stop( void ) {
 #ifdef HL_THREADS
 	if( diag_client ) hl_diag_transport_interrupt(diag_client);
 	hl_diag_transport_wake(transport);
-	while( !diag_stopped ) hl_sys_sleep(0.01);
+	while( !diag_stopped ) hl_sys_sleep(0.001);
 	hl_remove_root(&diag_client);
 #endif
 	hl_diag_transport_close(transport);

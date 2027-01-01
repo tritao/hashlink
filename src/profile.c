@@ -232,13 +232,12 @@ static void allocation_types_reset( void ) {
 }
 
 static void profile_allocation( hl_type *type, int requested, int allocated, void *return_address ) {
-	static HL_THREAD_VAR unsigned int counter;
 	void *frames[ALLOCATION_SAMPLE_FRAMES];
 	unsigned char payload[32 + sizeof(frames)];
+	// The collector calls this for every interval-th allocation of a thread, which the sample stands for.
 	int interval = profile_allocation_interval, count = 1;
 	hl_thread_info *thread;
-	if( interval <= 0 || ++counter < (unsigned int)interval ) return;
-	counter = 0;
+	if( interval <= 0 ) return;
 	thread = hl_get_thread();
 	if( thread == NULL || !hl_prof_on ) return;
 	frames[0] = return_address;
@@ -1188,11 +1187,11 @@ void hl_profile_wait_for_start( void ) {
 }
 
 static bool configure_allocations( int interval ) {
-	extern void hl_gc_set_profile_allocation_callback( void (*callback)(hl_type*,int,int,void*) );
+	extern void hl_gc_set_profile_allocation_callback( void (*callback)(hl_type*,int,int,void*), int interval );
 	if( interval < 0 || interval > 100000000 ) return false;
 	allocation_types_reset();
 	profile_allocation_interval = interval;
-	hl_gc_set_profile_allocation_callback(interval == 0 ? NULL : profile_allocation);
+	hl_gc_set_profile_allocation_callback(interval == 0 ? NULL : profile_allocation,interval);
 	return true;
 }
 

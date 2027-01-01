@@ -424,7 +424,12 @@ typedef struct {
 } gc_tlab_used;
 typedef char gc_tlab_used_index_fits[GC_TLAB_ALL_SLOTS <= 65536 ? 1 : -1];
 #	define GC_TLAB_USED(th)	((gc_tlab_used*)(GC_TLAB_FREES(th) + 1))
-#	define GC_TLAB_BYTES	(GC_TLAB_ALL_SLOTS * (sizeof(gc_tlab_slot) + sizeof(gc_tlab_stash*)) + sizeof(gc_free_batch) + sizeof(gc_tlab_used))
+#	define GC_TLAB_STATE_BYTES	(GC_TLAB_ALL_SLOTS * (sizeof(gc_tlab_slot) + sizeof(gc_tlab_stash*)) + sizeof(gc_free_batch) + sizeof(gc_tlab_used))
+// Last in the block: how many allocations the thread makes up to and including the next one allocation profiling samples.
+// Only meaningful while a callback is installed. Compiled code counts it down too (hl_jit_alloc_data.sample_offset).
+#	define GC_TLAB_SAMPLE_OFFSET	((GC_TLAB_STATE_BYTES + sizeof(int64) - 1) & ~(sizeof(int64) - 1))
+#	define GC_TLAB_SAMPLE(th)	((int64*)((unsigned char*)(th)->gc_tlab + GC_TLAB_SAMPLE_OFFSET))
+#	define GC_TLAB_BYTES	(GC_TLAB_SAMPLE_OFFSET + sizeof(int64))
 static void gc_free_batch_flush( hl_thread_info *t );
 
 static HL_INLINE void gc_tlab_note_used( hl_thread_info *t, int index ) {
@@ -898,6 +903,9 @@ HL_PRIM gc_pheader *hl_gc_get_page( void *v ) {
 
 // -------------------------  THREADS ----------------------------------------------------------
 
+// Allocation profiling samples every Nth allocation of each thread: N, or 0 while it is off.
+static volatile int gc_profile_sample_interval = 0;
+
 HL_API int hl_thread_id();
 
 HL_API void hl_register_thread( void *stack_top ) {
@@ -936,6 +944,7 @@ HL_API void hl_register_thread( void *stack_top ) {
 	gc_threads.threads = all;
 	all[gc_threads.count++] = t;
 #	ifdef GC_TLAB
+	*GC_TLAB_SAMPLE(t) = gc_profile_sample_interval;
 	// Checked again under the lock that appends: two first threads may have registered at once.
 	if( gc_threads.count == 1 && !gc_sole_tlab_disabled )
 		gc_sole_tlab_store(t->gc_tlab);
@@ -1555,9 +1564,36 @@ GC_COLD HL_PRIM void hl_gc_census_dump( const char *filename ) {
 	free(stacks);
 }
 
-HL_API void hl_gc_set_profile_allocation_callback( void (*callback)(hl_type*,int,int,void*) ) {
+// Calls `callback` for every `interval`th allocation of each thread. The others stay in the thread's buffers, without a lock.
+HL_API void hl_gc_set_profile_allocation_callback( void (*callback)(hl_type*,int,int,void*), int interval ) {
+	gc_global_lock(true);
+	gc_profile_sample_interval = callback ? interval : 0;
+#	ifdef GC_TLAB
+	// A thread allocating meanwhile may lose its own write or this one, which moves its first sample.
+	for(int i=0;i<gc_threads.count;i++)
+		*GC_TLAB_SAMPLE(gc_threads.threads[i]) = gc_profile_sample_interval;
+#	endif
 	gc_profile_allocation_callback = callback;
 	hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CALLBACK] = callback != NULL;
+	gc_global_lock(false);
+}
+
+// Counts an allocation on the full path, and says whether it is the one to sample.
+static bool gc_profile_sample_due( void ) {
+	int interval = gc_profile_sample_interval;
+#	ifdef GC_TLAB
+	hl_thread_info *t = current_thread;
+	if( t && t->gc_tlab ) {
+		int64 *left = GC_TLAB_SAMPLE(t);
+		if( --*left > 0 ) return false;
+		*left = interval;
+		return true;
+	}
+#	endif
+	static HL_THREAD_VAR int count;
+	if( ++count < interval ) return false;
+	count = 0;
+	return true;
 }
 
 // Bytes and blocks each owner class allocated since the last collection. Kept with allocation buffers or without.
@@ -1572,6 +1608,22 @@ HL_API bool hl_c_alloc_supported( void ) { return false; }
 HL_API bool hl_c_alloc_prepare(hl_type *type, hl_jit_alloc_data *data) { (void)type; (void)data; return false; }
 #endif
 #ifdef GC_TLAB
+// Whether the thread may allocate from its buffers now.
+static HL_INLINE bool gc_tlab_open( hl_thread_info *th ) {
+	if( !hl_alloc_blocked.any ) return true;
+	if( hl_alloc_blocked.why[HL_ALLOC_BLOCKED_FLAGS] | hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CENSUS]
+		| hl_alloc_blocked.why[HL_ALLOC_BLOCKED_TRACK] ) return false;
+	// A blocking thread is not waited for, so a stopping world alone does not hold it.
+	if( hl_alloc_blocked.why[HL_ALLOC_BLOCKED_WORLD] && !th->gc_blocking ) return false;
+	// Allocation profiling holds back only the allocation it samples, which takes the full path to its callback.
+	return !hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CALLBACK] || *GC_TLAB_SAMPLE(th) > 1;
+}
+
+// Counts an allocation served from the buffers towards the next sample.
+static HL_INLINE void gc_tlab_count_sample( hl_thread_info *th ) {
+	if( hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CALLBACK] ) --*GC_TLAB_SAMPLE(th);
+}
+
 // Shared policy for the ordinary allocator and its thin, ready-slot entry.
 static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 #ifdef HL_GC_LINES
@@ -1583,11 +1635,7 @@ static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 		// While a collection stops the world, a thread that allocates blocks on the slow path's lock, as compiled code's
 		// inline allocation does on the same flag, rather than at its next buffer refill. The collecting thread holds the
 		// lock and keeps its buffers.
-		if( th && th->gc_tlab && (!hl_alloc_blocked.any
-			// A blocking thread is not waited for, so a stopping world alone does not hold it.
-			|| (th->gc_blocking && !(hl_alloc_blocked.why[HL_ALLOC_BLOCKED_FLAGS] | hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CENSUS]
-				| hl_alloc_blocked.why[HL_ALLOC_BLOCKED_CALLBACK] | hl_alloc_blocked.why[HL_ALLOC_BLOCKED_TRACK])))
-		) return th;
+		if( th && th->gc_tlab && gc_tlab_open(th) ) return th;
 	}
 	return NULL;
 }
@@ -1595,6 +1643,8 @@ static HL_INLINE hl_thread_info *gc_tlab_thread( int size, int flags ) {
 // GC_JIT_INLINE_ALLOC is centralized in gc_platform.h.
 
 static void gc_tlab_describe_guards( hl_jit_alloc_data *data ) {
+	// Every descriptor comes through here: compiled code counts allocations for profiling with it.
+	data->sample_offset = (int)GC_TLAB_SAMPLE_OFFSET;
 #define ADD_GUARD(value,bits,T) { \
 	hl_jit_alloc_guard *g = &data->guards[data->nguards++]; \
 	g->address = (void*)&(value); g->mask = (bits); g->bytes = sizeof(T); }
@@ -1940,6 +1990,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 	hl_thread_info *th = oc < 0 ? NULL : gc_tlab_thread(size,flags);
 	if( th ) {
 		ptr = gc_tlab_alloc(th,size,flags,oc);
+		gc_tlab_count_sample(th);
 		gc_note_alloc_type(ptr,t,flags & PAGE_KIND_MASK);
 		return ptr;
 	}
@@ -2032,7 +2083,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 		gc_global_lock(false);
 	}
 	void (*allocation_callback)(hl_type*,int,int,void*) = gc_profile_allocation_callback;
-	if( allocation_callback ) {
+	if( allocation_callback && gc_profile_sample_due() ) {
 #if defined(HL_WIN) && !defined(__GNUC__)
 		allocation_callback(t,size,allocated,_ReturnAddress());
 #else
@@ -2063,6 +2114,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 				slot->cur = ptr + block;
 				gc_lines_mark_extent(ptr,block);
 				gc_tlab_clear(ptr,size,flags,block);
+				gc_tlab_count_sample(th);
 				gc_note_alloc_type(ptr,t,kind);
 				return ptr;
 			}
@@ -2076,6 +2128,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 					stash->next++;
 					gc_lines_mark_extent(s,block);
 					gc_tlab_clear(s,size,flags,block);
+					gc_tlab_count_sample(th);
 					gc_note_alloc_type(s,t,kind);
 					return s;
 				}
@@ -2089,6 +2142,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 			if( gc_tlab_fixed_available(slot) ) {
 				slot->cur = ptr + block;
 				gc_tlab_clear(ptr,size,flags,block);
+				gc_tlab_count_sample(th);
 				gc_note_alloc_type(ptr,t,kind);
 				return ptr;
 			}
@@ -2100,6 +2154,7 @@ void *hl_gc_alloc_gen_owner( hl_type *t, int size, int flags, void *owner ) {
 				stash->next++;
 				slot->cur = ptr + block;
 				gc_tlab_clear(ptr,size,flags,block);
+				gc_tlab_count_sample(th);
 				gc_note_alloc_type(ptr,t,kind);
 				return ptr;
 			}

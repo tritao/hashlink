@@ -118,8 +118,9 @@ static socket_t open_socket( const char *host,const char *port ) {
 	freeaddrinfo(list);return result;
 }
 static socket_t open_socket_until( const char *host,const char *port,int timeout_seconds ) {
-	double deadline=monotime()+timeout_seconds;socket_t result;
-	do{result=open_socket(host,port);if(result!=INVALID_SOCKET)return result;if(monotime()>=deadline)break;sleep_ms(100);}while(1);
+	double deadline=monotime()+timeout_seconds;socket_t result;int wait_ms=1;
+	/* The target is usually a few milliseconds from listening, when started beside this client: retry soon, then back off. */
+	do{result=open_socket(host,port);if(result!=INVALID_SOCKET)return result;if(monotime()>=deadline)break;sleep_ms(wait_ms);wait_ms=wait_ms<16?wait_ms*2:25;}while(1);
 	return INVALID_SOCKET;
 }
 static int request_service( socket_t s,unsigned char service,unsigned char type,uint32_t id,const void *body,uint32_t size,unsigned char **reply,uint32_t *reply_size ) {

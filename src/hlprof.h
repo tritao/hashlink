@@ -70,6 +70,8 @@ HL_API void hl_prof_stop( void );
    hl_prof_stats.lost_records, instead of waiting for the consumer to free a chunk. For the consumer thread itself, and
    around writes made holding a lock the consumer takes. */
 HL_API void hl_prof_no_wait( bool on );
+/* Called before the threads a session will find are started, when one may be opened later. */
+HL_API void hl_prof_prepare( void );
 /* False within hl_prof_no_wait on the calling thread. Such a section records no calls, instrumented or hooked: one that
    lost its ENTER or EXIT to a full pool would unpair the thread's calls. A call must not span its start or end. */
 HL_API bool hl_prof_may_wait( void );

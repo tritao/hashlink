@@ -776,6 +776,7 @@ typedef struct {
 	hl_type *type;
 	hl_runtime_obj *runtime; // NULL for a fixed primitive box.
 	int tls_offset, slot_offset, block;
+	int sample_offset; // in gc_tlab: the int64 countdown to the next allocation profiling sample
 	int line_bitmap_bytes; // >0 on a line page: offset of `ends` bitmap from 64 KB page base (`starts` is at base).
 	hl_jit_alloc_guard guards[8];
 	int nguards;

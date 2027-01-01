@@ -1560,10 +1560,38 @@ static void alloc_patch(code_ctx *ctx, int pos) {
 	int delta = byte_count(ctx->code) - (pos + 4);
 	memcpy(byte_addr(ctx->code,pos),&delta,4);
 }
+// The checks between the guards and taking the block: leaves the buffers in R11 and the block's end in dst.
+static void emit_alloc_slot(code_ctx *ctx, ereg dst, hl_jit_alloc_data *data, int *refs, int *nrefs, bool sampling ) {
+	// Object layouts keep lazy prototype initialization; primitive boxes need no prototype.
+	if(data->runtime) {
+		emit_ext(ctx,_MOV,RTMP,VAL_CONST,M_PTR,(int_val)&data->runtime->allocation_ready);
+		emit_mov(ctx,RTMP,MK_ADDR(R11,0),M_UI8);
+		EMIT(_CMP,RTMP,MK_CONST(0),M_PTR); refs[(*nrefs)++] = alloc_branch(ctx,JEq);
+	}
+	emit_ext(ctx,_MOV,RTMP,VAL_CONST,M_PTR,data->tls_offset);
+	B(0x64); emit_mov(ctx,RTMP,MK_ADDR(R11,0),M_PTR);
+	EMIT(_CMP,RTMP,MK_CONST(0),M_PTR); refs[(*nrefs)++] = alloc_branch(ctx,JEq);
+	emit_mov(ctx,RTMP,MK_ADDR(R11,(int)offsetof(hl_thread_info,gc_tlab)),M_PTR);
+	EMIT(_CMP,RTMP,MK_CONST(0),M_PTR); refs[(*nrefs)++] = alloc_branch(ctx,JEq);
+	if( sampling ) {
+		// cmp qword [r11+sample_offset], 1: the allocation due to be sampled takes the slow call.
+		B(0x49); B(0x83); B(0xBB); W(data->sample_offset); B(1);
+		refs[(*nrefs)++] = alloc_branch(ctx,JSLte);
+	}
+	// An empty slot has cur == end == NULL, so the limit check below also rejects it.
+	emit_mov(ctx,dst,MK_ADDR(R11,data->slot_offset),M_PTR);
+	EMIT(ADD,dst,MK_CONST(data->block),M_PTR);
+	EMIT(_CMP,dst,MK_ADDR(R11,data->slot_offset+HL_WSIZE),M_PTR);
+	refs[(*nrefs)++] = alloc_branch(ctx,JUGt);
+}
+
 static void emit_small_alloc(code_ctx *ctx, ereg out, hl_jit_alloc_data *data, int initialized ) {
 	ereg dst = IS_REG(out) ? out : R(RAX);
 	bool save_rax = !IS_REG(out);
 	int refs[16], nrefs = 0;
+	// Under allocation profiling the one guard fails, and an out-of-line copy of the checks counts the allocation.
+	bool can_sample = data->nguards == 1 && data->guards[0].address == (void*)&hl_alloc_blocked;
+	int sample_ref = 0;
 	if(save_rax) EMIT(_PUSH,R(RAX),UNUSED,M_PTR);
 	for(int i=0;i<data->nguards;i++) {
 		hl_jit_alloc_guard *guard = data->guards+i;
@@ -1571,24 +1599,13 @@ static void emit_small_alloc(code_ctx *ctx, ereg out, hl_jit_alloc_data *data, i
 		emit_mov(ctx,RTMP,MK_ADDR(R11,0),guard->bytes == 1 ? M_UI8 : guard->bytes == 4 ? M_I32 : M_PTR);
 		if(guard->mask != ~(uint64)0) EMIT(AND,RTMP,MK_CONST((int)guard->mask),M_PTR);
 		EMIT(_CMP,RTMP,MK_CONST(0),M_PTR);
-		refs[nrefs++] = alloc_branch(ctx,JNeq);
+		if( can_sample )
+			sample_ref = alloc_branch(ctx,JNeq);
+		else
+			refs[nrefs++] = alloc_branch(ctx,JNeq);
 	}
-	// Object layouts keep lazy prototype initialization; primitive boxes need no prototype.
-	if(data->runtime) {
-		emit_ext(ctx,_MOV,RTMP,VAL_CONST,M_PTR,(int_val)&data->runtime->allocation_ready);
-		emit_mov(ctx,RTMP,MK_ADDR(R11,0),M_UI8);
-		EMIT(_CMP,RTMP,MK_CONST(0),M_PTR); refs[nrefs++] = alloc_branch(ctx,JEq);
-	}
-	emit_ext(ctx,_MOV,RTMP,VAL_CONST,M_PTR,data->tls_offset);
-	B(0x64); emit_mov(ctx,RTMP,MK_ADDR(R11,0),M_PTR);
-	EMIT(_CMP,RTMP,MK_CONST(0),M_PTR); refs[nrefs++] = alloc_branch(ctx,JEq);
-	emit_mov(ctx,RTMP,MK_ADDR(R11,(int)offsetof(hl_thread_info,gc_tlab)),M_PTR);
-	EMIT(_CMP,RTMP,MK_CONST(0),M_PTR); refs[nrefs++] = alloc_branch(ctx,JEq);
-	// An empty slot has cur == end == NULL, so the limit check below also rejects it.
-	emit_mov(ctx,dst,MK_ADDR(R11,data->slot_offset),M_PTR);
-	EMIT(ADD,dst,MK_CONST(data->block),M_PTR);
-	EMIT(_CMP,dst,MK_ADDR(R11,data->slot_offset+HL_WSIZE),M_PTR);
-	refs[nrefs++] = alloc_branch(ctx,JUGt);
+	emit_alloc_slot(ctx,dst,data,refs,&nrefs,false);
+	int take = byte_count(ctx->code);
 	emit_mov(ctx,MK_ADDR(R11,data->slot_offset),dst,M_PTR);
 	EMIT(SUB,dst,MK_CONST(data->block),M_PTR);
 	if(data->line_bitmap_bytes) {
@@ -1673,6 +1690,19 @@ static void emit_small_alloc(code_ctx *ctx, ereg out, hl_jit_alloc_data *data, i
 	emit_ext(ctx,_MOV,RTMP,VAL_CONST,M_PTR,(int_val)data->type);
 	emit_mov(ctx,MK_ADDR(REG_REG(dst),0),RTMP,M_PTR);
 	int done = alloc_branch(ctx,JAlways);
+	if( can_sample ) {
+		alloc_patch(ctx,sample_ref);
+		// R11 still holds the guard's value: only the allocation callback blocking is counted here.
+		hl_alloc_block_state sampling = {{0}};
+		sampling.why[HL_ALLOC_BLOCKED_CALLBACK] = 1;
+		EMIT(_CMP,RTMP,MK_CONST((int)sampling.any),M_PTR); refs[nrefs++] = alloc_branch(ctx,JNeq);
+		emit_alloc_slot(ctx,dst,data,refs,&nrefs,true);
+		// dec qword [r11+sample_offset], then take the block as above.
+		B(0x49); B(0xFF); B(0x8B); W(data->sample_offset);
+		B(0xE9);
+		int back = byte_count(ctx->code);
+		W(take - (back + 4));
+	}
 	for(int i=0;i<nrefs;i++) alloc_patch(ctx,refs[i]);
 	// The failed bump can leave an address in a free block; it is not a GC root.
 	emit_mov(ctx,dst,MK_CONST(0),M_PTR);

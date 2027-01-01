@@ -940,6 +940,12 @@ static void process_barrier_init( void ) {
 #endif
 }
 
+/* Linux registers a process with one thread at once, and one with more only after an RCU grace period, 10 to 20 ms: a
+   program that may be profiled registers before it starts threads, so that its first session does not wait. */
+HL_PRIM void hl_prof_prepare( void ) {
+	process_barrier_init();
+}
+
 static void process_barrier( void ) {
 #ifdef HL_WIN
 	FlushProcessWriteBuffers();
