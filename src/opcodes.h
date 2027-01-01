@@ -175,6 +175,10 @@ OP_BEGIN
 	OP(OFloatUnary,R,R,C)
 	// Checked span element load: p1 = span[idx], p2 = span, p3 = idx, extra = kind (0 elem, 1 u8, 2 i8, 3 u16, 4 i16).
 	OP(OSpanGet,R,AR,4)
+	// Bit-level reinterpretation: p1 = bitcast(p2), supporting F64 <-> I64 and F32 <-> I32.
+	OP(OBitCast,R,R,X)
+	// Typed array allocation: p1 = hl_alloc_array(&code->types[p2], p3).
+	OP(OAllocArray,R,G,R)
 	// --
 	OP(OLast,X,X,X)
 OP_END

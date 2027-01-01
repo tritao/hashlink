@@ -1318,6 +1318,25 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			if( d != out ) emit_mov(ctx,out,d,mode);
 		}
 		return;
+	case OJitBitCast:
+		{
+			bool to_xmm = IS_FLOAT(mode);
+			bool is64 = (mode == M_F64 || mode == M_PTR);
+			emit_mode src_mode = is64 ? (to_xmm ? M_PTR : M_F64) : (to_xmm ? M_I32 : M_F32);
+			ereg d = IS_REG(out) ? out : get_tmp(mode);
+			ereg s = IS_REG(a) ? a : get_tmp(src_mode);
+			if( s != a ) emit_mov(ctx, s, a, src_mode);
+			int xmm = to_xmm ? (REG_REG(d) - 64) : (REG_REG(s) - 64);
+			int gpr = to_xmm ? REG_REG(s) : REG_REG(d);
+			B(0x66);
+			int rex = 0x40 | (is64 ? 8 : 0) | ((xmm & 8) ? 4 : 0) | ((gpr & 8) ? 1 : 0);
+			if( rex != 0x40 ) B(rex);
+			B(0x0F);
+			B(to_xmm ? 0x6E : 0x7E);
+			MOD_RM(3, xmm, gpr);
+			if( d != out ) emit_mov(ctx, out, d, mode);
+		}
+		return;
 	case ONeg:
 		if( IS_FLOAT(mode) ) {
 			if( cpu_avx ) {

@@ -646,6 +646,12 @@ static bool validate_function( hl_module *m, hl_patch *patch, patch_layout *layo
 		case OSpanGet:
 			if(op->operand_count!=4||!valid_reg(f,p[0])||!valid_reg(f,p[1])||!valid_reg(f,p[2])||p[3]<0||p[3]>4){*error="Invalid span get";return false;}
 			break;
+		case OBitCast:
+			if(!valid_reg(f,p[0])||!valid_reg(f,p[1])){*error="Invalid bitcast";return false;}
+			break;
+		case OAllocArray:
+			if(!valid_reg(f,p[0])||p[1]<0||p[1]>=type_count||!valid_reg(f,p[2])||patch_type_kind(m,patch,f->registers[p[0]])!=HARRAY||patch_type_kind(m,patch,f->registers[p[2]])!=HI32){*error="Invalid array allocation";return false;}
+			break;
 		case OArraySize:
 			if(!valid_reg(f,p[0])||!valid_reg(f,p[1])){*error="Invalid array size";return false;}
 			break;

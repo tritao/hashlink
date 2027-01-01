@@ -1011,7 +1011,9 @@ static ereg emit_call_fid( emit_ctx *ctx, int findex, ereg *args, int nargs, emi
 	return mode == M_VOID ? UNUSED : new_value(ctx);
 }
 
-#include "jit_intrinsics.h"
+#if defined(__x86_64__) || defined(_M_X64)
+bool hl_jit_has_sse41(void);
+#endif
 #include "hlprof.h"
 
 /* The probes an instrumented build calls (see IrInstrumentation in Haxeon): void natives that record only while a
@@ -1066,42 +1068,6 @@ static void emit_call_fun( emit_ctx *ctx, vreg *dst, int findex, int count, int 
 			ereg type = LOAD_MEM_PTR(args[0], (int)offsetof(vdynamic,t));
 			STORE(dst, LOAD_MEM(type, (int)offsetof(hl_type,class_id), &hlt_i32));
 			return;
-		}
-		if( ctx->jit->cfg.fp_intrinsics ) {
-		const jit_intrinsic_entry *intrinsic = jit_intrinsic_lookup(m->code->natives + fid - m->code->nfunctions);
-		if( intrinsic && count == intrinsic->nargs && hl_type_mode(dst->t) == intrinsic->result ) {
-			ereg value;
-			switch( intrinsic->intrinsic ) {
-			case INTR_SQRT:
-				value = emit_gen_ext(ctx, UNOP, args[0], UNUSED, M_F64, OJitSqrt);
-				break;
-			case INTR_ABS:
-				value = emit_gen_ext(ctx, UNOP, args[0], UNUSED, M_F64, OJitAbs);
-				break;
-			case INTR_SPAN_GET:
-				value = emit_gen_ext(ctx, BINOP, args[0], args[1], intrinsic->result, OJitSpanGet);
-				break;
-			case INTR_SPAN_GET_U8:
-				value = emit_gen_ext(ctx, BINOP, args[0], args[1], M_I32, OJitSpanGetU8);
-				break;
-			case INTR_SPAN_GET_I8:
-				value = emit_gen_ext(ctx, BINOP, args[0], args[1], M_I32, OJitSpanGetI8);
-				break;
-			case INTR_SPAN_GET_U16:
-				value = emit_gen_ext(ctx, BINOP, args[0], args[1], M_I32, OJitSpanGetU16);
-				break;
-			case INTR_SPAN_GET_I16:
-				value = emit_gen_ext(ctx, BINOP, args[0], args[1], M_I32, OJitSpanGetI16);
-				break;
-			case INTR_FLOOR: case INTR_CEIL:
-				value = emit_gen_ext(ctx, UNOP, args[0], UNUSED, M_F64, intrinsic->intrinsic == INTR_FLOOR ? OJitFloor : OJitCeil);
-				value = emit_gen_ext(ctx, CONV, value, UNUSED, M_I32, M_F64);
-				break;
-			default: jit_assert(); value = UNUSED; break;
-			}
-			STORE(dst,value);
-			return;
-		}
 		}
 		STORE(dst, emit_native_call(ctx, m->functions_ptrs[findex], args, count, dst->t));
 	} else {
@@ -3149,6 +3115,24 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 				if( kind < 1 || kind > 4 ) jit_assert();
 				STORE(dst, emit_native_call(ctx, span_ops[kind - 1], args, 2, &hlt_i32));
 			}
+		}
+		break;
+	case OBitCast:
+		// Bit-level reinterpretation: F64 <-> I64 (64-bit), F32 <-> I32 (32-bit).
+		{
+			emit_mode dm = hl_type_mode(dst->t);
+			emit_mode sm = hl_type_mode(ra->t);
+			bool valid = (dm == M_F64 && sm == M_PTR) || (dm == M_PTR && sm == M_F64)
+				|| (dm == M_F32 && sm == M_I32) || (dm == M_I32 && sm == M_F32);
+			if( !valid ) jit_assert();
+			STORE(dst, emit_gen_ext(ctx, UNOP, LOAD(ra), UNUSED, dm, OJitBitCast));
+		}
+		break;
+	case OAllocArray:
+		// Typed array allocation: p1 = hl_alloc_array(&code->types[p2], p3).
+		{
+			ereg args[2] = { LOAD_CONST_PTR(m->code->types + o->p2), LOAD(rb) };
+			STORE(dst, emit_native_call(ctx, hl_alloc_array, args, 2, dst->t));
 		}
 		break;
 	case OArraySize:

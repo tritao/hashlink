@@ -42,6 +42,7 @@
 #define OJitArrayCheck 0x7E16
 #define OJitArrayGetUnchecked 0x7E17
 #define OJitSelect 0x7E18
+#define OJitBitCast 0x7E19
 #define OJitSqrt	0x7E00
 #define OJitAbs	0x7E01
 #define OJitFloor	0x7E02

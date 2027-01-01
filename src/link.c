@@ -1977,6 +1977,7 @@ static void read_opcode( link_ctx *L, link_section *s, hl_opcode *o, hl_alloc *f
 	case OBytes: o->p2 = map_local(L, s->bmap, s->nbytes, o->p2, "invalid bytes index"); break;
 	case OString: o->p2 = map_local(L, s->smap, s->nstrings, o->p2, "invalid string index"); break;
 	case OType: o->p2 = map_local(L, s->tmap, s->ntimports + s->ntypes, o->p2, "invalid type index"); break;
+	case OAllocArray: o->p2 = map_local(L, s->tmap, s->ntimports + s->ntypes, o->p2, "invalid type index"); break;
 	case OCall0: case OCall1: case OCall2: case OCall3: case OCall4: case OCallN: case OStaticClosure: case OInstanceClosure:
 		o->p2 = map_function(L, s, o->p2);
 		break;

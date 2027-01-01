@@ -1113,6 +1113,11 @@ static int hash_fun( hl_code_hash *h, hl_function *f ) {
 			H32(o->p1);
 			HTYPE(c->types + o->p2);
 			break;
+		case OAllocArray:
+			H32(o->p1);
+			HTYPE(c->types + o->p2);
+			H32(o->p3);
+			break;
 		case OCall0:
 			H32(o->p1);
 			HFUN(o->p2);

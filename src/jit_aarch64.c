@@ -1236,6 +1236,31 @@ static bool emit_fused_mul_add( code_ctx *ctx, int cur_pos ) {
 #endif
 
 static void emit_unop( code_ctx *ctx, int op, ereg out_e, ereg a_e, emit_mode mode ) {
+	if( op == OJitBitCast ) {
+		bool to_fp = is_fp_mode(mode);
+		bool is64 = (mode == M_F64 || mode == M_PTR);
+		int sf = is64 ? 1 : 0;
+		int type = is64 ? 1 : 0;
+		if( to_fp ) {
+			emit_mode src_mode = is64 ? M_PTR : M_I32;
+			bool out_to_mem = (REG_KIND(out_e) != R_REG);
+			Arm64FpReg dst = out_to_mem ? (Arm64FpReg)31 : fpr_id(out_e);
+			Arm64Reg src = materialize_gpr(ctx, a_e, src_mode, ARM_TMP1);
+			// FMOV Dd, Xn (sf=1,type=1,opc=7) / FMOV Sd, Wn (sf=0,type=0,opc=7)
+			encode_int_fcvt(ctx, sf, 0, type, 0, 7, src, dst);
+			if( out_to_mem )
+				emit_ld_st(ctx, false, mode, dst, gpr_id(out_e), REG_VALUE(out_e));
+		} else {
+			emit_mode src_mode = is64 ? M_F64 : M_F32;
+			Arm64Reg dst = (REG_KIND(out_e) == R_REG) ? gpr_id(out_e) : ARM_TMP1;
+			Arm64FpReg src = materialize_fpr(ctx, a_e, src_mode, (Arm64FpReg)29);
+			// FMOV Xd, Dn (sf=1,type=1,opc=6) / FMOV Wd, Sn (sf=0,type=0,opc=6)
+			encode_fcvt_int(ctx, sf, 0, type, 0, 6, src, dst);
+			if( REG_KIND(out_e) != R_REG )
+				emit_ld_st(ctx, false, mode, dst, gpr_id(out_e), REG_VALUE(out_e));
+		}
+		return;
+	}
 	if( is_fp_mode(mode) ) {
 		bool out_to_mem = (REG_KIND(out_e) != R_REG);
 		Arm64FpReg out = out_to_mem ? (Arm64FpReg)31 : fpr_id(out_e);
