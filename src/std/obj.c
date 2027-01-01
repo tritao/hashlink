@@ -202,10 +202,7 @@ static void hl_cache_reserve( int count ) {
 }
 
 void hl_cache_init() {
-#	ifdef HL_THREADS
-	hl_add_root(&hl_cache_lock);
-#	endif
-	hl_cache_lock = hl_mutex_alloc(false);
+	hl_cache_lock = hl_mutex_alloc_raw(false);
 }
 
 HL_PRIM int hl_hash( vbyte *b ) {
@@ -302,9 +299,8 @@ HL_PRIM void hl_cache_free() {
 	free(hl_cache);
 	hl_cache = NULL;
 	hl_cache_count = hl_cache_size = 0;
-	hl_mutex_free(hl_cache_lock);
+	hl_mutex_free_raw(hl_cache_lock);
 	hl_cache_lock = NULL;
-	hl_remove_root(&hl_cache_lock);
 }
 
 HL_PRIM hl_obj_field *hl_obj_field_fetch( hl_type *t, int fid ) {

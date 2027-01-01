@@ -938,10 +938,12 @@ HL_API void hl_register_thread( void *stack_top );
 HL_API void hl_unregister_thread( void );
 
 HL_API hl_mutex *hl_mutex_alloc( bool gc_thread );
+HL_API hl_mutex *hl_mutex_alloc_raw( bool gc_thread );
 HL_API void hl_mutex_acquire( hl_mutex *l );
 HL_API bool hl_mutex_try_acquire( hl_mutex *l );
 HL_API void hl_mutex_release( hl_mutex *l );
 HL_API void hl_mutex_free( hl_mutex *l );
+HL_API void hl_mutex_free_raw( hl_mutex *l );
 
 HL_API hl_semaphore *hl_semaphore_alloc(int value);
 HL_API void hl_semaphore_acquire(hl_semaphore *sem);

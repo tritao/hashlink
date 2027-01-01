@@ -122,18 +122,18 @@ struct _hl_tls {
 
 // ----------------- ALLOC
 
-HL_PRIM hl_mutex *hl_mutex_alloc( bool gc_thread ) {
+static hl_mutex *hl_mutex_init_mem( hl_mutex *l, bool gc_thread ) {
 #	if !defined(HL_THREADS)
+	(void)l;
+	(void)gc_thread;
 	static struct _hl_mutex null_mutex = {0};
 	return (hl_mutex*)&null_mutex;
 #	elif defined(HL_WIN)
-	hl_mutex *l = (hl_mutex*)hl_gc_alloc_finalizer(sizeof(hl_mutex));
 	l->free = hl_mutex_free;
 	l->is_gc = gc_thread;
 	InitializeCriticalSection(&l->cs);
 	return l;
 #	else
-	hl_mutex *l = (hl_mutex*)hl_gc_alloc_finalizer(sizeof(hl_mutex));
 	l->free = hl_mutex_free;
 	l->is_gc = gc_thread;
 	pthread_mutexattr_t a;
@@ -142,6 +142,25 @@ HL_PRIM hl_mutex *hl_mutex_alloc( bool gc_thread ) {
 	pthread_mutex_init(&l->lock,&a);
 	pthread_mutexattr_destroy(&a);
 	return l;
+#	endif
+}
+
+HL_PRIM hl_mutex *hl_mutex_alloc( bool gc_thread ) {
+#	if !defined(HL_THREADS)
+	return hl_mutex_init_mem(NULL, gc_thread);
+#	else
+	hl_mutex *l = (hl_mutex*)hl_gc_alloc_finalizer(sizeof(hl_mutex));
+	return hl_mutex_init_mem(l, gc_thread);
+#	endif
+}
+
+HL_API hl_mutex *hl_mutex_alloc_raw( bool gc_thread ) {
+#	if !defined(HL_THREADS)
+	return hl_mutex_init_mem(NULL, gc_thread);
+#	else
+	hl_mutex *l = (hl_mutex*)malloc(sizeof(hl_mutex));
+	if( !l ) hl_fatal("Out of memory");
+	return hl_mutex_init_mem(l, gc_thread);
 #	endif
 }
 
@@ -189,6 +208,17 @@ HL_PRIM void hl_mutex_free( hl_mutex *l ) {
 		pthread_mutex_destroy(&l->lock);
 		l->free = NULL;
 	}
+#	endif
+}
+
+HL_API void hl_mutex_free_raw( hl_mutex *l ) {
+#	if defined(HL_THREADS)
+	if( l ) {
+		hl_mutex_free(l);
+		free(l);
+	}
+#	else
+	(void)l;
 #	endif
 }
 
