@@ -2165,6 +2165,15 @@ static bool codegen_function_pass( jit_ctx *jit ) {
 		case BINOP:
 			if( e->size_offs >= OJitArrayGet && e->size_offs <= OJitArrayGetUnchecked )
 				emit_array_or_span_op(ctx, e->size_offs, out, e->a, e->b, e->mode);
+			else if( e->size_offs == OJitSelect ) {
+				ArmCondition cond = get_cond_jump(ctx);
+				int sf = sf_for(e->mode);
+				Arm64Reg dst = (REG_KIND(out) == R_REG) ? gpr_id(out) : ARM_TMP3;
+				Arm64Reg ta = materialize_gpr(ctx, e->a, e->mode, ARM_TMP1);
+				Arm64Reg fb = materialize_gpr_ex(ctx, e->b, e->mode, ARM_TMP2, ta);
+				encode_cond_select(ctx, sf, 0, dst, cond, 0, ta, fb);
+				if( REG_KIND(out) != R_REG ) emit_mov(ctx, out, R(ARM_TMP3), e->mode);
+			}
 #ifdef HL_JIT_FP_CONTRACT
 			else if( emit_fused_mul_add(ctx, cur_pos) )
 			{

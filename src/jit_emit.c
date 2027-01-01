@@ -22,6 +22,7 @@
 #include <hlmodule.h>
 #include <jit.h>
 #include <setjmp.h>
+#include <math.h>
 #include "data_struct.h"
 
 // Whether an opcode writes its first operand: catch slots track the registers a try region writes.
@@ -29,10 +30,27 @@
 #define OP_BEGIN static const bool op_writes_first[] = {
 #define OP_END };
 #include "opcodes.h"
-#define OP(_,_a,_b,_c) ((_a) | (((_b)&0xFF) << 8) | (((_c)&0xFF) << 16)),
-#define OP_BEGIN static const int op_operand_fmt[] = {
-#define OP_END };
-#include "opcodes.h"
+
+static double hl_jit_f64_sqrt( double x ) { return sqrt(x); }
+static double hl_jit_f64_abs( double x ) { return fabs(x); }
+static double hl_jit_f64_floor( double x ) { return floor(x); }
+static double hl_jit_f64_ceil( double x ) { return ceil(x); }
+static double hl_jit_f64_trunc( double x ) { return trunc(x); }
+static double hl_jit_f64_nearest( double x ) { return nearbyint(x); }
+static float hl_jit_f32_sqrt( float x ) { return sqrtf(x); }
+static float hl_jit_f32_abs( float x ) { return fabsf(x); }
+static float hl_jit_f32_floor( float x ) { return floorf(x); }
+static float hl_jit_f32_ceil( float x ) { return ceilf(x); }
+static float hl_jit_f32_trunc( float x ) { return truncf(x); }
+static float hl_jit_f32_nearest( float x ) { return nearbyintf(x); }
+static void hl_jit_span_check( vspan *s, int index ) {
+	if( (unsigned)index >= (unsigned)s->length )
+		hl_error("Array out of bounds");
+}
+static int hl_jit_span_get_u8( vspan *s, int index ) { hl_jit_span_check(s, index); return ((unsigned char*)s->base)[index]; }
+static int hl_jit_span_get_i8( vspan *s, int index ) { hl_jit_span_check(s, index); return ((signed char*)s->base)[index]; }
+static int hl_jit_span_get_u16( vspan *s, int index ) { hl_jit_span_check(s, index); return ((unsigned short*)s->base)[index]; }
+static int hl_jit_span_get_i16( vspan *s, int index ) { hl_jit_span_check(s, index); return ((short*)s->base)[index]; }
 
 //#define EMIT_DEBUG
 
@@ -1757,190 +1775,6 @@ static void emit_null_checks( emit_ctx *ctx ) {
 	}
 }
 
-
-static void mark_reg_if_valid( unsigned char *slot_bad, int nregs, int r ) {
-	if( r >= 0 && r < nregs ) slot_bad[r] = 1;
-}
-
-static void mark_op_regs_bad( hl_opcode *o, unsigned char *slot_bad, int nregs ) {
-	int fmt = op_operand_fmt[o->op];
-	int a = fmt & 0xFF, b = (fmt >> 8) & 0xFF, c = (fmt >> 16) & 0xFF;
-	if( a == 1 || a == 2 ) mark_reg_if_valid(slot_bad, nregs, o->p1);
-	if( b == 1 || b == 2 ) mark_reg_if_valid(slot_bad, nregs, o->p2);
-	if( c == 1 || c == 2 ) mark_reg_if_valid(slot_bad, nregs, o->p3);
-	switch( o->op ) {
-	case ORefOffset:
-		mark_reg_if_valid(slot_bad, nregs, o->p3);
-		break;
-	case OStructGet:
-	case OStructSet:
-	case OEnumField:
-		mark_reg_if_valid(slot_bad, nregs, o->p2);
-		break;
-	case OCall2:
-		mark_reg_if_valid(slot_bad, nregs, o->p3);
-		mark_reg_if_valid(slot_bad, nregs, (int)(int_val)o->extra);
-		break;
-	case OSelect:
-		mark_reg_if_valid(slot_bad, nregs, o->p2);
-		mark_reg_if_valid(slot_bad, nregs, o->p3);
-		mark_reg_if_valid(slot_bad, nregs, (int)(int_val)o->extra);
-		break;
-	case OCall3:
-		mark_reg_if_valid(slot_bad, nregs, o->p3);
-		mark_reg_if_valid(slot_bad, nregs, o->extra[0]);
-		mark_reg_if_valid(slot_bad, nregs, o->extra[1]);
-		break;
-	case OCall4:
-		mark_reg_if_valid(slot_bad, nregs, o->p3);
-		mark_reg_if_valid(slot_bad, nregs, o->extra[0]);
-		mark_reg_if_valid(slot_bad, nregs, o->extra[1]);
-		mark_reg_if_valid(slot_bad, nregs, o->extra[2]);
-		break;
-	case OCallClosure:
-		mark_reg_if_valid(slot_bad, nregs, o->p2);
-		// fallthrough
-	case OCallN:
-	case OCallMethod:
-	case OCallThis:
-	case OMakeEnum:
-		for(int k=0;k<o->p3;k++)
-			mark_reg_if_valid(slot_bad, nregs, o->extra[k]);
-		break;
-	default:
-		break;
-	}
-}
-
-/*
- * Detect straight-line unchecked array element accesses emitted as:
- *   ORefData slot, arr ; ORefOffset slot, slot, idx ; OUnref dst, slot  (kind 1)
- *   ORefData slot, arr ; ORefOffset slot, slot, idx ; OSetref slot, val (kind 2)
- * Only fuses when neither interior op is a jump target and `slot` has no reads
- * or writes outside its matched triples, so eliding the intermediate HREF vreg
- * is observationally identical across arbitrary CFGs.
- */
-static unsigned char *scan_fused_array_refs( emit_ctx *ctx, hl_function *f, int nargs ) {
-	if( ctx->mod->debug || f->nops < 3 ) return NULL;
-	bool has_refdata = false;
-	for(int i=0;i<f->nops;i++) {
-		if( f->ops[i].op == ORefData ) { has_refdata = true; break; }
-	}
-	if( !has_refdata ) return NULL;
-
-	unsigned char *jump_target = (unsigned char*)hl_zalloc(&ctx->jit->falloc, f->nops);
-	unsigned char *triple_head = (unsigned char*)hl_zalloc(&ctx->jit->falloc, f->nops);
-	unsigned char *slot_bad = (unsigned char*)hl_zalloc(&ctx->jit->falloc, f->nregs);
-
-	for(int r=0;r<f->nregs;r++) {
-		if( r < nargs || R(r)->referenced || f->regs[r]->kind != HREF || f->regs[r]->tparam == NULL )
-			slot_bad[r] = 1;
-	}
-	for(int i=0;i<f->nops;i++) {
-		hl_opcode *o = f->ops + i;
-		int t = -1;
-		switch( o->op ) {
-		case OLabel:
-			jump_target[i] = 1;
-			break;
-		case OJTrue: case OJFalse: case OJNull: case OJNotNull:
-		case OTrap: case OCleanupTrap:
-			t = i + 1 + o->p2;
-			if( t >= 0 && t < f->nops ) jump_target[t] = 1;
-			break;
-		case OJSLt: case OJSGte: case OJSGt: case OJSLte:
-		case OJULt: case OJUGte: case OJNotLt: case OJNotGte:
-		case OJEq: case OJNotEq:
-			t = i + 1 + o->p3;
-			if( t >= 0 && t < f->nops ) jump_target[t] = 1;
-			break;
-		case OJAlways:
-			t = i + 1 + o->p1;
-			if( t >= 0 && t < f->nops ) jump_target[t] = 1;
-			break;
-		case OSwitch:
-			for(int k=0;k<o->p2;k++) {
-				t = i + 1 + o->extra[k];
-				if( t >= 0 && t < f->nops ) jump_target[t] = 1;
-			}
-			break;
-		default:
-			break;
-		}
-	}
-
-	bool any = false;
-	for(int i=0;i+2<f->nops;i++) {
-		hl_opcode *o0 = f->ops + i;
-		if( o0->op != ORefData ) continue;
-		int slot = o0->p1, arr = o0->p2;
-		if( slot < 0 || slot >= f->nregs || slot_bad[slot] || arr == slot ) continue;
-		if( f->regs[arr]->kind != HARRAY ) continue;
-		if( jump_target[i + 1] || jump_target[i + 2] ) continue;
-		hl_opcode *o1 = f->ops + i + 1;
-		if( o1->op != ORefOffset || o1->p1 != slot || o1->p2 != slot || o1->p3 == slot ) continue;
-		hl_type *elem_t = f->regs[slot]->tparam;
-		int scale = hl_type_size(elem_t);
-		if( scale != 1 && scale != 2 && scale != 4 && scale != 8 ) continue;
-		hl_opcode *o2 = f->ops + i + 2;
-		if( o2->op == OUnref && o2->p2 == slot && o2->p1 != slot &&
-			hl_type_size(f->regs[o2->p1]) == scale &&
-			hl_type_mode(f->regs[o2->p1]) == hl_type_mode(elem_t) ) {
-			triple_head[i] = 1;
-			any = true;
-			i += 2;
-		} else if( o2->op == OSetref && o2->p1 == slot && o2->p2 != slot ) {
-			triple_head[i] = 2;
-			any = true;
-			i += 2;
-		}
-	}
-	if( !any ) return NULL;
-
-	for(int i=0;i<f->nops;i++) {
-		if( triple_head[i] ) {
-			hl_opcode *o2 = f->ops + i + 2;
-			mark_reg_if_valid(slot_bad, f->nregs, triple_head[i] == 1 ? o2->p1 : o2->p2);
-			i += 2;
-			continue;
-		}
-		mark_op_regs_bad(f->ops + i, slot_bad, f->nregs);
-	}
-
-	bool kept = false;
-	for(int i=0;i<f->nops;i++) {
-		if( triple_head[i] ) {
-			if( slot_bad[f->ops[i].p1] ) triple_head[i] = 0;
-			else kept = true;
-		}
-	}
-	return kept ? triple_head : NULL;
-}
-
-static void emit_fused_array_ref( emit_ctx *ctx, hl_opcode *o0, bool is_set ) {
-	hl_opcode *o1 = o0 + 1;
-	hl_opcode *o2 = o0 + 2;
-	vreg *slot = R(o0->p1);
-	vreg *arr = R(o0->p2);
-	vreg *idx = R(o1->p3);
-	hl_type *elem_t = slot->t->tparam;
-	if( !is_set ) {
-		vreg *dst = R(o2->p1);
-		if( ctx->jit->cfg.inline_arrays && (dst->t->kind == HI32 || dst->t->kind == HF32 || dst->t->kind == HF64 || hl_is_ptr(dst->t)) ) {
-			STORE(dst, emit_gen_ext(ctx, BINOP, LOAD(arr), LOAD(idx), hl_type_mode(dst->t), OJitArrayGetUnchecked));
-			return;
-		}
-		ereg data = LOAD_MEM_PTR(LOAD(arr), offsetof(varray, data));
-		ereg pos = OFFSET(data, LOAD(idx), hl_type_size(dst->t), 0);
-		STORE(dst, LOAD_MEM(pos, HL_WSIZE, dst->t));
-	} else {
-		vreg *val = R(o2->p2);
-		ereg data = LOAD_MEM_PTR(LOAD(arr), offsetof(varray, data));
-		ereg pos = OFFSET(data, LOAD(idx), hl_type_size(elem_t), 0);
-		emit_managed_store(ctx, pos, HL_WSIZE, LOAD(val), elem_t, "OSetRef");
-	}
-}
-
 void hl_emit_function( jit_ctx *jit ) {
 	emit_ctx *ctx = jit->emit;
 	hl_function *f = jit->fun;
@@ -2032,7 +1866,6 @@ void hl_emit_function( jit_ctx *jit ) {
 	while( ctx->current_assign < f->nassigns && ASSIGN_POS(f,ctx->current_assign) < 0 )
 		ctx->current_assign++;
 
-	unsigned char *fused_refs = scan_fused_array_refs(ctx, f, nargs);
 	for(int op_pos=0;op_pos<f->nops;op_pos++) {
 		ctx->op_pos = op_pos;
 		while( ctx->current_assign < f->nassigns && ASSIGN_POS(f,ctx->current_assign) < op_pos )
@@ -2056,13 +1889,6 @@ void hl_emit_function( jit_ctx *jit ) {
 				ctx->trap_count--;
 			if( ctx->mod->debug && f->ops[op_pos].op != OLabel && blocks_count(ctx->current_block->preds) > 1 )
 				emit_debug_scope_phis(ctx);
-		}
-		if( fused_refs && fused_refs[op_pos] ) {
-			emit_fused_array_ref(ctx, f->ops + op_pos, fused_refs[op_pos] == 2);
-			ctx->pos_map[op_pos + 1] = ctx->pos_map[op_pos];
-			ctx->pos_map[op_pos + 2] = ctx->pos_map[op_pos];
-			op_pos += 2;
-			continue;
 		}
 		emit_opcode(ctx,f->ops + op_pos);
 	}
@@ -3230,14 +3056,99 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 		{
 			vreg *vt = R(o->p3);
 			vreg *vf = R((int)(int_val)o->extra);
+			emit_mode mode = hl_type_mode(dst->t);
 			ereg cond = LOAD(ra);
 			ereg tval = LOAD(vt);
 			ereg fval = LOAD(vf);
-			STORE(dst, fval);
-			emit_test(ctx, cond, OJFalse);
-			int jfalse = emit_jump(ctx, true);
-			STORE(dst, emit_gen(ctx, MOV, tval, UNUSED, hl_type_mode(dst->t)));
-			patch_jump(ctx, jfalse);
+			if( mode == M_I32 || mode == M_PTR ) {
+				emit_test(ctx, cond, OJTrue);
+				STORE(dst, emit_gen_ext(ctx, BINOP, tval, fval, mode, OJitSelect));
+			} else {
+				STORE(dst, fval);
+				emit_test(ctx, cond, OJFalse);
+				int jfalse = emit_jump(ctx, true);
+				STORE(dst, emit_gen(ctx, MOV, tval, UNUSED, mode));
+				patch_jump(ctx, jfalse);
+			}
+		}
+		break;
+	case OFloatUnary:
+		// dst = op(src) where op: 0=Sqrt, 1=Abs, 2=Floor, 3=Ceil, 4=Trunc, 5=Nearest
+		{
+			int uop = o->p3;
+			bool is_f64 = (dst->t->kind == HF64);
+			if( !is_f64 && dst->t->kind != HF32 ) jit_assert();
+			if( ctx->jit->cfg.fp_intrinsics && is_f64 ) {
+				int jop = 0;
+				switch( uop ) {
+				case 0: jop = OJitSqrt; break;
+				case 1: jop = OJitAbs; break;
+				case 2:
+				case 3:
+#					if defined(__x86_64__) || defined(_M_X64)
+					if( hl_jit_has_sse41() )
+#					endif
+						jop = (uop == 2) ? OJitFloor : OJitCeil;
+					break;
+				default: break;
+				}
+				if( jop ) {
+					STORE(dst, emit_gen_ext(ctx, UNOP, LOAD(ra), UNUSED, M_F64, jop));
+					break;
+				}
+			}
+			void *fn = NULL;
+			if( is_f64 ) {
+				static void *const f64_ops[6] = {
+					(void*)hl_jit_f64_sqrt, (void*)hl_jit_f64_abs,
+					(void*)hl_jit_f64_floor, (void*)hl_jit_f64_ceil,
+					(void*)hl_jit_f64_trunc, (void*)hl_jit_f64_nearest
+				};
+				if( uop < 0 || uop > 5 ) jit_assert();
+				fn = f64_ops[uop];
+			} else {
+				static void *const f32_ops[6] = {
+					(void*)hl_jit_f32_sqrt, (void*)hl_jit_f32_abs,
+					(void*)hl_jit_f32_floor, (void*)hl_jit_f32_ceil,
+					(void*)hl_jit_f32_trunc, (void*)hl_jit_f32_nearest
+				};
+				if( uop < 0 || uop > 5 ) jit_assert();
+				fn = f32_ops[uop];
+			}
+			ereg arg = LOAD(ra);
+			STORE(dst, emit_native_call(ctx, fn, &arg, 1, dst->t));
+		}
+		break;
+	case OSpanGet:
+		// dst = span[idx] (p1=dst, p2=span, p3=idx, extra=kind: 0=elem, 1=u8, 2=i8, 3=u16, 4=i16)
+		{
+			int kind = (int)(int_val)o->extra;
+			ereg args[2] = { LOAD(ra), LOAD(rb) };
+			if( ctx->jit->cfg.fp_intrinsics ) {
+				int jop;
+				emit_mode mode = M_I32;
+				switch( kind ) {
+				case 0: jop = OJitSpanGet; mode = hl_type_mode(dst->t); break;
+				case 1: jop = OJitSpanGetU8; break;
+				case 2: jop = OJitSpanGetI8; break;
+				case 3: jop = OJitSpanGetU16; break;
+				case 4: jop = OJitSpanGetI16; break;
+				default: jit_assert(); jop = 0; break;
+				}
+				STORE(dst, emit_gen_ext(ctx, BINOP, args[0], args[1], mode, jop));
+			} else if( kind == 0 ) {
+				emit_native_call(ctx, (void*)hl_jit_span_check, args, 2, &hlt_void);
+				ereg base = LOAD_MEM_PTR(LOAD(ra), (int)offsetof(vspan, base));
+				ereg pos = OFFSET(base, LOAD(rb), hl_type_size(dst->t), 0);
+				STORE(dst, LOAD_MEM(pos, 0, dst->t));
+			} else {
+				static void *const span_ops[4] = {
+					(void*)hl_jit_span_get_u8, (void*)hl_jit_span_get_i8,
+					(void*)hl_jit_span_get_u16, (void*)hl_jit_span_get_i16
+				};
+				if( kind < 1 || kind > 4 ) jit_assert();
+				STORE(dst, emit_native_call(ctx, span_ops[kind - 1], args, 2, &hlt_i32));
+			}
 		}
 		break;
 	case OArraySize:

@@ -1169,6 +1169,37 @@ static void emit_anyop( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_
 			BREAK();
 		}
 		return;
+	case OJitSelect:
+		{
+			int cond = get_cond_jump(ctx);
+			ereg d = IS_REG(out) ? out : get_tmp(mode);
+			if( d == a ) {
+				ereg fb = b;
+				bool pushed = false;
+				if( !IS_REG(fb) ) {
+					ereg tmp = (d == RTMP) ? R(RAX) : RTMP;
+					if( d == RTMP ) { EMIT(_PUSH,R(RAX),UNUSED,M_PTR); pushed = true; }
+					emit_mov(ctx,tmp,fb,mode);
+					fb = tmp;
+				}
+				emit_cmov(ctx,d,fb,cond ^ 1,mode);
+				if( pushed ) EMIT(_POP,R(RAX),UNUSED,M_PTR);
+			} else {
+				emit_mov(ctx,d,b,mode);
+				ereg ta = a;
+				bool pushed = false;
+				if( !IS_REG(ta) ) {
+					ereg tmp = (d == RTMP) ? R(RAX) : RTMP;
+					if( d == RTMP ) { EMIT(_PUSH,R(RAX),UNUSED,M_PTR); pushed = true; }
+					emit_mov(ctx,tmp,ta,mode);
+					ta = tmp;
+				}
+				emit_cmov(ctx,d,ta,cond,mode);
+				if( pushed ) EMIT(_POP,R(RAX),UNUSED,M_PTR);
+			}
+			if( d != out ) emit_mov(ctx,out,d,mode);
+		}
+		return;
 	case OJitArrayGet:
 	case OJitArrayGetUnchecked:
 	case OJitSpanGet:

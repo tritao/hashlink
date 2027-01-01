@@ -354,6 +354,7 @@ static void dump_instr( jit_ctx *ctx, einstr *e, int cur_pos ) {
 		case OJitSpanGetI16: printf("-SpanGetI16"); break;
 		case OJitArrayCheck: printf("-ArrayCheck"); break;
 		case OJitArrayGetUnchecked: printf("-ArrayGetUnchecked"); break;
+		case OJitSelect: printf("-Select"); break;
 		case OJitSqrt: printf("-Sqrt"); break;
 		case OJitAbs: printf("-Abs"); break;
 		case OJitFloor: printf("-Floor"); break;

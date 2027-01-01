@@ -171,6 +171,10 @@ OP_BEGIN
 	OP(OSetArrayUnchecked,R_NW,R,R)
 	// Conditional value select: p1 = cond ? p3 : extra (p2 = cond).
 	OP(OSelect,R,AR,4)
+	// Unary float op: p1 = op(p2), p3 = 0 Sqrt, 1 Abs, 2 Floor, 3 Ceil, 4 Trunc, 5 Nearest.
+	OP(OFloatUnary,R,R,C)
+	// Checked span element load: p1 = span[idx], p2 = span, p3 = idx, extra = kind (0 elem, 1 u8, 2 i8, 3 u16, 4 i16).
+	OP(OSpanGet,R,AR,4)
 	// --
 	OP(OLast,X,X,X)
 OP_END

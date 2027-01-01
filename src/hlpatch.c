@@ -640,6 +640,12 @@ static bool validate_function( hl_module *m, hl_patch *patch, patch_layout *layo
 		case OSelect:
 			if(op->operand_count!=4||!valid_reg(f,p[0])||!valid_reg(f,p[1])||!valid_reg(f,p[2])||!valid_reg(f,p[3])){*error="Invalid select";return false;}
 			break;
+		case OFloatUnary:
+			if(!valid_reg(f,p[0])||!valid_reg(f,p[1])||p[2]<0||p[2]>5){*error="Invalid float unary op";return false;}
+			break;
+		case OSpanGet:
+			if(op->operand_count!=4||!valid_reg(f,p[0])||!valid_reg(f,p[1])||!valid_reg(f,p[2])||p[3]<0||p[3]>4){*error="Invalid span get";return false;}
+			break;
 		case OArraySize:
 			if(!valid_reg(f,p[0])||!valid_reg(f,p[1])){*error="Invalid array size";return false;}
 			break;
