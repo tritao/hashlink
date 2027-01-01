@@ -166,6 +166,11 @@ OP_BEGIN
 	// the global extra[2] (and for a set, the value). Get: p1 dst, p2 object; set: p1 object, p2 value.
 	OP(OStructGet,R,AR,6)
 	OP(OStructSet,R_NW,AR,6)
+	// Unchecked array element read/write: same operand layout as OGetArray/OSetArray, skipping bounds check.
+	OP(OGetArrayUnchecked,R,R,R)
+	OP(OSetArrayUnchecked,R_NW,R,R)
+	// Conditional value select: p1 = cond ? p3 : extra (p2 = cond).
+	OP(OSelect,R,AR,4)
 	// --
 	OP(OLast,X,X,X)
 OP_END

@@ -1781,6 +1781,11 @@ static void mark_op_regs_bad( hl_opcode *o, unsigned char *slot_bad, int nregs )
 		mark_reg_if_valid(slot_bad, nregs, o->p3);
 		mark_reg_if_valid(slot_bad, nregs, (int)(int_val)o->extra);
 		break;
+	case OSelect:
+		mark_reg_if_valid(slot_bad, nregs, o->p2);
+		mark_reg_if_valid(slot_bad, nregs, o->p3);
+		mark_reg_if_valid(slot_bad, nregs, (int)(int_val)o->extra);
+		break;
 	case OCall3:
 		mark_reg_if_valid(slot_bad, nregs, o->p3);
 		mark_reg_if_valid(slot_bad, nregs, o->extra[0]);
@@ -2149,13 +2154,13 @@ bool hl_emit_prepare( jit_ctx *jit, hl_module *m, jit_shared *s ) {
 				break;
 			case OJEq: case OJNotEq: case OJSLt: case OJSGte: case OJSLte: case OJSGt:
 			case OJULt: case OJUGte: case OJNotLt: case OJNotGte:
-			case ONew: case OSetField: case OGetArray: case OPrefetch:
+			case ONew: case OSetField: case OGetArray: case OGetArrayUnchecked: case OPrefetch:
 				prepare_layout(f->regs[o->p1]);
 				break;
 			case OField:
 				prepare_layout(f->regs[o->p2]);
 				break;
-			case OSetArray:
+			case OSetArray: case OSetArrayUnchecked:
 				prepare_layout(f->regs[o->p3]);
 				break;
 			case OGetThis: case OSetThis:
@@ -3173,6 +3178,65 @@ static void emit_opcode( emit_ctx *ctx, hl_opcode *o ) {
 				ereg pos = OFFSET(data, LOAD(ra), hl_type_size(rb->t), HL_WSIZE);
 				emit_managed_store(ctx,pos,0,LOAD(rb),rb->t,"OSetArray");
 			}
+		}
+		break;
+	case OGetArrayUnchecked:
+		{
+			if( ra->t->kind == HABSTRACT ) {
+				int osize;
+				bool isPtr = dst->t->kind != HOBJ && dst->t->kind != HSTRUCT;
+				if( isPtr )
+					osize = HL_WSIZE; // a pointer into the carray
+				else {
+					hl_runtime_obj *rt = hl_get_obj_rt(dst->t);
+					osize = rt->size; // a mem offset into it
+				}
+				ereg pos = (osize <= 8 && ((osize - 1) & osize) == 0) ? OFFSET(LOAD(ra), LOAD(rb), osize, 0) : OFFSET(LOAD(ra), emit_gen_ext(ctx,BINOP,LOAD(rb),MK_CONST(osize),M_I32,OMul),1,0);
+				ereg val = isPtr ? LOAD_MEM_PTR(pos,0) : pos;
+				STORE(dst, val);
+			} else {
+				if( ctx->jit->cfg.inline_arrays && (dst->t->kind == HI32 || dst->t->kind == HF32 || dst->t->kind == HF64 || hl_is_ptr(dst->t)) ) {
+					STORE(dst, emit_gen_ext(ctx, BINOP, LOAD(ra), LOAD(rb), hl_type_mode(dst->t), OJitArrayGetUnchecked));
+					break;
+				}
+				ereg data = LOAD_MEM_PTR(LOAD(ra), offsetof(varray,data));
+				ereg pos = OFFSET(data, LOAD(rb), hl_type_size(dst->t), HL_WSIZE);
+				STORE(dst, LOAD_MEM(pos,0,dst->t));
+			}
+		}
+		break;
+	case OSetArrayUnchecked:
+		{
+			if( dst->t->kind == HABSTRACT ) {
+				int osize;
+				bool isPtr = rb->t->kind != HOBJ && rb->t->kind != HSTRUCT;
+				if( isPtr ) {
+					osize = HL_WSIZE;
+				} else {
+					hl_runtime_obj *rt = hl_get_obj_rt(rb->t);
+					osize = rt->size;
+				}
+				ereg pos = (osize <= 8 && ((osize - 1) & osize) == 0) ? OFFSET(LOAD(dst), LOAD(ra), osize, 0) : OFFSET(LOAD(dst), emit_gen_ext(ctx,BINOP,LOAD(ra),MK_CONST(osize),M_I32,OMul),1,0);
+				emit_managed_copy(ctx,pos,0,LOAD(rb),0,osize,rb->t,!isPtr,"OSetArrayUnchecked");
+			} else {
+				ereg data = LOAD_MEM_PTR(LOAD(dst), offsetof(varray,data));
+				ereg pos = OFFSET(data, LOAD(ra), hl_type_size(rb->t), HL_WSIZE);
+				emit_managed_store(ctx,pos,0,LOAD(rb),rb->t,"OSetArrayUnchecked");
+			}
+		}
+		break;
+	case OSelect:
+		// dst = cond ? whenTrue : whenFalse (p1=dst, p2=cond, p3=whenTrue, extra=whenFalse)
+		{
+			vreg *vt = R(o->p3);
+			vreg *vf = R((int)(int_val)o->extra);
+			emit_test(ctx, LOAD(ra), OJFalse);
+			int jfalse = emit_jump(ctx, true);
+			STORE(dst, LOAD(vt));
+			int jend = emit_jump(ctx, false);
+			patch_jump(ctx, jfalse);
+			STORE(dst, LOAD(vf));
+			patch_jump(ctx, jend);
 		}
 		break;
 	case OArraySize:

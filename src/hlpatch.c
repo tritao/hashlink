@@ -630,10 +630,15 @@ static bool validate_function( hl_module *m, hl_patch *patch, patch_layout *layo
 			if(!valid_reg(f,p[0])||p[1]<0||!valid_reg(f,p[2])){*error="Invalid field write";return false;}
 			break;
 		case OGetArray:
+		case OGetArrayUnchecked:
 			if(!valid_reg(f,p[0])||!valid_reg(f,p[1])||!valid_reg(f,p[2])){*error="Invalid array read";return false;}
 			break;
 		case OSetArray:
+		case OSetArrayUnchecked:
 			if(!valid_reg(f,p[0])||!valid_reg(f,p[1])||!valid_reg(f,p[2])){*error="Invalid array write";return false;}
+			break;
+		case OSelect:
+			if(op->operand_count!=4||!valid_reg(f,p[0])||!valid_reg(f,p[1])||!valid_reg(f,p[2])||!valid_reg(f,p[3])){*error="Invalid select";return false;}
 			break;
 		case OArraySize:
 			if(!valid_reg(f,p[0])||!valid_reg(f,p[1])){*error="Invalid array size";return false;}
