@@ -795,30 +795,47 @@ static void gc_root_unlink( int index ) {
 	if( next >= 0 ) gc_root_previous[next] = previous;
 }
 
-HL_API void hl_add_root_owner( void *r, void *owner ) {
-	gc_global_lock(true);
-	if( gc_roots_count == gc_roots_max ) {
-		int nroots = gc_roots_max ? (gc_roots_max << 1) : 16;
-		void ***roots = (void***)malloc(sizeof(void*)*nroots);
-		void **owners = (void**)malloc(sizeof(void*)*nroots);
-		int *buckets = (int*)malloc(sizeof(int)*nroots*2);
-		int *next = (int*)malloc(sizeof(int)*nroots);
-		int *previous = (int*)malloc(sizeof(int)*nroots);
-		if( roots == NULL || owners == NULL || buckets == NULL || next == NULL || previous == NULL )
-			out_of_memory("roots");
-		memcpy(roots,gc_roots,sizeof(void*)*gc_roots_count);
-		memcpy(owners,gc_root_owners,sizeof(void*)*gc_roots_count);
-		free(gc_roots); free(gc_root_owners);
-		free(gc_root_buckets); free(gc_root_next); free(gc_root_previous);
-		gc_roots = roots; gc_root_owners = owners;
-		gc_root_buckets = buckets; gc_root_next = next; gc_root_previous = previous;
-		gc_roots_max = nroots;
-		for(int i=0;i<nroots*2;i++) buckets[i] = -1;
-		for(int i=0;i<gc_roots_count;i++) gc_root_link(i);
-	}
-	gc_roots[gc_roots_count] = (void**)r;
+/* Makes room for `count` roots. The caller holds the global lock. */
+static void gc_roots_reserve( int count ) {
+	if( count <= gc_roots_max ) return;
+	int nroots = gc_roots_max ? gc_roots_max : 16;
+	while( nroots < count ) nroots <<= 1;
+	void ***roots = (void***)malloc(sizeof(void*)*nroots);
+	void **owners = (void**)malloc(sizeof(void*)*nroots);
+	int *buckets = (int*)malloc(sizeof(int)*nroots*2);
+	int *next = (int*)malloc(sizeof(int)*nroots);
+	int *previous = (int*)malloc(sizeof(int)*nroots);
+	if( roots == NULL || owners == NULL || buckets == NULL || next == NULL || previous == NULL )
+		out_of_memory("roots");
+	memcpy(roots,gc_roots,sizeof(void*)*gc_roots_count);
+	memcpy(owners,gc_root_owners,sizeof(void*)*gc_roots_count);
+	free(gc_roots); free(gc_root_owners);
+	free(gc_root_buckets); free(gc_root_next); free(gc_root_previous);
+	gc_roots = roots; gc_root_owners = owners;
+	gc_root_buckets = buckets; gc_root_next = next; gc_root_previous = previous;
+	gc_roots_max = nroots;
+	for(int i=0;i<nroots*2;i++) buckets[i] = -1;
+	for(int i=0;i<gc_roots_count;i++) gc_root_link(i);
+}
+
+static void gc_root_push( void **r, void *owner ) {
+	gc_roots[gc_roots_count] = r;
 	gc_root_owners[gc_roots_count] = owner;
 	gc_root_link(gc_roots_count++);
+}
+
+HL_API void hl_add_root_owner( void *r, void *owner ) {
+	gc_global_lock(true);
+	gc_roots_reserve(gc_roots_count + 1);
+	gc_root_push((void**)r,owner);
+	gc_global_lock(false);
+}
+
+HL_API void hl_add_roots_owner( void **const *slots, int count, void *owner ) {
+	gc_global_lock(true);
+	gc_roots_reserve(gc_roots_count + count);
+	for(int i=0;i<count;i++)
+		gc_root_push(slots[i],owner);
 	gc_global_lock(false);
 }
 

@@ -1419,13 +1419,19 @@ static void module_init_globals( hl_module *m, int first ) {
 	for(i=0;i<code->nconstants;i++)
 		if( code->constants[i].global >= first )
 			hl_module_build_constant(m, code, code->constants + i);
+	// Registered in one call: a program has thousands of globals, each of which would otherwise take the collector's lock.
+	void ***roots = code->nglobals > first ? (void***)malloc(sizeof(void**)*(code->nglobals - first)) : NULL;
+	int nroots = 0;
+	if( code->nglobals > first && roots == NULL ) hl_fatal("Out of memory");
 	for(i=first;i<code->nglobals;i++) {
 		hl_type *t = code->globals[i];
 		void **global = (void**)(m->globals_data + m->globals_indexes[i]);
 		if( !hl_is_ptr(t) || *global != NULL ) continue;
 		if( t->kind == HFUN ) *global = null_function;
-		hl_add_root_owner(global,m);
+		roots[nroots++] = global;
 	}
+	if( nroots > 0 ) hl_add_roots_owner(roots,nroots,m);
+	free(roots);
 }
 
 /* Room for the String constants that patches add, allocated before the JIT bakes the globals' addresses into code. */
