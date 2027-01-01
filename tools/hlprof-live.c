@@ -1,7 +1,12 @@
-/* Standalone HLDI profiler client: records sessions to HLPC captures, and reports on and exports captures. */
+/* Standalone HLDI profiler client: records sessions to HLPC captures, and reports on and exports captures.
+
+   Exit status when recording: 0 the session ended with its final frame, so the capture is complete; 1 it failed (no
+   connection, refused session, capture not written); 2 bad arguments; 3 (EXIT_TRUNCATED) the session ended without its
+   final frame, because the program died or the connection dropped, so the capture was written but is partial. */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,6 +32,8 @@ typedef int socket_t;
 
 enum { SVC_PROFILE=2, P_STATUS=1, P_CONFIGURE=2, P_READ=3, P_METADATA=4 };
 enum { F_RESPONSE=1, F_ERROR=2, CAP_PROFILE=1, CAP_SYMBOLS=2 };
+/* Haxeon's ProfileCapture.TRUNCATED_STATUS. */
+enum { EXIT_TRUNCATED=3 };
 #include "../src/profile_events.h"
 #include "elf_symbols.h"
 #include "pftrace.h"
@@ -104,11 +111,19 @@ static int capture_open( capture *c,const char *path,uint32_t pid,uint32_t rate 
 static void capture_close( capture *c,uint64_t cursor,uint64_t dropped,int completed ) {
 	unsigned char end[16];if(!c->file)return;if(completed){put64(end,cursor);put64(end+8,dropped);capture_record_parts(c,3,end,16,NULL,0);}if(fclose(c->file)!=0)c->failed=1;c->file=NULL;
 }
+/* Whether the last socket call was only cut short by a signal, as Ctrl-C does while a session records. */
+static int signal_interrupted( void ) {
+#ifdef _WIN32
+	return 0;
+#else
+	return errno==EINTR;
+#endif
+}
 static int send_all( socket_t s,const void *data,size_t size ) {
-	const char *p=(const char*)data; while(size){int n=(int)send(s,p,(int)size,0);if(n<=0)return 0;p+=n;size-=n;}return 1;
+	const char *p=(const char*)data; while(size){int n=(int)send(s,p,(int)size,0);if(n<0&&signal_interrupted())continue;if(n<=0)return 0;p+=n;size-=n;}return 1;
 }
 static int recv_all( socket_t s,void *data,size_t size ) {
-	char *p=(char*)data; while(size){int n=(int)recv(s,p,(int)size,0);if(n<=0)return 0;p+=n;size-=n;}return 1;
+	char *p=(char*)data; while(size){int n=(int)recv(s,p,(int)size,0);if(n<0&&signal_interrupted())continue;if(n<=0)return 0;p+=n;size-=n;}return 1;
 }
 static socket_t open_socket( const char *host,const char *port ) {
 	struct addrinfo hints,*list=NULL,*it; socket_t result=INVALID_SOCKET;
@@ -565,6 +580,7 @@ static int record_session( socket_t sock,const char *output_path,uint32_t pid,in
 		if(stop_sent&&now>stop_deadline){fprintf(stderr,"The runtime did not end the session in time\n");break;}
 		if(interval>0&&now>=next_report){double seconds=now-last_report;printf("recorded %.1f MiB (%.1f MiB/s), %llu frames, chunks %u/%u, stalls %llu\n",raw/1048576.0,seconds>0?(raw-last_raw)/1048576.0/seconds:0.0,(unsigned long long)frames,chunks_in_use,chunk_count,(unsigned long long)stalls);fflush(stdout);last_raw=raw;last_report=now;next_report=now+interval/1000.0;}
 		FD_ZERO(&set);FD_SET(sock,&set);ready=select((int)sock+1,&set,NULL,NULL,&wait);
+		if(ready<0&&signal_interrupted())continue;
 		if(ready<0)break;if(ready==0)continue;
 		if(!recv_all(sock,header,16)){if(!stop_sent)fprintf(stderr,"Profiler target disconnected; finalizing capture\n");break;}
 		{uint32_t size=u32(header+8),flags=u16(header+2),type=header[1];
@@ -590,7 +606,7 @@ static int record_session( socket_t sock,const char *output_path,uint32_t pid,in
 	printf("recorded %.1f MiB of records in %llu frames\n",raw/1048576.0,(unsigned long long)frames);
 	if(dropped)printf("dropped %.1f MiB pushed after the size limit\n",dropped/1048576.0);
 	if(lost)fprintf(stderr,"warning: the runtime lost %llu records written while its buffers were full\n",(unsigned long long)lost);
-	code=0;
+	code=ended?0:EXIT_TRUNCATED;
 done:
 	free(payload);if(out&&fclose(out)!=0){fprintf(stderr,"Capture finalization failed\n");code=1;}
 	return code;
