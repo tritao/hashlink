@@ -81,6 +81,7 @@ int hl_module_capture_stack_from_frame( hl_module **modules, int module_count, v
 bool hl_module_patch_entry_origin_snapshot( hl_module **modules, int module_count, void *pc, void **origin );
 uchar *hl_module_resolve_symbol_full( void *addr, uchar *out, int *outSize, int **r_debug_addr, int *r_position );
 bool hl_module_is_jit_code( void *addr );
+bool hl_module_is_patch_entry_code( void *pc );
 
 typedef struct _thread_handle thread_handle;
 typedef struct _profile_data profile_data;
@@ -142,11 +143,12 @@ static volatile bool metadata_changed;
 static volatile int profile_allocation_interval = 0;
 
 static unsigned long long native_seen[4096];
+static unsigned char native_seen_resolved[4096];
 /* The sampler and allocating threads both name native frames; DbgHelp is not thread-safe and native_seen is shared. */
 static hl_mutex *native_lock;
 static void stream_write_u32( unsigned char *p, unsigned int value );
 static void stream_write_u64( unsigned char *p, unsigned long long value );
-static void stream_native_symbol( void *address, double time, int tid );
+static bool stream_native_symbol( void *address, double time, int tid );
 
 // An allocation sample's stack, innermost first: the allocator's native frames, then the JIT frames that called it.
 #define ALLOCATION_SAMPLE_FRAMES 64
@@ -308,20 +310,23 @@ static unsigned long long function_start( unsigned long long pc ) {
 }
 #endif
 
-static void stream_native_symbol_locked( void *address, double time, int tid );
+static bool stream_native_symbol_locked( void *address, double time, int tid );
 
 /* Callers must not have another thread suspended: a suspended thread may hold native_lock. */
-static void stream_native_symbol( void *address, double time, int tid ) {
-	if( native_lock == NULL ) return;
+static bool stream_native_symbol( void *address, double time, int tid ) {
+	bool resolved;
+	if( native_lock == NULL ) return true;
 	hl_mutex_acquire(native_lock);
 	/* The consumer takes native_lock to name native keys: records written holding it must not wait for the consumer. */
 	hl_prof_no_wait(true);
-	stream_native_symbol_locked(address,time,tid);
+	resolved = stream_native_symbol_locked(address,time,tid);
 	hl_prof_no_wait(false);
 	hl_mutex_release(native_lock);
+	return resolved;
 }
 
-static void stream_native_symbol_locked( void *address, double time, int tid ) {
+static bool stream_native_symbol_locked( void *address, double time, int tid ) {
+	if( address == NULL ) return false;
 	{
 		void *start, *base;
 		int size;
@@ -329,25 +334,28 @@ static void stream_native_symbol_locked( void *address, double time, int tid ) {
 		if( stub ) {
 			unsigned long long pc = (unsigned long long)(uintptr_t)address;
 			unsigned int slot = (unsigned int)((pc >> 4) & 4095);
-			if( native_seen[slot] == pc ) return;
+			if( native_seen[slot] == pc ) return native_seen_resolved[slot] != 0;
 			native_seen[slot] = pc;
+			native_seen_resolved[slot] = 1;
 			stream_native_symbol_record(pc,(unsigned long long)(uintptr_t)start,"[hashlink-jit-support]",stub,time,tid);
 			stream_native_location_record(pc,(unsigned long long)(uintptr_t)base,(unsigned long long)size,0,NULL,time,tid);
-			return;
+			return true;
 		}
 	}
 #if defined(HL_LINUX) || defined(HL_MAC)
 	unsigned long long pc = (unsigned long long)(uintptr_t)address;
 	unsigned int slot = (unsigned int)((pc >> 4) & 4095);
 	Dl_info info;
-	if( native_seen[slot] == pc ) return;
+	if( native_seen[slot] == pc ) return true;
 	if( address == UNWIND_GAP_PC ) {
 		native_seen[slot] = pc;
+		native_seen_resolved[slot] = 1;
 		stream_native_symbol_record(pc,pc,"[profiler]","[unwind gap]",time,tid);
-		return;
+		return true;
 	}
-	if( !dladdr(address,&info) || info.dli_fname == NULL ) return;
+	if( !dladdr(address,&info) || info.dli_fname == NULL ) return false;
 	native_seen[slot] = pc;
+	native_seen_resolved[slot] = 1;
 	if( info.dli_sname != NULL )
 		stream_native_symbol_record(pc,(unsigned long long)(uintptr_t)info.dli_saddr,info.dli_fname,info.dli_sname,time,tid);
 	else {
@@ -357,6 +365,7 @@ static void stream_native_symbol_locked( void *address, double time, int tid ) {
 		stream_native_symbol_record(pc,(unsigned long long)(uintptr_t)info.dli_fbase,info.dli_fname,file ? file + 1 : info.dli_fname,time,tid);
 	}
 	stream_native_location_record(pc,(unsigned long long)(uintptr_t)info.dli_fbase,0,0,NULL,time,tid);
+	return true;
 #elif defined(HL_WIN)
 	static HANDLE process;
 	static bool initialized;
@@ -366,17 +375,21 @@ static void stream_native_symbol_locked( void *address, double time, int tid ) {
 	DWORD64 displacement = 0;
 	IMAGEHLP_MODULE64 module_info;
 	struct { SYMBOL_INFO info; char name[MAX_SYM_NAME]; } symbol_info;
-	if( native_seen[slot] == pc ) return;
+	if( native_seen[slot] == pc ) return native_seen_resolved[slot] != 0;
 	if( !initialized ) {
 		process = GetCurrentProcess();
 		SymSetOptions(SymGetOptions() | SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME | SYMOPT_LOAD_LINES);
-		if( !SymInitialize(process,NULL,TRUE) ) return;
+		if( !SymInitialize(process,NULL,TRUE) ) return false;
 		initialized = true;
 	}
 	memset(&module_info,0,sizeof(module_info)); module_info.SizeOfStruct = sizeof(module_info);
 	if( !SymGetModuleInfo64(process,(DWORD64)pc,&module_info) ) {
-		// JIT code is described by the module metadata instead.
-		if( hl_module_is_jit_code(address) ) { native_seen[slot] = pc; return; }
+		// JIT code and patch entry stubs are described by the module metadata instead.
+		if( hl_module_is_jit_code(address) || hl_module_is_patch_entry_code(address) ) {
+			native_seen[slot] = pc;
+			native_seen_resolved[slot] = 1;
+			return true;
+		}
 		// A library loaded after the last refresh is unknown to DbgHelp until the module list is refreshed; until then the
 		// pc is looked up again on later samples rather than cached as unresolvable.
 		bool refreshed = time - modules_refreshed >= 0.1;
@@ -388,9 +401,11 @@ static void stream_native_symbol_locked( void *address, double time, int tid ) {
 			const char *file;
 			if( !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)address,&image)
 				|| !GetModuleFileNameA(image,path,sizeof(path)) ) {
-				// Not an image at all: code generated at run time by another library. It cannot become known later.
+				// Not an image at all: code generated at run time by another library, or a non-code address from an unwind
+				// boundary. It cannot become known later.
 				native_seen[slot] = pc;
-				return;
+				native_seen_resolved[slot] = 0;
+				return false;
 			}
 			const IMAGE_NT_HEADERS *headers = (const IMAGE_NT_HEADERS*)((const unsigned char*)image + ((const IMAGE_DOS_HEADER*)image)->e_lfanew);
 			unsigned long long start = function_start(pc);
@@ -401,7 +416,8 @@ static void stream_native_symbol_locked( void *address, double time, int tid ) {
 			stream_native_symbol_record(pc,start,path,name,time,tid);
 			stream_native_location_record(pc,(unsigned long long)(uintptr_t)image,(unsigned long long)headers->OptionalHeader.SizeOfImage,0,NULL,time,tid);
 			native_seen[slot] = pc;
-			return;
+			native_seen_resolved[slot] = 1;
+			return true;
 		}
 	}
 	memset(&symbol_info,0,sizeof(symbol_info)); symbol_info.info.SizeOfStruct = sizeof(SYMBOL_INFO); symbol_info.info.MaxNameLen = MAX_SYM_NAME;
@@ -435,8 +451,11 @@ static void stream_native_symbol_locked( void *address, double time, int tid ) {
 		stream_native_location_record(pc,(unsigned long long)module_info.BaseOfImage,(unsigned long long)module_info.ImageSize,has_line ? (unsigned int)line.LineNumber : 0,has_line ? line.FileName : NULL,time,tid);
 	}
 	native_seen[slot] = pc;
+	native_seen_resolved[slot] = 1;
+	return true;
 #else
 	(void)address; (void)time; (void)tid;
+	return true;
 #endif
 }
 
@@ -596,20 +615,21 @@ static int unwind_stack_copy( const CONTEXT *stopped, const unsigned char *copy,
 		while( count < max && c.Rip && c.Rsp >= copy_lo && c.Rsp + 8 <= copy_hi && c.Rsp > last_sp ) {
 			DWORD64 image_base;
 			PRUNTIME_FUNCTION fn;
+			fn = RtlLookupFunctionEntry(c.Rip,&image_base,NULL);
+			if( !fn && count > 0 ) {
+				// Only the interrupted function can be a leaf: a caller made a call, so it has unwind data. A return address
+				// without any means the walk has left real frames.
+				break;
+			}
 			out[count++] = (void*)c.Rip;
 			last_sp = c.Rsp;
-			fn = RtlLookupFunctionEntry(c.Rip,&image_base,NULL);
 			if( fn && !is_patch_entry_stub(c.Rip,image_base,fn) ) {
 				void *handler_data;
 				DWORD64 establisher_frame;
 				RtlVirtualUnwind(UNW_FLAG_NHANDLER,image_base,c.Rip,fn,&c,&handler_data,&establisher_frame,NULL);
-			} else if( count == 1 ) {
+			} else {
 				c.Rip = *(DWORD64*)c.Rsp;
 				c.Rsp += 8;
-			} else {
-				// Only the interrupted function can be a leaf: a caller made a call, so it has unwind data. A return address
-				// without any means the walk has left real frames.
-				break;
 			}
 			RELOCATE_ALL();
 		}
@@ -953,11 +973,24 @@ static void read_thread_data( thread_handle *t ) {
 		count++;
 	}
 #endif
-	int eventId = count | 0x80000000;
 	double time = hl_sys_time();
+#ifdef WIN64_SAMPLE_UNWIND
+	{
+		// Drop frames that lie outside JIT code, patch entry stubs, JIT support stubs, and loaded images (e.g. a non-code
+		// address reached across a prologue/epilogue unwind boundary), matching keep_sampled_frames on Linux and macOS.
+		int kept = 0;
+		for(int i=0;i<count;i++)
+			if( stream_native_symbol(data.stackOut[i],time,t->tid) )
+				data.stackOut[kept++] = data.stackOut[i];
+		count = kept;
+		if( count == 0 ) return;
+	}
+#else
+	for(int i=0;i<count;i++) stream_native_symbol(data.stackOut[i],time,t->tid);
+#endif
+	int eventId = count | 0x80000000;
 	hl_threads_info *gc = hl_gc_threads_info();
 	if( gc->stopping_world ) eventId |= 0x40000000;
-	for(int i=0;i<count;i++) stream_native_symbol(data.stackOut[i],time,t->tid);
 	hl_prof_sample((unsigned int)t->tid,(gc->stopping_world ? 1 : 0) | (waiting ? 2 : 0),data.stackOut,count,stopped_ticks);
 	record_data(&time,sizeof(double));
 	record_data(&t->tid,sizeof(int));
@@ -1263,6 +1296,7 @@ static void native_keys_reset( void ) {
 	hl_prof_native_keys_reset();
 	if( native_lock ) hl_mutex_acquire(native_lock);
 	memset(native_seen,0,sizeof(native_seen));
+	memset(native_seen_resolved,0,sizeof(native_seen_resolved));
 	if( native_lock ) hl_mutex_release(native_lock);
 }
 

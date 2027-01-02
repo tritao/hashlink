@@ -602,6 +602,8 @@ HL_EXTERN_C HL_EXPORT h_bool hl_module_patch_slots( hl_module *target, hl_module
 HL_EXTERN_C void hl_module_redirect_slot( hl_module *m, int slot, void *code );
 /** True when pc lies in a patchable module's stub for a slot with an original entry; origin receives that entry. */
 HL_EXTERN_C bool hl_module_patch_entry_origin( void *pc, void **origin );
+/** True when pc lies in any registered module's patch entry stub table. */
+HL_EXTERN_C bool hl_module_is_patch_entry_code( void *pc );
 /** Validate and redirect every bytecode function to a complete generation. */
 HL_EXTERN_C HL_EXPORT h_bool hl_module_patch_generation( hl_module *target, hl_module *generation );
 /* Builds the object of a constant in the module's arena and stores it in the constant's global; `code` supplies the tables

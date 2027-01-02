@@ -920,6 +920,19 @@ bool hl_module_patch_entry_origin( void *pc, void **origin ) {
 	return found;
 }
 
+bool hl_module_is_patch_entry_code( void *pc ) {
+	int module_count;
+	hl_module **modules = hl_module_registry_snapshot(&module_count);
+	bool found = false;
+	for(int i=0;i<module_count&&!found;i++) {
+		unsigned char *stubs = (unsigned char*)modules[i]->patch_entry_code;
+		if( stubs != NULL && (unsigned char*)pc >= stubs && (unsigned char*)pc < stubs + modules[i]->patch_entry_code_size )
+			found = true;
+	}
+	hl_module_registry_snapshot_free(modules,module_count);
+	return found;
+}
+
 static void append_fields( char **p, hl_type *t );
 
 static void append_type( char **p, hl_type *t ) {
