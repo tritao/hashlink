@@ -417,10 +417,54 @@ static inline void jit_div_const_magic( int d, int *shift, uint64 *magic ) {
 	*magic = (((uint64)1 << *shift) / (uint64)d) + 1;
 }
 
-// The divisor of the 32-bit remainder being emitted at `cur_op`, when it is a constant: the IR only takes a small
-// non-negative one as an immediate and holds any other in a register, so it is read from the load that made the value.
-// A value whose address is taken lives in memory, where a callee may have changed it.
-static inline bool jit_mod_const_divisor( jit_ctx *jit, int cur_op, int *d ) {
+// Granlund-Montgomery / Warren (Hacker's Delight ch. 10, magicu) parameters for unsigned 32-bit division by a constant
+// d >= 3 that is not a power of two. For every uint32 a:
+//   add == 0: floor(a / d) = ((uint64)a * m) >> (32 + shift)               (shift in [0, 31])
+//   add == 1: t = ((uint64)a * m) >> 32; floor(a / d) = ((uint64)a + t) >> shift  (shift in [1, 32])
+typedef struct {
+	unsigned int m;
+	int add;
+	int shift;
+} jit_udiv_magic;
+
+static inline jit_udiv_magic jit_udiv_const_magic( unsigned int d ) {
+	jit_udiv_magic mag;
+	unsigned int p = 31;
+	unsigned int nc = 0xFFFFFFFFu - (unsigned int)(-d) % d;
+	unsigned int q1 = 0x80000000u / nc;
+	unsigned int r1 = 0x80000000u - q1 * nc;
+	unsigned int q2 = 0x7FFFFFFFu / d;
+	unsigned int r2 = 0x7FFFFFFFu - q2 * d;
+	unsigned int delta;
+	mag.add = 0;
+	do {
+		p++;
+		if( r1 >= nc - r1 ) {
+			q1 = 2 * q1 + 1;
+			r1 = 2 * r1 - nc;
+		} else {
+			q1 = 2 * q1;
+			r1 = 2 * r1;
+		}
+		if( r2 + 1 >= d - r2 ) {
+			if( q2 >= 0x7FFFFFFFu ) mag.add = 1;
+			q2 = 2 * q2 + 1;
+			r2 = 2 * r2 + 1 - d;
+		} else {
+			if( q2 >= 0x80000000u ) mag.add = 1;
+			q2 = 2 * q2;
+			r2 = 2 * r2 + 1;
+		}
+		delta = d - 1 - r2;
+	} while( p < 64 && (q1 < delta || (q1 == delta && r1 == 0)) );
+	mag.m = q2 + 1;
+	mag.shift = (int)(p - 32);
+	return mag;
+}
+
+// The constant divisor of the 32-bit div/mod BINOP being emitted at `cur_op`, when held in a register because it did
+// not fit in a small non-negative R_CONST immediate. A value whose address is taken lives in memory and is skipped.
+static inline bool jit_binop_const_divisor( jit_ctx *jit, int cur_op, hl_op op, int *d ) {
 	if( !jit->reg_pos_map ) return false;
 	int lo = 0, hi = jit->instr_count - 1; // the instruction whose expansion holds cur_op
 	while( lo < hi ) {
@@ -428,7 +472,7 @@ static inline bool jit_mod_const_divisor( jit_ctx *jit, int cur_op, int *d ) {
 		if( jit->reg_pos_map[mid] <= cur_op ) lo = mid; else hi = mid - 1;
 	}
 	einstr *e = jit->instrs + lo;
-	if( e->op != BINOP || e->size_offs != OSMod || e->mode != M_I32 || e->b <= 0 || REG_KIND(e->b) != R_VALUE )
+	if( e->op != BINOP || e->size_offs != op || e->mode != M_I32 || e->b <= 0 || REG_KIND(e->b) != R_VALUE )
 		return false;
 	einstr *c = jit->instrs + jit->values_writes[e->b];
 	if( c->op != LOAD_CONST )
@@ -439,6 +483,10 @@ static inline bool jit_mod_const_divisor( jit_ctx *jit, int cur_op, int *d ) {
 	}
 	*d = (int)c->value;
 	return true;
+}
+
+static inline bool jit_mod_const_divisor( jit_ctx *jit, int cur_op, int *d ) {
+	return jit_binop_const_divisor(jit, cur_op, OSMod, d);
 }
 
 static ereg _reg_chk( ereg r, rkind k, ereg ret ) {

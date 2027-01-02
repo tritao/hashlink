@@ -1003,6 +1003,83 @@ static void emit_div_const( code_ctx *ctx, hl_op op, ereg out, ereg a, int d ) {
 	if( out != bas ) EMIT(_POP,bas,UNUSED,M_PTR);
 }
 
+// Unsigned 32-bit division or remainder by a constant d >= 1, without a divide instruction (jit_udiv_const_magic in jit.h).
+static void emit_udiv_const( code_ctx *ctx, hl_op op, ereg out, ereg a, unsigned int d ) {
+	if( d == 1 ) {
+		if( op == OUDiv ) {
+			emit_mov(ctx, out, a, M_I32);
+		} else if( IS_REG(out) ) {
+			EMIT(XOR, out, out, M_I32);
+		} else {
+			EMIT(XOR, RTMP, RTMP, M_I32);
+			emit_mov(ctx, out, RTMP, M_I32);
+		}
+		return;
+	}
+	if( (d & (d - 1)) == 0 ) {
+		if( op == OUDiv ) {
+			int k = 0;
+			while( (1u << k) < d ) k++;
+			if( IS_REG(out) ) {
+				emit_mov(ctx, out, a, M_I32);
+				EMIT(SHR, out, MK_CONST(k), M_I32);
+			} else {
+				emit_mov(ctx, RTMP, a, M_I32);
+				EMIT(SHR, RTMP, MK_CONST(k), M_I32);
+				emit_mov(ctx, out, RTMP, M_I32);
+			}
+		} else {
+			unsigned int mask = d - 1;
+			if( IS_REG(out) ) {
+				emit_mov(ctx, out, a, M_I32);
+				emit_ext(ctx, AND, out, VAL_CONST, M_I32, (int_val)(int)mask);
+			} else {
+				emit_mov(ctx, RTMP, a, M_I32);
+				emit_ext(ctx, AND, RTMP, VAL_CONST, M_I32, (int_val)(int)mask);
+				emit_mov(ctx, out, RTMP, M_I32);
+			}
+		}
+		return;
+	}
+	jit_udiv_magic mag = jit_udiv_const_magic(d);
+	bool direct = IS_REG(out) && (op == OUDiv || out != a);
+	ereg qreg;
+	if( direct ) {
+		qreg = out;
+	} else {
+		qreg = (a != R(RAX) && out != R(RAX)) ? R(RAX) : ((a != R(RDX) && out != R(RDX)) ? R(RDX) : R(RCX));
+		EMIT(_PUSH, qreg, UNUSED, M_PTR);
+	}
+	EMIT(_MOV, qreg, a, M_I32); // zero-extends 32-bit `a` into 64-bit `qreg`
+	emit_ext(ctx, _MOV, RTMP, VAL_CONST, M_I32, (int_val)(int)mag.m); // zero-extends `m` into 64-bit RTMP
+	if( mag.add == 0 ) {
+		EMIT(IMUL, qreg, RTMP, M_PTR);
+		EMIT(SHR, qreg, MK_CONST(32 + mag.shift), M_PTR);
+	} else {
+		EMIT(IMUL, RTMP, qreg, M_PTR);
+		EMIT(SHR, RTMP, MK_CONST(32), M_PTR);
+		EMIT(ADD, qreg, RTMP, M_PTR);
+		EMIT(SHR, qreg, MK_CONST(mag.shift), M_PTR);
+	}
+	if( op == OUMod ) {
+		emit_ext(ctx, IMUL, qreg, VAL_CONST, M_I32, (int_val)(int)d);
+		if( direct ) {
+			EMIT(NEG, qreg, UNUSED, M_I32);
+			EMIT(ADD, qreg, a, M_I32);
+		} else if( out == a && IS_REG(out) ) {
+			EMIT(SUB, out, qreg, M_I32);
+		} else {
+			EMIT(_MOV, RTMP, a, M_I32);
+			EMIT(SUB, RTMP, qreg, M_I32);
+			EMIT(_MOV, out, RTMP, M_I32);
+		}
+	} else if( !direct ) {
+		EMIT(_MOV, out, qreg, M_I32);
+	}
+	if( !direct )
+		EMIT(_POP, qreg, UNUSED, M_PTR);
+}
+
 static void emit_div_mod( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emit_mode mode ) {
 	if( IS_FLOAT(mode) ) {
 		BREAK();
@@ -1011,6 +1088,24 @@ static void emit_div_mod( code_ctx *ctx, hl_op op, ereg out, ereg a, ereg b, emi
 	if( (op == OSDiv || op == OSMod) && mode == M_I32 && REG_KIND(b) == R_CONST && REG_VALUE(b) >= 2 ) {
 		emit_div_const(ctx, op, out, a, REG_VALUE(b));
 		return;
+	}
+	if( (op == OUDiv || op == OUMod) && mode == M_I32 ) {
+		unsigned int ud = 0;
+		bool has_const = false;
+		if( REG_KIND(b) == R_CONST ) {
+			ud = (unsigned int)REG_VALUE(b);
+			has_const = true;
+		} else {
+			int sd;
+			if( jit_binop_const_divisor(ctx->jit, ctx->cur_op, op, &sd) ) {
+				ud = (unsigned int)sd;
+				has_const = true;
+			}
+		}
+		if( has_const && ud >= 1 ) {
+			emit_udiv_const(ctx, op, out, a, ud);
+			return;
+		}
 	}
 	// A remainder takes the sign of the dividend alone, so a % -(1 << k) is a % (1 << k).
 	int d;

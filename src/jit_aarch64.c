@@ -853,6 +853,44 @@ static void emit_div_const( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, i
 	}
 }
 
+// Unsigned 32-bit division or remainder of `a` by a constant d >= 1, without UDIV
+// (jit_udiv_const_magic in jit.h). `a` must not be TMP2/TMP3.
+static void emit_udiv_const( code_ctx *ctx, hl_op op, Arm64Reg out, Arm64Reg a, unsigned int d ) {
+	if( d == 1 ) {
+		if( op == OUDiv )
+			emit_mov_gpr(ctx, out, a, 0);
+		else
+			load_immediate(ctx, 0, out, false);
+		return;
+	}
+	if( (d & (d - 1)) == 0 ) {
+		int k = 0;
+		while( (1u << k) < d ) k++;
+		if( op == OUDiv )
+			emit_bitfield(ctx, 0, 2, k, 31, a, out);                               // LSR Wout, Wa, #k
+		else
+			encode_logical_imm(ctx, 0, 0x00, 0, 0, k - 1, a, out);                  // AND Wout, Wa, #(d - 1)
+		return;
+	}
+	jit_udiv_magic mag = jit_udiv_const_magic(d);
+	emit_mov_gpr(ctx, ARM_TMP3, a, 0);                                              // zero-extend Wa into X_TMP3
+	load_immediate(ctx, (int64_t)(uint64_t)mag.m, ARM_TMP2, false);                 // zero-extend m into X_TMP2
+	if( mag.add == 0 ) {
+		encode_madd_msub(ctx, 1, 0, ARM_TMP2, XZR, ARM_TMP3, ARM_TMP3);             // MUL X_TMP3, X_TMP3, X_TMP2
+		emit_bitfield(ctx, 1, 2, 32 + mag.shift, 63, ARM_TMP3, ARM_TMP3);           // LSR #(32 + shift)
+	} else {
+		encode_madd_msub(ctx, 1, 0, ARM_TMP2, XZR, ARM_TMP3, ARM_TMP2);             // MUL X_TMP2, X_TMP3, X_TMP2
+		encode_add_sub_reg(ctx, 1, 0, 0, SHIFT_LSR, ARM_TMP2, 32, ARM_TMP3, ARM_TMP3); // ADD X_TMP3, X_TMP3, X_TMP2, LSR #32
+		emit_bitfield(ctx, 1, 2, mag.shift, 63, ARM_TMP3, ARM_TMP3);                // LSR #shift
+	}
+	if( op == OUDiv )
+		emit_mov_gpr(ctx, out, ARM_TMP3, 0);
+	else {
+		load_immediate(ctx, (int64_t)(uint64_t)d, ARM_TMP2, false);
+		encode_madd_msub(ctx, 0, 1, ARM_TMP2, a, ARM_TMP3, out);                    // MSUB Wout, W_TMP3, W_TMP2, Wa
+	}
+}
+
 static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg b_e, emit_mode mode ) {
 	int sf = sf_for(mode);
 	Arm64Reg out = (REG_KIND(out_e) == R_REG) ? gpr_id(out_e) : ARM_TMP1;
@@ -912,6 +950,21 @@ static void emit_binop_int( code_ctx *ctx, hl_op op, ereg out_e, ereg a_e, ereg 
 	}
 
 	int d;
+	if( sf == 0 && (op == OUDiv || op == OUMod) && mode == M_I32 ) {
+		unsigned int ud = 0;
+		bool has_const = false;
+		if( REG_KIND(b_e) == R_CONST ) {
+			ud = (unsigned int)REG_VALUE(b_e);
+			has_const = true;
+		} else if( jit_binop_const_divisor(ctx->jit, ctx->cur_op, op, &d) ) {
+			ud = (unsigned int)d;
+			has_const = true;
+		}
+		if( has_const && ud >= 1 ) {
+			emit_udiv_const(ctx, op, out, a, ud);
+			goto mask_subword;
+		}
+	}
 	if( sf == 0 && op == OSMod && mode == M_I32 && jit_mod_const_divisor(ctx->jit, ctx->cur_op, &d) && emit_mod_const(ctx, out, a, d) )
 		goto mask_subword;
 

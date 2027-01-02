@@ -1489,7 +1489,7 @@ static bool takes_immediate( einstr *e ) {
 	switch( e->size_offs ) {
 	case OShl: case OSShr: case OUShr: case OAnd:
 		return wide || e->mode == M_I32;
-	case OAdd: case OSub: case OMul: case OSDiv: case OSMod: case OOr: case OXor:
+	case OAdd: case OSub: case OMul: case OSDiv: case OSMod: case OUDiv: case OUMod: case OOr: case OXor:
 		return e->mode == M_I32;
 	default:
 		return false;
