@@ -70,6 +70,7 @@ HL_API double hl_sys_time( void );
 #	include <sys/types.h>
 #	include <sys/mman.h>
 #	include <sched.h>
+#	include <time.h>
 #	include <unistd.h>
 #endif
 #include "gc_sync.h"
@@ -1096,6 +1097,14 @@ static void gc_cm_note_unused( hl_thread_info *t );
 static void gc_stop_yield() {
 #	ifdef HL_WIN
 	SwitchToThread();
+#	elif defined(__APPLE__)
+	// POSIX sched_yield() on macOS calls Mach swtch_pri(0), which depresses the
+	// calling thread's priority for ~10 ms under contention. Sleep briefly instead
+	// of depressing priority so a preempted mutator reaches its safepoint without
+	// parking the collector for a full scheduler quantum behind concurrent mark
+	// workers or sweepers.
+	struct timespec ts = {0, 50000};
+	nanosleep(&ts, NULL);
 #	else
 	sched_yield();
 #	endif
@@ -1144,6 +1153,7 @@ static GC_STOP_NOINLINE void gc_stop_world( bool b ) {
 			// of the spin.
 			int spins = 0;
 			while( t->gc_blocking == 0 ) {
+				gc_cpu_pause();
 				if( ++spins >= GC_STOP_SPINS ) {
 					gc_stop_yield();
 					spins = 0;
