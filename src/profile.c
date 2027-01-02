@@ -534,6 +534,18 @@ static bool stopped_in_syscall( void ) {
 #endif
 }
 
+/** The caller's return address in the link register on architectures that pass it in a register rather than on the stack. */
+static void *get_thread_linkptr( void ) {
+#if defined(HL_LINUX) && defined(__aarch64__)
+	return (void*)shared_context.context.uc_mcontext.regs[30];
+#elif defined(HL_MAC) && defined(__aarch64__)
+	struct __darwin_mcontext64 *mcontext = shared_context.context.uc_mcontext;
+	return mcontext ? (void*)__darwin_arm_thread_state64_get_lr(mcontext->__ss) : NULL;
+#else
+	return NULL;
+#endif
+}
+
 /** The frame pointer the thread stopped with, or NULL when this target cannot provide it. */
 static void *get_thread_frameptr( void ) {
 #if defined(HL_LINUX) && defined(__x86_64__)
@@ -861,11 +873,17 @@ static void read_thread_data( thread_handle *t ) {
     double capture_started = hl_sys_time();
     void *frame = get_thread_frameptr();
     waiting = stopped_in_syscall();
-    // A thread stopped in the stub of a patched function has pushed nothing yet, so its caller's return address is on top
-    // of the stack and the frame pointer chain starts one frame above the caller.
+    // A thread stopped in the stub of a patched function has pushed nothing yet, so its caller's return address is in LR
+    // on arm64 or on top of the stack on x86-64, and the frame pointer chain starts one frame above the caller.
     void *entry_origin = NULL, *entry_return = NULL;
-    if( frame && eip && hl_module_patch_entry_origin_snapshot(modules,module_count,eip,&entry_origin) && (void**)stack < (void**)t->inf->stack_top )
-        entry_return = *(void**)stack;
+    if( frame && eip && hl_module_patch_entry_origin_snapshot(modules,module_count,eip,&entry_origin) ) {
+#if defined(__aarch64__)
+        entry_return = get_thread_linkptr();
+#else
+        if( (void**)stack < (void**)t->inf->stack_top )
+            entry_return = *(void**)stack;
+#endif
+    }
     int count = frame ?
         hl_module_capture_stack_from_frame(modules, module_count, t->inf->stack_top, stack, frame, data.stackOut, capture_kinds, MAX_STACK_COUNT) :
         hl_module_capture_stack_range_snapshot(modules, module_count, t->inf->stack_top, stack, data.stackOut, MAX_STACK_COUNT);
@@ -875,8 +893,9 @@ static void read_thread_data( thread_handle *t ) {
     hl_module_registry_snapshot_free(modules,module_count);
     if( frame ) count = keep_sampled_frames(data.stackOut, capture_kinds, count, hl_sys_time());
     if( entry_origin ) {
-        // Attribute the sample to the function whose entry jumped here, with the caller below it.
-        if( entry_return && count < MAX_STACK_COUNT ) {
+        // Attribute the sample to the function whose entry jumped here, with the caller below it when it is real code.
+        if( entry_return && count < MAX_STACK_COUNT
+            && (hl_module_is_jit_code(entry_return) || native_code_address(entry_return, hl_sys_time())) ) {
             memmove(data.stackOut + 1,data.stackOut,sizeof(void*) * count);
             data.stackOut[0] = entry_return;
             count++;
