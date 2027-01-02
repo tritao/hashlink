@@ -89,9 +89,9 @@ GC_COLD static void gc_cards_print_process( FILE *out, const char *tag ) {
 }
 
 GC_COLD static void gc_cards_init( void ) {
-	const char *cards = getenv("HL_GC_CARDS");
-	const char *verify = getenv("HL_GC_CARDS_VERIFY");
-	const char *stress = getenv("HL_GC_STRESS");
+	const char *cards = gc_getenv("HL_GC_CARDS");
+	const char *verify = gc_getenv("HL_GC_CARDS_VERIFY");
+	const char *stress = gc_getenv("HL_GC_STRESS");
 	gc_cards_verify = verify ? atoi(verify) : 0;
 	gc_cards_enabled = gc_cards_verify > 0 || (cards && strcmp(cards,"1") == 0);
 	if( stress && atoll(stress) > 0 ) {

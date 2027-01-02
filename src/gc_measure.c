@@ -75,7 +75,7 @@ static double gc_measure_now( void ) {
 }
 
 GC_COLD static void gc_measure_init( void ) {
-	const char *level = getenv("HL_GC_MEASURE");
+	const char *level = gc_getenv("HL_GC_MEASURE");
 	gc_measure_level = level ? atoi(level) : 0;
 	if( gc_measure_level <= 0 ) {
 		gc_measure_level = 0;

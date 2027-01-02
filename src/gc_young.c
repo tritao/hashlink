@@ -135,7 +135,7 @@ static unsigned char *gc_young_map_cards( void ) {
 }
 
 GC_COLD static void gc_young_init( void ) {
-	const char *young = getenv("HL_GC_YOUNG");
+	const char *young = gc_getenv("HL_GC_YOUNG");
 	gc_young_delay = false;
 	gc_young_static = gc_young_forbidden = false;
 	gc_young_enabled = young && strcmp(young,"1") == 0;
@@ -597,7 +597,7 @@ GC_COLD static void gc_young_auto_init( void ) {
 	gc_young_auto_needed = 4;
 	gc_young_auto_jit = gc_young_jit_decided = false;
 	if( gc_young_enabled || !hl_gc_satb_enabled() || gc_evac_mode ) return;
-	const char *young = getenv("HL_GC_YOUNG");
+	const char *young = gc_getenv("HL_GC_YOUNG");
 	gc_young_auto_jit = young && strcmp(young,"auto") == 0;
 	if( gc_young_auto_jit ) gc_young_auto_allow();
 }

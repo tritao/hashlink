@@ -522,11 +522,11 @@ static int gc_evac_collections = 0;
 static bool gc_evac_active = false;
 
 GC_COLD static void gc_move_init( void ) {
-	const char *env = getenv("HL_GC_MOVE_STRESS");
+	const char *env = gc_getenv("HL_GC_MOVE_STRESS");
 	gc_move_stress = env ? atoi(env) : 0;
 	if( gc_move_stress < 0 ) gc_move_stress = 0;
 
-	const char *evac = getenv("HL_GC_EVAC");
+	const char *evac = gc_getenv("HL_GC_EVAC");
 #ifdef HL_GC_LINES
 	gc_evac_mode = evac ? atoi(evac) : 1;
 #else
@@ -534,13 +534,13 @@ GC_COLD static void gc_move_init( void ) {
 #endif
 	if( gc_evac_mode < 0 ) gc_evac_mode = 0;
 
-	const char *hp = getenv("HL_GC_EVAC_HEAP_PCT");
+	const char *hp = gc_getenv("HL_GC_EVAC_HEAP_PCT");
 	if( hp && atoi(hp) > 0 && atoi(hp) <= 100 ) gc_evac_heap_pct = atoi(hp);
-	const char *pp = getenv("HL_GC_EVAC_MAX_PCT");
+	const char *pp = gc_getenv("HL_GC_EVAC_MAX_PCT");
 	if( pp && atoi(pp) > 0 && atoi(pp) <= 100 ) gc_evac_page_max_pct = atoi(pp);
-	const char *sp = getenv("HL_GC_EVAC_SPARSITY_PCT");
+	const char *sp = gc_getenv("HL_GC_EVAC_SPARSITY_PCT");
 	if( sp && atoi(sp) >= 0 && atoi(sp) <= 100 ) gc_evac_sparsity_pct = atoi(sp);
-	const char *bp = getenv("HL_GC_EVAC_BUDGET_PCT");
+	const char *bp = gc_getenv("HL_GC_EVAC_BUDGET_PCT");
 	if( bp && atoi(bp) > 0 && atoi(bp) <= 100 ) gc_evac_budget_pct = atoi(bp);
 }
 

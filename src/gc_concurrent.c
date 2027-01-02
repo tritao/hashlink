@@ -1064,19 +1064,19 @@ GC_COLD static void gc_cm_turn_on( void ) {
 
 GC_COLD static void gc_cm_init( void ) {
 	gc_cm_satb_code = gc_cm_incompatible() == NULL;
-	const char *threads = getenv("HL_GC_CONCURRENT_THREADS");
+	const char *threads = gc_getenv("HL_GC_CONCURRENT_THREADS");
 	if( threads ) {
 		gc_cm_nworkers = atoi(threads);
 		if( gc_cm_nworkers < 1 ) gc_cm_nworkers = 1;
 		if( gc_cm_nworkers > GC_CM_MAX_WORKERS ) gc_cm_nworkers = GC_CM_MAX_WORKERS;
 	}
-	const char *verify = getenv("HL_GC_CONCURRENT_VERIFY");
+	const char *verify = gc_getenv("HL_GC_CONCURRENT_VERIFY");
 	gc_cm_verify = verify ? atoi(verify) : 0;
-	const char *drop = getenv("HL_GC_CONCURRENT_TEST_DROP");
+	const char *drop = gc_getenv("HL_GC_CONCURRENT_TEST_DROP");
 	gc_cm_test_drop = drop && strcmp(drop,"1") == 0;
-	const char *explicit_mark = getenv("HL_GC_CONCURRENT_EXPLICIT");
+	const char *explicit_mark = gc_getenv("HL_GC_CONCURRENT_EXPLICIT");
 	if( explicit_mark && strcmp(explicit_mark,"0") == 0 ) gc_cm_explicit = false;
-	const char *on = getenv("HL_GC_CONCURRENT_MARK");
+	const char *on = gc_getenv("HL_GC_CONCURRENT_MARK");
 	bool enable = (on != NULL && *on != '\0') ? strcmp(on,"1") == 0 : hl_setup.gc_concurrent_mark;
 	if( !enable ) return;
 	const char *off = gc_cm_unavailable();

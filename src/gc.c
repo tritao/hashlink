@@ -37,6 +37,29 @@
 #elif defined(HL_WIN)
 #	include <malloc.h>
 #endif
+#if !defined(HL_WIN) && !defined(HL_CONSOLE) && !defined(HL_EMSCRIPTEN)
+extern char **environ;
+#endif
+static bool gc_env_has_hl = true;
+GC_COLD static void gc_env_scan( void ) {
+#if !defined(HL_WIN) && !defined(HL_CONSOLE) && !defined(HL_EMSCRIPTEN)
+	bool found = false;
+	if( environ ) {
+		for( char **e = environ; *e; e++ ) {
+			if( (*e)[0] == 'H' && (*e)[1] == 'L' && (*e)[2] == '_' ) {
+				found = true;
+				break;
+			}
+		}
+	}
+	gc_env_has_hl = found;
+#else
+	gc_env_has_hl = true;
+#endif
+}
+static inline const char *gc_getenv( const char *name ) {
+	return gc_env_has_hl ? getenv(name) : NULL;
+}
 HL_API double hl_sys_time( void );
 #ifdef HL_WIN
 #	undef _GUID
@@ -915,7 +938,14 @@ HL_API void hl_register_thread( void *stack_top ) {
 	hl_thread_info *t = (hl_thread_info*)malloc(sizeof(hl_thread_info));
 	memset(t, 0, sizeof(hl_thread_info));
 #	ifdef GC_TLAB
+#	if !defined(HL_WIN) && !defined(HL_CONSOLE) && !defined(HL_EMSCRIPTEN)
+	{
+		void *mem = mmap(NULL,GC_TLAB_BYTES,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+		t->gc_tlab = mem == MAP_FAILED ? NULL : mem;
+	}
+#	else
 	t->gc_tlab = calloc(1,GC_TLAB_BYTES);
+#	endif
 	if( t->gc_tlab == NULL ) out_of_memory("thread allocation buffers");
 #	endif
 	t->thread_id = hl_thread_id();
@@ -980,7 +1010,11 @@ HL_API void hl_unregister_thread() {
 		for(i=0;i<GC_TLAB_ALL_SLOTS;i++)
 			free(stashes[i]);
 	}
+#	if !defined(HL_WIN) && !defined(HL_CONSOLE) && !defined(HL_EMSCRIPTEN)
+	if( t->gc_tlab ) munmap(t->gc_tlab,GC_TLAB_BYTES);
+#	else
 	free(t->gc_tlab);
+#	endif
 #	endif
 	free(t);
 	current_thread = NULL;
@@ -1020,7 +1054,7 @@ static FILE *gc_timeline;
 static FILE *gc_cards_open( const char *path );
 static void gc_cards_print_process( FILE *out, const char *tag );
 GC_COLD static void gc_timeline_open() {
-	const char *path = getenv("HL_GC_TIMELINE");
+	const char *path = gc_getenv("HL_GC_TIMELINE");
 	if( !path || !*path ) return;
 	gc_timeline = gc_cards_open(path);
 	if( !gc_timeline ) return;
@@ -2207,11 +2241,11 @@ static int64 gc_min_trigger_bytes = 64 << 20;
 // floor with what the last full collection found alive instead of holding 64 MB of garbage around a tiny live set:
 // it starts at GC_SMALL_FLOOR (4 MB) and rises by GC_SMALL_LIVE_MULT (6) bytes per byte alive so full marks stay amortized.
 // Where young collections can take over once marks cost much (gc_young_small_triggers), it plateaus at GC_SMALL_TRIGGER
-// (32 MB) from ~5.3 MB through GC_SMALL_LIVE (32 MB) alive so a passing structure does not raise the peak after it, then
+// (24 MB) from 4 MB through GC_SMALL_LIVE (32 MB) alive so a passing structure does not raise the peak after it, then
 // rises by two bytes per byte alive to gc_min_trigger_bytes. Without young collections it rises straight to
 // gc_min_trigger_bytes (~10.7 MB alive) so medium live heaps do not pay extra full marks.
 #define GC_SMALL_FLOOR (4 << 20)
-#define GC_SMALL_TRIGGER (32 << 20)
+#define GC_SMALL_TRIGGER (24 << 20)
 #define GC_SMALL_LIVE (32 << 20)
 #define GC_SMALL_LIVE_MULT 6
 static bool gc_min_trigger_adapts = true;
@@ -4031,18 +4065,19 @@ static void gc_configure_mark_threads( void ) {
 #endif
 
 GC_COLD static void hl_gc_init() {
+	gc_env_scan();
 	gc_timeline_open();
-	const char *latency_trace = getenv("HL_GC_LATENCY_TRACE");
+	const char *latency_trace = gc_getenv("HL_GC_LATENCY_TRACE");
 	gc_latency_trace = latency_trace && strcmp(latency_trace,"1") == 0;
 	gc_measure_init();
 	gc_cards_init();
 	gc_young_init();
 	gc_move_init();
-	const char *mark_serial = getenv("HL_GC_MARK_SERIAL");
+	const char *mark_serial = gc_getenv("HL_GC_MARK_SERIAL");
 	gc_mark_serial = mark_serial && strcmp(mark_serial,"1") == 0;
 
 #ifdef GC_ALLOC_FAST_SUPPORTED
-	const char *alloc_fast = getenv("HL_GC_ALLOC_FAST");
+	const char *alloc_fast = gc_getenv("HL_GC_ALLOC_FAST");
 	gc_alloc_fast = alloc_fast == NULL || strcmp(alloc_fast,"0") != 0;
 #endif
 	int i;
@@ -4050,26 +4085,26 @@ GC_COLD static void hl_gc_init() {
 		hl_gc_page_map[i] = gc_level1_null;
 	gc_allocator_init();
 #	ifndef HL_CONSOLE
-	if( getenv("HL_GC_PROFILE") )
+	if( gc_getenv("HL_GC_PROFILE") )
 		gc_flags |= GC_PROFILE;
-	if( getenv("HL_GC_PROFILE_MEM") )
+	if( gc_getenv("HL_GC_PROFILE_MEM") )
 		gc_flags |= GC_PROFILE_MEM;
-	if( getenv("HL_DUMP_MEMORY") )
+	if( gc_getenv("HL_DUMP_MEMORY") )
 		gc_flags |= GC_DUMP_MEM;
 	gc_flags_changed();
-	const char *free_verify = getenv("HL_GC_FREE_VERIFY");
+	const char *free_verify = gc_getenv("HL_GC_FREE_VERIFY");
 	if( free_verify ) gc_free_verify = atoi(free_verify);
 	gc_small_program = false;
 	gc_small_trigger = GC_SMALL_FLOOR;
 	// HL_GC_MIN_TRIGGER=<bytes>: the least allocation between two major collections (default 64 MB, or less: gc_small_triggers).
-	const char *min_trigger = getenv("HL_GC_MIN_TRIGGER");
+	const char *min_trigger = gc_getenv("HL_GC_MIN_TRIGGER");
 	if( min_trigger && atoll(min_trigger) >= 0 ) {
 		gc_min_trigger_bytes = atoll(min_trigger);
 		gc_min_trigger_adapts = false;
 	}
 	// HL_GC_MARK_THRESHOLD=<fraction>: a major collection runs once the bytes allocated since the last one exceed
 	// this fraction of the heap (see gc_check_mark). The heap settles near live / (1 - fraction).
-	const char *mark_threshold = getenv("HL_GC_MARK_THRESHOLD");
+	const char *mark_threshold = gc_getenv("HL_GC_MARK_THRESHOLD");
 	if( mark_threshold ) {
 		double fraction = atof(mark_threshold);
 		if( fraction > 0.0 && fraction < 0.95 )
@@ -4095,10 +4130,10 @@ GC_COLD static void hl_gc_init() {
 #	ifdef HL_THREADS
 	// Mark thread sizing (gc_configure_mark_threads), mark workers, and the sweeper initialize lazily on first use
 	// so short-lived programs pay no thread-creation cost at startup.
-	const char *idle = getenv("HL_GC_IDLE_SECONDS");
+	const char *idle = gc_getenv("HL_GC_IDLE_SECONDS");
 	if( idle && atof(idle) >= 0 && atof(idle) <= 3600 ) gc_idle_seconds = atof(idle);
 	// HL_GC_SWEEPER=0 sweeps the empty pages in the pause instead.
-	const char *sweeper = getenv("HL_GC_SWEEPER");
+	const char *sweeper = gc_getenv("HL_GC_SWEEPER");
 	gc_sweeper_enabled = !(sweeper && strcmp(sweeper,"0") == 0);
 #	endif
 	gc_cm_start_workers();
