@@ -19,6 +19,9 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#	define _DARWIN_C_SOURCE 1
+#endif
 #define HL_GC_WRITE_FAMILY "std/error"
 #include <hl.h>
 #include "hlsystem.h"
@@ -385,9 +388,10 @@ HL_PRIM HL_NO_OPT void hl_breakpoint() {
 #include <fcntl.h>
 #endif
 
-#if defined(HL_MAC) && defined(__x86_64__)
-	extern bool is_debugger_attached(void);
-#	define MAC_DEBUG
+#ifdef HL_MAC
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 #endif
 
 HL_PRIM bool hl_detect_debugger() {
@@ -407,8 +411,16 @@ HL_PRIM bool hl_detect_debugger() {
 	buf[num_read] = 0;
 	char *tracer_pid = strstr(buf, "TracerPid:");
 	return tracer_pid && atoi(tracer_pid + sizeof("TracerPid:") - 1) > 0;
-#	elif defined(MAC_DEBUG)
-	return is_debugger_attached();
+#	elif defined(HL_MAC)
+	// Apple Technical Q&A QA1361: check P_TRACED via sysctl on both x86-64 and ARM64
+	// without depending on the x86-64-only mdbg library.
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+	struct kinfo_proc info;
+	size_t size = sizeof(info);
+	memset(&info, 0, sizeof(info));
+	if( sysctl(mib, 4, &info, &size, NULL, 0) != 0 || size == 0 )
+		return false;
+	return (info.kp_proc.p_flag & P_TRACED) != 0;
 #	else
 	return false;
 #	endif

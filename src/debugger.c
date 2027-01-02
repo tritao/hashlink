@@ -513,7 +513,9 @@ static void hl_debug_loop() {
 					unsigned char byte, old;
 					if( !recv_all(s,&address,sizeof(void*)) || !recv_all(s,&byte,1) ) { count = -1; break; }
 					old = *(unsigned char*)address;
+					hl_jit_write_begin_range(address,1);
 					*(unsigned char*)address = byte;
+					hl_jit_write_end_range(address,1);
 					debug_trace("breakpoint_write",NULL,debug_pending_sequence,address,byte);
 					send(&old,1);
 				}
